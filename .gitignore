@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.delta/
+evals/
+
+# operator-session Claude Code telemetry (cwd-based hook output)
+.claude/
