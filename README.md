@@ -1,282 +1,253 @@
-# delta-console
+# deltactl
 
-`deltactl` — a clean, host-direct operator CLI for Directive Loop. It plans each build from
-the directives, runs the agents, and checks and promotes the result.
+`deltactl` is the operator console for [Directive Loop](https://github.com/deltafoundry-ai/directive-loop),
+a framework that writes milestone specs from directives, has AI agents build each milestone, and
+feeds what each build finds back into the directives.
 
-This is the **ambitious out-of-domain target** of the factory's profile ladder:
-a real application built **entirely from directives** by the factory — the same init → plan →
-foreman path the `todo-cli` onboarding demo proved, at larger scale. The functionality was curated
-from a reference implementation; nothing was hand-ported except this scaffolding.
+The framework does its work through scripts in its own checkout. `deltactl` runs those scripts for
+you, and reads what a build leaves behind to tell you where the build stands, what step comes next
+and who takes it. It covers a build from start to finish: create it, plan it, run the coding
+agent, check it, and promote the result.
 
-## Quick start
+It runs directly on your machine, not in a container. It needs a Directive Loop checkout to
+work on, and it uses none of the framework's Python code: it runs the scripts of whichever
+checkout you point it at.
 
-Two settings, and they move independently — that is the whole thing worth remembering.
+## Requirements
 
-```console
-$ source ~/projects/delta-console/.venv/bin/activate   # the instrument
-$ export DELTA_FRAMEWORK_ROOT=~/projects/phoenix-factory   # the subject
-$ deltactl --help
+- **Python 3.11 or later**, for `deltactl` itself. Its only runtime dependency is
+  [Rich](https://github.com/Textualize/rich).
+- **A Directive Loop checkout, set up as its README describes.** That means `poetry install` in
+  the checkout, Docker with Docker Compose, and the framework's `.env`. `deltactl` runs the
+  framework's scripts with `poetry run` inside that checkout, so they use the checkout's own Poetry
+  environment, not the one `deltactl` is installed in.
+- **On your `PATH`:** `poetry`, `git` and `docker`, plus the Claude Code command-line tool
+  (`claude`), signed in. `deltactl session` starts `claude` directly. `deltactl plan` and
+  `deltactl run` reach the models through the framework, using the Google API key and the Claude
+  Code sign-in the framework's README asks for.
+
+## Install
+
+```bash
+git clone https://github.com/deltafoundry-ai/deltactl.git
+cd deltactl
+python3 -m venv .venv
+.venv/bin/pip install -e .
+.venv/bin/deltactl --help
 ```
 
-`deltactl --help` ends with a `context:` block — check it whenever you are unsure what a command
-would act on:
+This installs one command, `deltactl`, in the clone's `.venv`. Activate the venv, or call
+`.venv/bin/deltactl` by its path. Because the install is editable, a `git pull` takes effect
+without reinstalling.
+
+[deltatui](https://github.com/deltafoundry-ai/deltatui) is a separate, read-only terminal viewer
+for a build's progress. It has its own install and doesn't need `deltactl`.
+
+## Point it at the framework
+
+Most commands work on a Directive Loop checkout, the **framework root**. Name it with
+`--framework-root`, or set it once in your shell:
+
+```bash
+export DELTA_FRAMEWORK_ROOT=~/directive-loop
+```
+
+`--framework-root` wins over the variable. With neither set, a command that needs a framework root
+stops with exit code 2 rather than guess. The flag goes before the command or after its last
+subcommand: `deltactl gate status --framework-root ~/directive-loop` works, and
+`deltactl gate --framework-root ~/directive-loop status` doesn't.
+
+Builds live under the framework root's `data/` directory. `deltactl` runs the framework's scripts
+from the framework root, with that checkout's own Poetry environment. It removes `VIRTUAL_ENV` and
+`POETRY_ACTIVE` first, so an activated venv, `deltactl`'s own included, never leaks into it.
+
+`deltactl --help` ends with a `context:` block. Check it whenever you're unsure what a command will
+act on:
 
 ```
 context:
-  console:        /Users/<you>/projects/delta-console (git <short sha>)
-  framework root: /Users/<you>/projects/phoenix-factory  (from $DELTA_FRAMEWORK_ROOT)
-  target project: <build> (<thread uuid>)  [session: .delta/session.json]
+  console:        /home/you/deltactl (git 1a2b3c4)
+  framework root: /home/you/directive-loop  (from $DELTA_FRAMEWORK_ROOT)
+  target project: my-app (<thread id>)  [session: .delta/session.json]
 ```
 
-The target comes from `.delta/session.json` **in your current directory** (written by
-`deltactl plan`), so it changes with `cd`.
+The target project is the last build `deltactl plan` recorded in `.delta/session.json`, **in your
+current directory**, so it changes when you `cd`.
 
-**The checkout is generation-independent.** This repo lives at `~/projects/delta-console` —
-a sibling of the generation roots (`de-41`, `de-42`, …), not inside any one of them. A
-promotion to a new parent does not move it, and no generation root owns it. Its virtualenv
-lives beside it, at `~/projects/delta-console/.venv` (git-ignored). One-time setup:
+## A first build
 
-```console
-$ cd ~/projects/delta-console
-$ python3 -m venv .venv                              # Python 3.11
-$ .venv/bin/pip install -e '.[dev]'
-$ .venv/bin/pip install -e ~/projects/delta-tui      # optional companion viewer
+Write a directive first. The framework's README says what one needs and gives a small example.
+Here it is saved as `data/my-directive.md` in the framework root.
+
+```bash
+deltactl init my-app
+deltactl plan --build my-app --directive data/my-directive.md
+deltactl run --build my-app --model <model> --effort <level>
+deltactl next --build my-app
 ```
 
-(Quote the brackets — zsh globs `[dev]`. An unquoted `~` is expanded; a quoted one is not.)
+- **`init`** creates the build, a new Git repository at `data/my-app`. It gives the build its own
+  `.env` and installs its environment, so the build is ready to plan.
+- **`plan`** has the framework's planner turn each directive into milestone specs. It does the work
+  on a `delta/…` branch in the build, with one commit per directive. It also saves the build's name
+  and the plan's thread to `.delta/session.json`, so `run` and `next` can leave out `--build`.
+  Directive paths are handed to the framework as you give them, and a relative path resolves
+  against the framework root, not your current directory. Pass several directives after one
+  `--directive` to plan them in order.
+- **`run`** starts the build's container, if it has one, then the framework's Foreman. The Foreman
+  has the coding agent implement each milestone and then write its retrospective. Watch it from
+  another terminal with `deltactl follow my-app`.
+- **`next`** reads what the build has left behind and tells you where it stands: which stage is
+  done, which step comes next, who takes it, and the command to run.
 
-You can also skip activation and call `~/projects/delta-console/.venv/bin/deltactl` directly.
+`plan` and `run` call models, and they bill; the commands table below marks which ones do. When
+the build is done, `deltactl finish --build my-app` merges its branch into `main`, and
+`deltactl abort --build my-app` sets it aside instead.
 
-**The virtualenv holds the console, not the factory.** `.venv` contains only the editable
-`deltactl` / `delta-tui` installs plus `rich` / `textual` and the dev test tools (pytest); no factory Python is in it,
-and none is importable from it. It **does not advance with the generation**: the editable
-installs resolve to `~/projects/delta-console`, so edits take effect without a reinstall, and
-after promoting to a new parent you keep sourcing the same venv. (Before 2026-09-28 the venv
-lived at `de-42/.venv-operator`, which tied every later generation to a folder inside de-42.
-It is retired along with de-42.)
+### Choosing the model and effort
 
-**`DELTA_FRAMEWORK_ROOT` selects which parent generation you are driving.** Engine code,
-`.ai/_directives/`, `blueprints/` (the LSE persona and `workflow.yaml`), `.env` and `data/`
-are all read from there. The console shells `poetry run python $ROOT/modules/...` with
-`cwd=$ROOT` and strips `VIRTUAL_ENV` / `POETRY_ACTIVE` first, so the factory runs in **its
-own** poetry env — the root needs a `poetry install`, and the active operator venv cannot
-leak into it.
+The Foreman runs each milestone in two phases: Phase 1 implements it, and Phase 2 writes its
+retrospective. `run` sets the model and the effort for both phases, and Phase 1 can be given its
+own:
 
-So a generational promotion changes exactly one line: the export. Get it wrong and you get
-the new parent's directives running on the old parent's engine, which looks like a normal
-build and proves nothing.
-
-Precedence is `--framework-root` > `$DELTA_FRAMEWORK_ROOT`; with neither set, a command that
-reads a framework exits 2 rather than guessing (`promote release` and `promote publish` read
-none). The flag is accepted before the command or after its last subcommand,
-never between a group and its leaf (`deltactl gate status --framework-root X`, not `deltactl gate
---framework-root X status`).
-
-A build, end to end:
-
-```console
-$ deltactl init cde-43-1
-$ deltactl plan --build cde-43-1 \
-    --directive .ai/_directives/SD_01_Foundation_and_Intelligence.md \
-                .ai/_directives/SD_02_Bootstrap_Runtime.md \
-                .ai/_directives/SD_03a_Planning_Engine.md \
-                .ai/_directives/SD_03b_Execution_Engine.md
-$ deltactl run --build cde-43-1 --model claude-opus-5-5 --effort high
-```
-
-Directive paths are passed through verbatim to a subprocess running in `$DELTA_FRAMEWORK_ROOT`,
-so relative paths resolve against the framework root, not your shell's cwd. Your cwd affects
-`.delta/session.json` (the last-project cache), any relative path you pass (`--out`,
-`--retrospective`, `--milestones-dir`, …) and the default `--repo` of `promote
-satellite|release|publish` (the git top level of the cwd).
-
-The foreman runs each milestone in two phases — Phase 1 implements, Phase 2 writes the
-retrospective — and two knobs are routed the same way:
-
-| | run-wide (Phase 2 always; Phase 1 unless overridden) | Phase 1 only |
+| | both phases | Phase 1 only |
 |---|---|---|
-| model | `--model` (default `workflow.yaml` `defaults.claude_model`) | `--phase1-model`, `--phase1-model-map` |
-| effort | `--effort` (default `defaults.claude_effort`; **unset passes no `--effort`**, the CLI's own default) | `--phase1-effort` |
+| model | `--model` | `--phase1-model`, or `--phase1-model-map <file>` (a JSON file mapping milestone numbers to models) |
+| effort | `--effort` | `--phase1-effort` |
 
-Effort levels are the Claude CLI's: `low`, `medium`, `high`, `xhigh`, `max`. **Pass `--model`
-and `--effort` explicitly** — the CLI's default effort is per-model and moved from `high`
-(Opus 5) to `medium` (Opus 5.5), which is invisible unless you name it. Every run records what
-it used: the foreman's startup line, each `MILESTONE N Phase 1 model=… effort=…` dispatch line,
-and the `MILESTONE_START` event (`model`, `phase1_model`, `effort`, `phase1_effort`).
+Effort levels are `low`, `medium`, `high`, `xhigh` and `max`. A flag you leave out falls back to
+the defaults in the framework's `workflow.yaml`. If that file sets no effort, the Claude CLI picks
+one, and its default differs by model, so pass `--model` and `--effort` explicitly. The Foreman
+logs the model and effort it used when it starts and at each milestone.
 
-```console
-$ deltactl run --build cde-42-6 --model claude-opus-5-5 --effort high                        # one level, both phases
-$ deltactl run --build cde-42-6 --model claude-opus-5-5 --effort high --phase1-effort medium  # fast implement, deep retrospective
+```bash
+deltactl run --build my-app --model <model> --effort high --phase1-effort medium
 ```
 
-To see the effort a past run actually used, read it off the session transcripts:
+This runs Phase 1 at `medium` effort and Phase 2 at `high`.
 
-```console
-$ grep -ho '"effort":"[^"]*"' ~/.claude/projects/-Users-<you>-projects-de-42-data-cde-42-5/*.jsonl | sort | uniq -c
+## Roles: `deltactl session`
+
+Directive Loop gives each role its instructions as a persona file in `blueprints/personas/`.
+`deltactl session <role>` starts an interactive Claude Code session with that role's persona added
+to its system prompt, in the directory the role works in:
+
+| role | what it does | where it starts |
+|---|---|---|
+| `architect` | The Framework Architect: maintains the directives, amends them, and closes a build | in the framework root |
+| `reviewer` | The Adversarial Reviewer: reviews a build's plan (`--plan <build>`) or the finished build (`--build <build>`) | in the framework root |
+| `integration` | The Integration Engineer: runs a build's gates | in the build; `--build` is required |
+| `coding` | The coding agent, with the persona the Foreman gives it | in the build with `--build <build>`; in the framework root without it |
+
+```bash
+deltactl session reviewer --plan my-app       # review my-app's plan
+deltactl session reviewer --build my-app      # review the finished build
+deltactl session integration --build my-app   # run my-app's gates
 ```
 
-### Roles: `deltactl session`
+With a build named, the session starts on that build's next step, the one `deltactl next` shows. A
+role that isn't the step's owner is refused. `--ad-hoc` starts `integration` without a step.
+`--model` chooses the model.
 
-The framework's root `CLAUDE.md` is a general project file that every Claude session reads, and it
-assigns **no role**. Each role gets its persona explicitly, as an appended system prompt from
-`blueprints/personas/`. The Foreman does this for the coding agent on every phase, and you do it for
-yourself:
+A Claude Code session started in the framework root without `deltactl session` has no role. The
+framework's `CLAUDE.md` gives shared facts only.
 
-```console
-$ deltactl session architect                   # Framework Architect — close packets, amendments
-$ deltactl session reviewer --plan <build>     # Adversarial Reviewer — Mode 1 (--build <build>: Mode 2)
-$ deltactl session integration --build <build>  # Integration Engineer — the §7.2 gates, in the build
-```
-
-The parent roles (`architect`, `reviewer`) start at the framework root;
-`integration` starts inside a build and needs `--build`; `coding` starts inside the build with
-`--build`, otherwise at the framework root. Any other role name is a
-checkout's own role: `deltactl session <role> --project <checkout>` starts the checkout's
-`blueprints/personas/PROJECT_<ROLE>.md` in it, with the shell guard on and no stage prompt. A session started on a
-build's step (`architect` or `integration`) is refused when `deltactl next` names someone else for it; `--ad-hoc` starts `integration` without
-that guard (with `--build`, `architect --ad-hoc` is refused: `--ad-hoc` starts no stage, and a bare
-`architect` has no step to check).
-
-A satellite (this console, or another repository built through the factory with `init.py
---source`) has its own architect, the **Project Architect**, persona `PROJECT_ARCHITECT.md` in the
-satellite. `deltactl session architect --build <build>` starts the architect of the repository the
-build came from: the Framework Architect for a factory build, and for a satellite build the Project
-Architect in the root the build recorded in `.ai/source_root`, refused when the build's next step
-is someone else's. `deltactl session architect --project <satellite root>` starts a satellite's
-Project Architect between builds.
-
-A plain `claude` in the framework root has no role and acts as a general assistant.
-
-### Re-running one milestone at a chosen effort
-
-The worked example: cde-42-5 (Opus 5.5 at its default, `medium`) shipped M13 splitting section
-lists on `,` while every golden writes `+`. Did effort cause that? Re-run **the same M13 spec**
-at `medium` and at `high` and compare. Each arm is a **sandbox target** — a clone of the build
-at the commit before the milestone, with only that milestone pending and its own container — so
-the real foreman runs both phases with its real prompts and writes a retrospective:
-
-```console
-$ cd $DELTA_FRAMEWORK_ROOT/data
-$ git clone -q cde-42-5 cde-42-5-m13-high && cd cde-42-5-m13-high
-$ git checkout -q -B sandbox $(git log --format=%h --grep '^feat: MILESTONE_12 ' -1)   # the commit BEFORE M13
-
-$ rm .ai/milestones/MILESTONE_{14..25}.md                                              # only M13 pending
-$ printf '{\n  "last_processed_milestone": 12\n}\n' > .ai/foreman_state.json
-
-$ sed -i '' '1s/.*/name: "cde-42-5-m13-high"/' docker-compose.yml                       # its own container
-$ sed "s#^HOST_PROJECT_ROOT=.*#HOST_PROJECT_ROOT=$PWD#" ../cde-42-5/.env > .env
-$ git add -A && git commit -qm "sandbox: M13 at high effort"
-$ docker compose up -d --build
-$ docker compose exec -T delta pytest /app/modules --timeout=20 -q < /dev/null           # green before the run
-
-$ deltactl run --build cde-42-5-m13-high --thread $(uuidgen | tr A-Z a-z) \
-    --model claude-opus-5-5 --effort high
-```
-
-Repeat with `-medium` / `--effort medium` for the other arm (arms can run concurrently — each
-has its own container). Then compare, per arm: whether the new code does the thing the original
-got wrong (here: slice the shipped SD-03a golden without raising), tests added in the
-`feat: MILESTONE_13` commit, the declarations and any operator-review request in
-`.ai/RETROSPECTIVE.md`, and `duration_seconds` on the `MILESTONE_END` event in
-`.claude/<thread>.jsonl`. One roll per arm is a weak signal — if the arms differ on the
-behaviour that matters, roll each again before acting on it.
-
-Clean up with `docker compose down` in the sandbox, then remove its directory.
+**Your own repository's roles.** A repository built through the framework from its own directives
+(`deltactl init <build> --source <checkout>`; the commands call it a satellite) keeps its own
+personas. `deltactl session architect --project <checkout>` starts the checkout's
+`PROJECT_ARCHITECT.md` in that checkout. Any other role name, with `--project <checkout>`, starts
+the checkout's `PROJECT_<ROLE>.md`. For a build made from a satellite, `deltactl session architect
+--build <build>` starts the satellite's architect, not the framework's.
 
 ## Commands
 
-Three tables, from the four directives the console is built from
-(`.ai/_directives/DeltaConsole{Core,Promote,Release,Cycle}`): Promote and Release share
-`promote`, and Cycle's `next`, `harvest` and `session` sit in the Core table, its `eval anchors` in
-a table of its own. The **Cost** column names what bills: `plan`, `run` and `session` start model
-calls and do not prompt, since running them is the decision. Every other command is `$0`, except
-that a gate's Operator rows can bill (`deltactl gate`, below).
+**Cost** says which commands bill. `plan`, `run` and `session` start model calls and don't ask
+first: running them is the decision. Every other command makes no model calls, except a gate step
+the operator runs (`gate`, below).
 
-**Core — the build loop.**
+**The build**
 
 | Command | Cost | What it does |
 |---|---|---|
-| `deltactl init <name> [--template <t>] [--source <root> [--scope <Stem>[,<Stem>…]]]` | **$0** | Bootstrap a target (shells the factory `init.py`); `--source` builds a satellite from its checkout, and `--scope` rebuilds only the named directives, carrying every other directive's files byte for byte |
-| `deltactl plan --directive <p>… --build <n>` | billable | LSE synthesis → milestones (shells `plan.py`); captures the thread |
-| `deltactl run --build <n> [--model <m>] [--effort <e>] [--phase1-model <m>] [--phase1-effort <e>]` | billable | Foreman two-phase build (shells `foreman.py`) |
-| `deltactl next [--build <n>]` | **$0** | Read-only: each stage of a build's cycle, read from its artifacts, and the next step with its owner and command |
-| `deltactl harvest --build <n>` | **$0** | Retrospective declarations → a report and the declaration backlog of the repository the build was planned from (the framework's, or a satellite's) |
-| `deltactl session <architect\|reviewer\|integration\|coding\|role> [--project <path>] [--plan <b>\|--build <b>] [--ad-hoc] [--model <m>]` | billable | Interactive Claude session in a framework role, or a checkout's own role (`--project <checkout>`) — the role's persona as an appended system prompt, with `next`'s step as its prompt |
-| `deltactl gate <run\|status\|preflight\|cleanup> --build <n>` | **$0** | The §7.2 gate scripts (`scripts/verify_*.py`), each run recorded in `.ai/reports/gate_runs/RUNS.md`; Operator rows are run by the gate scripts themselves, only under `DELTA_GATE_OPERATOR=1`, which the console passes through; those rows can bill |
-| `deltactl reap [--yes]` | **$0** | Report orphaned framework Docker stacks; `--yes` removes them. The framework root's own stack, a build's stack under its `data/`, and any stack with a running container are kept |
-| `deltactl follow <build>` | **$0** | Tail a live build — per-milestone rollup off the event log |
-| `deltactl abort --build <n>` | **$0** | From the build's delta branch: pin any WIP there, return the target to `main` (the branch is kept). A failed pin stops it on the branch. Refused on any other branch |
-| `deltactl finish --build <n>` | **$0** | From the build's delta branch: merge it into `main`. Refused on any other branch |
+| `deltactl init <name> [--template <t>] [--source <checkout> [--scope <Stem>[,<Stem>…]]]` | $0 | Create a build under `data/` and install its environment (the framework's `init.py`). `--source` builds a satellite from its checkout; `--scope` rebuilds only the named directives and carries every other directive's files from the checkout unchanged |
+| `deltactl plan --directive <path>… --build <name>` | billable | The framework's planner writes milestone specs from the directives (`plan.py`), one commit per directive on the build's `delta/…` branch, and saves the thread |
+| `deltactl run --build <name> [--model <m>] [--effort <e>] [--phase1-model <m>] [--phase1-effort <e>]` | billable | Run the Foreman over the build's milestones (`foreman.py`) |
+| `deltactl next [--build <name>]` | $0 | Read-only: each stage of the build, read from what it has written, and the next step with its owner and command |
+| `deltactl follow <build>` | $0 | Follow a running build: a summary per milestone, from its event log |
+| `deltactl harvest --build <name>` | $0 | Collect the declarations from the build's retrospective into a report, and add them to the declaration backlog of the repository the build was planned from |
+| `deltactl session <role> [--project <checkout>] [--plan <build> \| --build <build>] [--ad-hoc] [--model <m>]` | billable | An interactive Claude Code session in a role (see Roles) |
+| `deltactl gate <run\|status\|preflight\|cleanup> --build <name>` | $0 | Run the build's gate scripts (`scripts/verify_*.py`) and record each run in `.ai/reports/gate_runs/RUNS.md`. A step marked for the operator runs only with `DELTA_GATE_OPERATOR=1` set, and can bill |
+| `deltactl reap [--yes]` | $0 | List leftover framework Docker stacks; `--yes` removes them. The framework root's own stack, any build's stack under `data/`, and any stack with a running container are kept |
+| `deltactl abort --build <name>` | $0 | From the build's `delta/…` branch: commit any work in progress there and return the build to `main`, keeping the branch. Refused on any other branch |
+| `deltactl finish --build <name>` | $0 | From the build's `delta/…` branch: merge it into `main`. Refused on any other branch |
 
-**Eval — did the plan carry its directives?**
-
-| Command | Cost | What it does |
-|---|---|---|
-| `deltactl eval anchors --directive <stem> [--build <n>]` | **$0** | Value-anchored prescription carry: whether each tagged prescription's values reached the milestone the golden routes it to. `--build` writes the anchors record a build review requires |
-| `deltactl eval anchors --directive <stem> --golden` | **$0** | Golden value carry: the backticked values of each golden bullet that reached its own milestone, and its Tests clause against the milestone's test list |
-
-**Promote — is this build fit to become the next parent?**
+**Eval: did the plan carry its directives?**
 
 | Command | Cost | What it does |
 |---|---|---|
-| `deltactl promote gaps` | **$0** | Promotion-gap detector — parent behaviour with no directive trace; a tree with no `modules/` (`--framework-root <satellite>`) is scanned as its top-level packages, against its own directives and `promotion-gaps.toml` |
-| `deltactl promote check` | **$0** | The same scan as a gate: fails on any unadjudicated gap |
-| `deltactl promote assets [--from <build>]` | **$0** | A gate: classify every tracked parent file against `hard-assets.toml`; exit 2 on findings |
-| `deltactl promote refs` | **$0** | Report dangling citations and memory wikilinks in the tracked Markdown |
-| `deltactl promote tests --build <build>` | **$0** | Report-only: parent tests the build redefines under the same name with a different body |
-| `deltactl promote build --from <build> --to <path>` | **$0** | Carve a completed build into the next parent, then carry the current root's assets — 22 steps, `--dry-run` / `--stop-after` / `--resume-from` |
-| `deltactl promote satellite --build <build>` | **$0** | Promote a closed satellite build into its repository: one commit, after a triage list of the files it deletes or replaces; `--dry-run` / `-y` |
-| `deltactl promote framework --build <build>` | **$0** | Promote a closed factory build into its own framework repository, in place: the satellite's carry with `promote build`'s carve, namespace check and wire, then one commit; `--dry-run` / `-y` / `--stop-after` / `--resume-from` |
-| `deltactl promote release --tag <tag>` | **$0** | Release a promoted tree's published paths on the release branch, with an annotated tag; lists the README's references to unpublished paths, unreleased tags and the home directory; never pushes |
-| `deltactl promote publish --tag <tag> --remote <name>` | **$0** | Push exactly the release branch and that tag to a named remote, atomically and never forced; `--dry-run` reads the remote and pushes nothing |
+| `deltactl eval anchors --directive <stem> [--build <name>]` | $0 | Whether each tagged requirement's values reached the milestone the golden routes it to. `--build` writes the record a build review needs |
+| `deltactl eval anchors --directive <stem> --golden` | $0 | Whether each golden bullet's backticked values reached its milestone, and its tests against the milestone's test list |
 
-Every command that reads a framework takes `--framework-root`, before the command or after
-its last subcommand, falling back to `$DELTA_FRAMEWORK_ROOT`.
+**Promote: make a finished build the next version of its repository, and release it**
 
-The console imports **zero factory Python** — it reaches the factory by shelling its scripts
-through `poetry`, located at `$DELTA_FRAMEWORK_ROOT`. Runtime deps: `rich` + the standard library.
+| Command | Cost | What it does |
+|---|---|---|
+| `deltactl promote gaps` | $0 | Find behaviour in the current tree that no directive accounts for. A tree with no `modules/`, a satellite, is scanned by its top-level packages, against its own directives and `promotion-gaps.toml` |
+| `deltactl promote check` | $0 | The same scan as a gate: fails on any gap not yet answered |
+| `deltactl promote assets [--from <build>]` | $0 | A gate: classify every tracked file against `hard-assets.toml`; exits 2 on findings |
+| `deltactl promote refs` | $0 | Report dangling citations and wikilinks in the tracked Markdown |
+| `deltactl promote tests --build <build>` | $0 | Report-only: tests the build redefines under the same name with a different body |
+| `deltactl promote build --from <build> --to <path>` | $0 | Turn a finished framework build into a new framework checkout at `<path>`, then carry over the current root's assets. Runs in steps: `--dry-run`, `--stop-after`, `--resume-from` |
+| `deltactl promote framework --build <build>` | $0 | The same, in place: promote a finished framework build into the framework repository as one commit; `--dry-run`, `-y`, `--stop-after`, `--resume-from` |
+| `deltactl promote satellite --build <build>` | $0 | Promote a finished satellite build into its repository as one commit, after listing the files it deletes or replaces; `--dry-run`, `-y` |
+| `deltactl promote release --tag <tag>` | $0 | Release a promoted tree's published paths on its release branch (`release` by default), with an annotated tag. It lists the README's references to unpublished paths, unreleased tags and the home directory. It never pushes |
+| `deltactl promote publish --tag <tag> --remote <name>` | $0 | Push exactly the release branch and that tag to a named remote, atomically and never forced; `--dry-run` reads the remote and pushes nothing |
 
 ## Layout
 
 ```
 delta_console/
-  cli.py            # shell: main(argv), the command registry, error boundary, framework-root resolution
-  commands/         # each directive's parsers and handlers: core, cycle, eval, promote, release
-  layout.py         # which directive owns each file; imports that cross a boundary
-  session.py        # operator context (.delta/session.json)
-  framework.py      # the single shell-into-the-factory seam
-  workflows.py      # init / plan / run
-  scope.py          # a scoped build's minimal scope and its check    (plan)
-  seed.py           # a scoped build's carried files and .ai/carried  (init --scope, gate)
-  gitflow.py        # target branch discipline (scaffold commit, abort, finish)
-  follow.py         # live build tail — event-log rollup per milestone
-  gate.py           # §7.2 gate runs and their records                (gate)
-  reap.py           # orphaned framework stacks                      (reap)
-  cycle.py          # a build's cycle stage and next step            (next, session's guard)
-  roles.py          # role sessions: personas, routing, environment   (session)
-  harvest.py        # retrospective declarations → report, backlog   (harvest)
-  anchors.py        # value-anchored prescription carry, its record  (eval anchors)
-  golden_carry.py   # golden value carry                             (eval anchors --golden)
-  build_records.py  # pure readers of a target build's records
-
-  promotion.py      # promotion-gap detector                         (promote gaps / check)
-  assets.py         # tracked files against hard-assets.toml         (promote assets)
-  references.py     # dangling citations and wikilinks               (promote refs)
-  promote_build.py  # the epoch-framework carve payload              (promote build)
-  steps.py          # phased resumable step runner, grader-agnostic  (promote build)
-  same_name_tests.py # same-named tests with differing bodies        (promote tests)
-  satellite.py      # a satellite's promotion, release and publish   (promote satellite / release / publish)
-  inplace.py        # a framework repository's in-place promotion    (promote framework)
-tests/            # mostly one module per source module; test_parent_only.py is this repository's
-.ai/_directives/DeltaConsole{Core,Promote,Release,Cycle}.{md,contract.md,golden.md}
-.ai/AGILE_LEAF_LEDGER.md   # changes made outside a rebuild, each with its amendment, until a rebuild discharges it
+  cli.py              # main(argv), the command registry, errors, the framework root
+  commands/           # each command group's parsers and handlers: core, cycle, eval, promote, release
+  framework.py        # the one place the framework's scripts are run
+  workflows.py        # init, plan, run
+  session.py          # .delta/session.json
+  gitflow.py          # the build's delta/… branch: scaffold commit, abort, finish
+  follow.py           # follow
+  cycle.py            # next, and the step check for session
+  roles.py            # session: personas, working directory, environment
+  harvest.py          # harvest
+  gate.py             # gate
+  reap.py             # reap
+  scope.py, seed.py   # scoped builds: plan's scope check, and the files init --scope carries
+  build_records.py    # readers of a build's records
+  layout.py           # which directive owns each file, and imports that cross a boundary
+  anchors.py          # eval anchors
+  golden_carry.py     # eval anchors --golden
+  promotion.py        # promote gaps, promote check
+  assets.py           # promote assets
+  references.py       # promote refs
+  same_name_tests.py  # promote tests
+  promote_build.py    # promote build: its steps
+  steps.py            # the resumable step runner promote build and promote framework use
+  inplace.py          # promote framework
+  satellite.py        # promote satellite, release, publish
+tests/                # mostly one test module per source module
+.ai/_directives/      # the directives deltactl is built from: Core, Promote, Release and Cycle
 ```
+
+Directive Loop builds `deltactl` from its own directives in `.ai/_directives/`: each one has an
+overview `.md`, a `.contract.md` and a `.golden.md`.
 
 ## Development
 
-```console
-$ .venv/bin/python -m pytest tests/
+```bash
+.venv/bin/pip install -e '.[dev]'
+.venv/bin/pytest
 ```
+
+Run the suite from the repository root. The tests never call the Claude CLI, a Git remote or the
+framework's Poetry environment, so they cost nothing and need no framework root.
 
 ## License
 
