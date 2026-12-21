@@ -1,986 +1,856 @@
-"""Role sessions, `deltactl session <role>` (DeltaConsoleCycle §4.2 (1)–(11), 12–26).
+"""§4.2 (1)-(11), 12-30 and the open roles: `deltactl session <role>`.
 
-Every fixture is a synthetic framework root, build, satellite and checkout under `tmp_path`, each
-written by value. `claude` is a stub first on `PATH` that records each run (its argv, cwd and
-environment) and starts nothing; any other non-git child fails the test at once.
+Every session runs a `claude` stub first on PATH that records its argv, cwd and environment, so a
+refusal that started a session would leave a record.
 """
 
-import asyncio
-import inspect
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from delta_console import cli
-from delta_console import roles
-from delta_console import session
+from delta_console import workflows
 from delta_console.cli import main
-from delta_console.commands import cycle as cycle_commands
-from delta_console.framework import SHELL_GUARD_VAR
-from delta_console.cycle import INTEGRATION, REVIEWER, build_cycle
-from tests.gitrepo import git, init_repo
-
-B = "b1"
-SD = "SD_01_Alpha"
-GUARD = "DELTA_SHELL_GUARD"
-FACTORY_SPAN = "the §7.2 gate span (preflight, every directive's gate, cleanup)"
-TEXT = {
-    "architect": "framework architect persona text\n",
-    "reviewer": "adversarial reviewer persona text\n",
-    "integration": "integration engineer persona text\n",
-    "coding": "coding agent persona text\n",
-}
-SAT_ARCHITECT = "the satellite's project architect persona\n"
-WARNINGS_STEP = (
-    "disposition deltactl plan's detector warnings (a plan: hand-edit commit, or a false positive "
-    "recorded in {warnings}), then the plan review"
+from delta_console.roles import (
+    OPEN_ROLE_FORM,
+    PARENT_ROLES,
+    PROJECT_PERSONA,
+    SESSION_PERSONAS,
+    TARGET_ROLES,
+    available_roles,
+    is_open_role,
+    offered_roles,
+    persona_path,
+    refuse_project,
+    session_argv,
+    session_banner,
+    session_cwd,
+    session_env,
+    session_satellite,
+    session_stage_prompt,
 )
-_REAL_RUN = subprocess.run
+from tests.test_cycle import BUILD, STEM, World
+
+GUARD = "DELTA_SHELL_GUARD"
+ROOT_TEXTS = {
+    "FRAMEWORK_ARCHITECT.md": "root framework architect\nsecond line\n",
+    "ADVERSARIAL_REVIEWER.md": "root adversarial reviewer\n",
+    "INTEGRATION_ENGINEER.md": "root integration engineer\n",
+    "CLAUDE_CODING_AGENT.md": "root coding agent\n",
+}
+PA_TEXT = "the satellite's project architect\n"
+HINT = (
+    "For a satellite's Project Architect: --project <satellite checkout>, "
+    "or --build <satellite build>"
+)
+NEAR_INTEGRATION = "Did you mean the built-in role 'integration'?"
+GATE_ACTION = "the §7.2 gate span (preflight, every directive's gate, cleanup)"
+WARNINGS_ACTION = (
+    "disposition the detector warnings before the plan review: .ai/reports/PLAN_WARNINGS_bld-7.md, "
+    "or a `plan:` hand-edit commit in data/bld-7"
+)
 
 
-# --------------------------------------------------------------------------------------------
-# Fixtures and helpers
-# --------------------------------------------------------------------------------------------
-
-
-@pytest.fixture(autouse=True)
-def claude_log(tmp_path, monkeypatch):
-    """A `claude` stub first on `PATH`, recording each run to a log; no real `claude` is reachable."""
-    bin_dir = tmp_path / "stub-bin"
-    bin_dir.mkdir()
-    log = tmp_path / "claude-runs.jsonl"
-    stub = bin_dir / "claude"
-    stub.write_text(
-        f"#!{sys.executable}\n"
-        "import json, os, sys\n"
-        f"with open({str(log)!r}, 'a', encoding='utf-8') as fh:\n"
-        "    fh.write(json.dumps({'argv': sys.argv[1:], 'cwd': os.getcwd(), "
-        "'env': dict(os.environ)}) + '\\n')\n",
-        encoding="utf-8",
-    )
-    stub.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
-    return log
-
-
-@pytest.fixture(autouse=True)
-def no_live_boundary(monkeypatch, claude_log):
-    """Only `git` and the `claude` stub may run: a `docker` or `poetry` child fails at once."""
-    stub = str(claude_log.parent / "stub-bin" / "claude")
-
-    def guarded_run(argv, *args, **kwargs):
-        name = Path(str(argv[0])).name if argv else ""
-        if name == "claude":
-            env = kwargs.get("env") or os.environ
-            import shutil
-
-            found = shutil.which("claude", path=env.get("PATH"))
-            if found != stub:
-                raise AssertionError(f"a claude that is not the stub would run: {found}")
-        elif name != "git":
-            raise AssertionError(f"a non-git child reached: {argv!r}")
-        return _REAL_RUN(argv, *args, **kwargs)
-
-    async def refuse_spawn(*args, **kwargs):
-        raise AssertionError(f"create_subprocess_exec reached: {args!r}")
-
-    monkeypatch.setattr(subprocess, "run", guarded_run)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", refuse_spawn)
-
-
-@pytest.fixture(autouse=True)
-def git_identity(monkeypatch):
-    for key in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
-        monkeypatch.setenv(key, "roles test")
-    for key in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
-        monkeypatch.setenv(key, "roles@test.invalid")
-
-
-@pytest.fixture(autouse=True)
-def home(tmp_path, monkeypatch):
-    """`HOME` is the test's own directory: the root, satellite and checkouts live under it."""
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.delenv(GUARD, raising=False)
-    return tmp_path
-
-
-@pytest.fixture(autouse=True)
-def operator_cwd(tmp_path, monkeypatch):
-    cwd = tmp_path / "operator-cwd"
-    cwd.mkdir()
-    monkeypatch.chdir(cwd)
-    return cwd
-
-
-@pytest.fixture
-def root(tmp_path):
-    """A framework root shipping the four built-in personas, each its own text."""
-    path = tmp_path / "fw"
-    for role, text in TEXT.items():
-        write(path / "blueprints" / "personas" / roles.SESSION_PERSONAS[role], text)
-    (path / "data").mkdir()
-    return path.resolve()
-
-
-@pytest.fixture
-def sat(tmp_path):
-    """A satellite checkout shipping its `PROJECT_ARCHITECT.md`."""
-    path = tmp_path / "sat"
-    write(path / "blueprints" / "personas" / "PROJECT_ARCHITECT.md", SAT_ARCHITECT)
-    return path.resolve()
-
-
-@pytest.fixture
-def checkout(tmp_path):
-    """A checkout offering the open role `qa`."""
-    path = tmp_path / "checkout"
-    write(path / "blueprints" / "personas" / "PROJECT_QA.md", "the checkout's qa persona\n")
-    return path.resolve()
-
-
-def write(path: Path, text: str = "x\n") -> Path:
+def write(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return path
 
 
-def plan_files(project: Path, stems, milestones: int = 2) -> None:
-    for n in range(1, milestones + 1):
-        write(project / ".ai" / "milestones" / f"MILESTONE_{n}.md", f"# Milestone {n}\n")
-    for stem in stems:
-        write(project / ".ai" / "milestones" / f"MILESTONE_PLAN_{stem}.md", f"# {stem}\n")
+def persona(root: Path, name: str, text: str) -> Path:
+    return write(root / "blueprints" / "personas" / name, text)
 
 
-def factory_build(root: Path, build: str = B, stems=(SD,), plan: bool = True) -> Path:
-    project = root / "data" / build
-    init_repo(project)
-    write(project / "docker-compose.yml", "services: {}\n")
-    if plan:
-        plan_files(project, stems)
-        git(project, "add", "-A")
-        git(project, "commit", "-m", f"plan: {stems[0]}")
-    return project
+class Claude:
+    """The recording stub."""
+
+    def __init__(self, tmp_path: Path, monkeypatch) -> None:
+        self.record = tmp_path / "claude-runs.jsonl"
+        script = write(
+            tmp_path / "stub-bin" / "claude",
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            f"with open({str(self.record)!r}, 'a') as out:\n"
+            "    run = {'argv': sys.argv[1:], 'cwd': os.getcwd(), 'env': dict(os.environ)}\n"
+            "    out.write(json.dumps(run) + '\\n')\n"
+            "sys.exit(int(os.environ.get('CLAUDE_STUB_EXIT', '0')))\n",
+        )
+        script.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{script.parent}{os.pathsep}{os.environ['PATH']}")
+
+    def runs(self) -> list[dict]:
+        if not self.record.exists():
+            return []
+        return [json.loads(line) for line in self.record.read_text().splitlines()]
 
 
-def satellite_build(root: Path, sat: Path, build: str = B, stems=("A",), plan: bool = True) -> Path:
-    project = root / "data" / build
-    init_repo(project)
-    write(project / ".ai" / "source_root", f"{sat}\n")
-    if plan:
-        plan_files(project, stems)
-    git(project, "add", "-A")
-    git(project, "commit", "-m", f"plan: {stems[0]}")
-    return project
+@pytest.fixture(autouse=True)
+def _isolate(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(workflows, "NEXT_REPORT", None)
+    monkeypatch.delenv(GUARD, raising=False)
 
 
-def foreman(project: Path, last: int) -> None:
-    write(project / ".ai" / "foreman_state.json", json.dumps({"last_processed_milestone": last}))
+@pytest.fixture(autouse=True)
+def claude(monkeypatch, tmp_path):
+    return Claude(tmp_path, monkeypatch)
 
 
-def reports(repo: Path) -> Path:
-    return repo / ".ai" / "reports"
+def make_world(tmp_path, monkeypatch, *, satellite=False) -> World:
+    world = World(tmp_path, monkeypatch, satellite=satellite)
+    for name, text in ROOT_TEXTS.items():
+        persona(world.root, name, text)
+    if world.sat is not None:
+        persona(world.sat, "PROJECT_ARCHITECT.md", PA_TEXT)
+    return world
 
 
-def session_cmd(root: Path, *argv: str) -> int:
-    return main(["session", *argv, "--framework-root", str(root)])
+@pytest.fixture
+def factory(tmp_path, monkeypatch):
+    return make_world(tmp_path, monkeypatch)
 
 
-def runs(log: Path) -> list[dict]:
-    if not log.exists():
-        return []
-    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line]
+@pytest.fixture
+def satellite(tmp_path, monkeypatch):
+    return make_world(tmp_path, monkeypatch, satellite=True)
 
 
-def only_run(log: Path) -> dict:
-    recorded = runs(log)
-    assert len(recorded) == 1, recorded
-    return recorded[0]
+@pytest.fixture
+def checkout(tmp_path):
+    """A checkout holding one role of its own."""
+    path = (tmp_path / "checkout").resolve()
+    persona(path, "PROJECT_SCRIBE.md", "the scribe's persona\n")
+    return path
 
 
-def refused(root: Path, log: Path, capsys, *argv: str) -> str:
-    """Run `session <argv>`: it exits 2, the `claude` stub never ran; its stderr."""
-    assert session_cmd(root, *argv) == 2
-    assert runs(log) == []
-    return capsys.readouterr().err
+@pytest.fixture
+def started(claude, capsys):
+    """Run `session ...`, expecting exactly one `claude` run; return it and stderr."""
+
+    def run(world, *args):
+        before = len(claude.runs())
+        capsys.readouterr()
+        code = main(world.argv("session", *args))
+        err = capsys.readouterr().err
+        assert code == 0, err
+        runs = claude.runs()
+        assert len(runs) == before + 1
+        return runs[-1], err
+
+    return run
 
 
-# --------------------------------------------------------------------------------------------
-# (1)–(11): the invocation, its cwd and its environment
-# --------------------------------------------------------------------------------------------
+@pytest.fixture
+def refused(claude, capsys):
+    """Run `session ...`, expecting exit 2, no `claude` run and no banner; return stderr."""
+
+    def run(world, *args):
+        before = claude.runs()
+        capsys.readouterr()
+        code = main(world.argv("session", *args))
+        err = capsys.readouterr().err
+        assert code == 2, err
+        assert claude.runs() == before
+        assert "Architect (framework)" not in err and "Architect (satellite)" not in err
+        return err
+
+    return run
 
 
-def test_1_the_argv_without_model(root):
-    assert roles.session_argv(root, "reviewer") == [
-        "claude", "--append-system-prompt", TEXT["reviewer"]
+def system_prompt(name: str) -> list[str]:
+    return ["--append-system-prompt", ROOT_TEXTS[name]]
+
+
+def step(build: str, stage: str, action: str) -> str:
+    return f"Build {build} (data/{build}), stage '{stage}'. Your step: {action}."
+
+
+# ---- (1)-(11) -----------------------------------------------------------------------------------
+
+
+def test_1_argv_without_a_model(factory):
+    assert session_argv(factory.root, "architect") == [
+        "claude",
+        *system_prompt("FRAMEWORK_ARCHITECT.md"),
     ]
 
 
-def test_1_the_argv_with_model(root):
-    assert roles.session_argv(root, "reviewer", model="opus") == [
-        "claude", "--append-system-prompt", TEXT["reviewer"], "--model", "opus"
-    ]
+def test_1_argv_with_a_model_reaches_claude(factory, started):
+    run, _ = started(factory, "architect", "--model", "model-x")
+    assert run["argv"] == [*system_prompt("FRAMEWORK_ARCHITECT.md"), "--model", "model-x"]
 
 
-def test_2_a_missing_persona_raises(root):
-    (root / "blueprints" / "personas" / "ADVERSARIAL_REVIEWER.md").unlink()
+def test_2_a_missing_persona_raises(factory):
+    (factory.root / "blueprints" / "personas" / "FRAMEWORK_ARCHITECT.md").unlink()
     with pytest.raises(FileNotFoundError):
-        roles.session_argv(root, "reviewer")
+        session_argv(factory.root, "architect")
 
 
-def test_3_a_role_the_tree_does_not_ship_exits_2_naming_it(root, claude_log, capsys):
-    (root / "blueprints" / "personas" / "CLAUDE_CODING_AGENT.md").unlink()
-    err = refused(root, claude_log, capsys, "coding")
-    assert "'coding'" in err
-    assert "CLAUDE_CODING_AGENT.md" in err
-    assert "Roles available here: architect, integration, reviewer" in err
+def test_3_a_role_the_tree_does_not_ship_names_it_and_those_it_does(factory, refused):
+    path = factory.root / "blueprints" / "personas" / "ADVERSARIAL_REVIEWER.md"
+    path.unlink()
+    err = refused(factory, "reviewer")
+    assert f"role 'reviewer' persona {path} does not exist" in err
+    assert "Roles available here: architect, coding, integration\n" in err
+    assert available_roles(factory.root) == ["architect", "coding", "integration"]
 
 
-def test_4_the_run_uses_the_framework_root_as_cwd(root, claude_log):
-    assert session_cmd(root, "reviewer", "--ad-hoc") == 0
-    run = only_run(claude_log)
-    assert Path(run["cwd"]).resolve() == root
-    assert run["argv"] == ["--append-system-prompt", TEXT["reviewer"]]
+@pytest.mark.parametrize("role", ["architect", "reviewer", "coding"])
+def test_4_the_run_uses_the_framework_root(factory, started, role):
+    run, _ = started(factory, role)
+    assert run["cwd"] == str(factory.root)
 
 
-def test_5_a_role_not_built_in_parses_and_without_project_exits_2(root, claude_log, capsys):
-    args = cli.parse_arguments(["session", "qa"])
-    assert args.role == "qa"
-    err = refused(root, claude_log, capsys, "qa")
-    assert "architect, coding, integration, reviewer" in err
-    assert "--project" in err
+def test_the_sessions_exit_code_is_returned(factory, claude, monkeypatch):
+    monkeypatch.setenv("CLAUDE_STUB_EXIT", "7")
+    assert main(factory.argv("session", "architect")) == 7
+    assert len(claude.runs()) == 1
 
 
-def test_7_a_target_role_runs_in_the_build_with_the_roots_persona(root, claude_log):
-    project = factory_build(root)
-    write(project / "blueprints" / "personas" / "INTEGRATION_ENGINEER.md", "the build's own copy\n")
-    assert session_cmd(root, "integration", "--build", B, "--ad-hoc") == 0
-    run = only_run(claude_log)
-    assert Path(run["cwd"]).resolve() == project.resolve()
-    assert run["argv"] == ["--append-system-prompt", TEXT["integration"]]
+def test_5_a_role_not_built_in_without_a_checkout(factory, refused):
+    err = refused(factory, "scribe")
+    assert "'scribe' is not a built-in role (architect, coding, integration, reviewer)" in err
+    assert "--project <checkout>" in err
 
 
-def test_9_a_target_role_without_build_is_refused(root, claude_log, capsys):
-    factory_build(root)
-    err = refused(root, claude_log, capsys, "integration", "--ad-hoc")
-    assert "--build <build>" in err
+def test_7_a_target_role_runs_in_the_build_with_the_roots_persona(factory, started):
+    factory.built()
+    persona(factory.project, "INTEGRATION_ENGINEER.md", "the build's own copy\n")
+    run, _ = started(factory, "integration", "--build", BUILD, "--ad-hoc")
+    assert run["cwd"] == str(factory.project)
+    assert run["argv"] == system_prompt("INTEGRATION_ENGINEER.md")
 
 
-@pytest.mark.parametrize("role", ["reviewer", "integration", "coding"])
-def test_9_a_builds_name_as_project_is_refused_naming_build(role, root, claude_log, capsys):
-    factory_build(root)
-    err = refused(root, claude_log, capsys, role, "--project", B)
-    assert f"did you mean --build {B}?" in err
+def test_9_a_target_role_without_build(factory, refused):
+    assert "--build <build>" in refused(factory, "integration")
 
 
 @pytest.mark.parametrize("role", ["reviewer", "integration", "coding"])
-def test_9_a_checkout_as_project_is_refused(role, root, checkout, claude_log, capsys):
-    err = refused(root, claude_log, capsys, role, "--project", str(checkout))
-    assert "takes no --project" in err
+def test_9_a_builds_name_as_project(factory, refused, role):
+    factory.scaffold()
+    err = refused(factory, role, "--project", BUILD)
+    assert f"did you mean --build {BUILD}?" in err
+
+
+@pytest.mark.parametrize("role", ["reviewer", "integration", "coding"])
+def test_9_a_checkout_as_project(factory, checkout, refused, role):
+    assert f"the {role!r} role takes no --project" in refused(factory, role, "--project", str(checkout))
 
 
 @pytest.mark.parametrize("role", ["integration", "coding"])
-def test_9_a_missing_build_is_refused(role, root, claude_log, capsys):
-    err = refused(root, claude_log, capsys, role, "--build", "nosuch")
-    assert "data/nosuch" in err
+def test_9_a_missing_build(factory, refused, role):
+    assert "no build directory data/nope" in refused(factory, role, "--build", "nope")
 
 
-def test_10_coding_runs_at_the_root(root, claude_log):
-    assert session_cmd(root, "coding") == 0
-    assert Path(only_run(claude_log)["cwd"]).resolve() == root
+def test_10_coding_runs_at_the_root(factory, started):
+    run, _ = started(factory, "coding")
+    assert run["cwd"] == str(factory.root)
 
 
-def test_10_coding_runs_in_the_build(root, claude_log):
-    project = factory_build(root)
-    assert session_cmd(root, "coding", "--build", B) == 0
-    run = only_run(claude_log)
-    assert Path(run["cwd"]).resolve() == project.resolve()
-    assert run["argv"] == ["--append-system-prompt", TEXT["coding"]]
+def test_10_coding_runs_in_a_build(factory, started):
+    factory.scaffold()
+    persona(factory.project, "CLAUDE_CODING_AGENT.md", "build coder\n")
+    run, _ = started(factory, "coding", "--build", BUILD)
+    assert run["cwd"] == str(factory.project)
 
 
 @pytest.mark.parametrize(
-    "argv, guard",
+    "role, guard", [("architect", "off"), ("reviewer", "off"), ("integration", None), ("coding", None)]
+)
+def test_11_the_shell_guard_and_the_environment(factory, started, monkeypatch, role, guard):
+    factory.scaffold()
+    persona(factory.project, "CLAUDE_CODING_AGENT.md", "build coder\n")
+    monkeypatch.setenv(GUARD, "off")
+    monkeypatch.setenv("CLAUDE_CODE_MARKER", "kept-value")
+    args = [role] if role != "integration" else [role, "--build", BUILD, "--ad-hoc"]
+    run, err = started(factory, *args)
+    assert run["env"].get(GUARD) == guard
+    expected = {name: value for name, value in os.environ.items() if name != GUARD}
+    assert {name: run["env"].get(name) for name in expected} == expected
+    assert f"shell guard {'off' if guard else 'on'}" in err
+    assert session_env(role) == {**expected, **({GUARD: guard} if guard else {})}
+
+
+# ---- 12: reviewer --plan --------------------------------------------------------------------------
+
+
+def test_12_plan_review_of_a_missing_build(factory, refused):
+    assert "no build directory data/nope" in refused(factory, "reviewer", "--plan", "nope")
+
+
+def test_12_plan_review_of_a_build_with_no_plan(factory, refused):
+    factory.scaffold()
+    assert "no plan yet" in refused(factory, "reviewer", "--plan", BUILD)
+
+
+@pytest.mark.parametrize("role", ["architect", "integration", "coding"])
+def test_12_plan_review_for_another_role(factory, refused, role):
+    factory.scaffold().plan()
+    args = [role, "--plan", BUILD]
+    if role == "integration":
+        # A target role has no directory without --build, so the pipeline stops before the plan.
+        with pytest.raises(ValueError, match="the 'reviewer' role"):
+            session_stage_prompt(factory.root, role, plan=BUILD)
+        assert "--build <build>" in refused(factory, *args)
+    else:
+        assert "the 'reviewer' role" in refused(factory, *args)
+
+
+def test_12_plan_review_of_a_finished_build(factory, refused):
+    factory.finished()
+    assert f"deltactl session reviewer --build {BUILD}" in refused(factory, "reviewer", "--plan", BUILD)
+
+
+def test_12_plan_review_of_a_build_started_but_short(factory, refused):
+    factory.scaffold().plan().state(1)
+    assert f"deltactl session reviewer --build {BUILD}" in refused(factory, "reviewer", "--plan", BUILD)
+
+
+def test_12_plan_review_starts_on_a_plan(factory, started):
+    factory.scaffold().plan()
+    run, _ = started(factory, "reviewer", "--plan", BUILD)
+    report = factory.reports / f"AR_MODE1_PREREVIEW_{BUILD}.md"
+    assert run["cwd"] == str(factory.root)
+    assert run["argv"] == [
+        *system_prompt("ADVERSARIAL_REVIEWER.md"),
+        f"Mode 1 plan review of {BUILD} (data/{BUILD}): its synthesized milestones, before the "
+        f"build. Write the report to {report}.",
+    ]
+
+
+def test_12_plan_review_names_the_first_free_report(factory, started):
+    factory.scaffold().plan()
+    write(factory.reports / f"AR_MODE1_PREREVIEW_{BUILD}.md", "first\n")
+    write(factory.reports / f"AR_MODE1_PREREVIEW_{BUILD}_r2.md", "second\n")
+    run, _ = started(factory, "reviewer", "--plan", BUILD)
+    third = factory.reports / f"AR_MODE1_PREREVIEW_{BUILD}_r3.md"
+    assert run["argv"][-1].endswith(f"Write the report to {third}.")
+
+
+# ---- 13-16 ----------------------------------------------------------------------------------------
+
+
+def test_13_architect_build_refused_on_another_owners_step(factory, refused):
+    factory.scaffold()
+    err = refused(factory, "architect", "--build", BUILD)
+    assert (
+        f"the next step on {BUILD} is not the Framework Architect's:\n"
+        "  Next — Operator: plan the build's directives\n"
+        f"    deltactl plan --directive <directive> ... --build {BUILD}\n"
+    ) in err
+    assert "--ad-hoc" not in err
+
+
+def test_13_architect_build_starts_on_the_architects_step(factory, started):
+    factory.scaffold().plan()
+    run, _ = started(factory, "architect", "--build", BUILD)
+    assert run["argv"][-1] == step(BUILD, "plan review", WARNINGS_ACTION)
+
+
+def _session_build(tmp_path):
+    write(tmp_path / ".delta" / "session.json", json.dumps({"project": BUILD}))
+
+
+def test_14_bare_reviewer_refused_while_a_review_is_due(factory, tmp_path, refused):
+    factory.scaffold().plan().warnings()
+    _session_build(tmp_path)
+    err = refused(factory, "reviewer")
+    assert f"deltactl session reviewer --plan {BUILD}" in err and "--ad-hoc" in err
+
+
+def test_14_ad_hoc_starts_the_reviewer_bare_while_a_review_is_due(factory, tmp_path, started):
+    factory.scaffold().plan().warnings()
+    _session_build(tmp_path)
+    run, _ = started(factory, "reviewer", "--ad-hoc")
+    assert run["argv"] == system_prompt("ADVERSARIAL_REVIEWER.md")
+
+
+def test_14_bare_reviewer_starts_once_no_review_is_due(factory, tmp_path, started):
+    factory.scaffold().plan().state(1)
+    _session_build(tmp_path)
+    run, _ = started(factory, "reviewer")
+    assert run["argv"] == system_prompt("ADVERSARIAL_REVIEWER.md")
+
+
+def test_15_plan_with_build_exits_at_parse(factory, claude):
+    factory.scaffold().plan()
+    with pytest.raises(SystemExit) as exit_info:
+        main(factory.argv("session", "reviewer", "--plan", BUILD, "--build", BUILD))
+    assert exit_info.value.code == 2
+    assert claude.runs() == []
+
+
+@pytest.mark.parametrize(
+    "args",
     [
-        (("architect",), "off"),
-        (("reviewer", "--ad-hoc"), "off"),
-        (("integration", "--build", B, "--ad-hoc"), None),
-        (("coding", "--build", B), None),
+        ["reviewer", "--plan", BUILD, "--ad-hoc"],
+        ["reviewer", "--build", BUILD, "--ad-hoc"],
+        ["architect", "--build", BUILD, "--ad-hoc"],
     ],
 )
-def test_11_the_shell_guard_in_each_roles_environment(
-    argv, guard, root, claude_log, monkeypatch, capsys
-):
-    factory_build(root)
-    monkeypatch.setenv(GUARD, "off")
-    monkeypatch.setenv("ROLES_PASS_THROUGH", "kept")
-    assert session_cmd(root, *argv) == 0
-    env = only_run(claude_log)["env"]
-    assert env.get(GUARD) == guard
-    assert env["ROLES_PASS_THROUGH"] == "kept"
-    assert f"shell guard {'off' if guard else 'on'}" in capsys.readouterr().err
+def test_15_ad_hoc_starts_no_stage(factory, refused, args):
+    factory.scaffold().plan()
+    assert "--ad-hoc starts no stage" in refused(factory, *args)
 
 
-def test_11_session_env_drops_only_the_guard(monkeypatch):
-    monkeypatch.setenv(GUARD, "off")
-    monkeypatch.setenv("ROLES_PASS_THROUGH", "kept")
-    for role in ("architect", "reviewer"):
-        env = roles.session_env(role)
-        assert env[GUARD] == "off" and env["ROLES_PASS_THROUGH"] == "kept"
-    for role in ("integration", "coding", "qa"):
-        env = roles.session_env(role)
-        assert GUARD not in env and env["ROLES_PASS_THROUGH"] == "kept"
+def test_15_integration_build_ad_hoc_runs_bare_in_the_build(factory, started):
+    factory.built()
+    run, _ = started(factory, "integration", "--build", BUILD, "--ad-hoc")
+    assert run["cwd"] == str(factory.project)
+    assert run["argv"] == system_prompt("INTEGRATION_ENGINEER.md")
 
 
-# --------------------------------------------------------------------------------------------
-# 12: reviewer --plan
-# --------------------------------------------------------------------------------------------
+def test_15_coding_build_ad_hoc_runs_bare_in_the_build(factory, started):
+    factory.scaffold()
+    persona(factory.project, "CLAUDE_CODING_AGENT.md", "build coder\n")
+    run, _ = started(factory, "coding", "--build", BUILD, "--ad-hoc")
+    assert run["cwd"] == str(factory.project)
+    assert run["argv"] == ["--append-system-prompt", "build coder\n"]
 
 
-def test_12_plan_on_a_missing_build_is_refused(root, claude_log, capsys):
-    err = refused(root, claude_log, capsys, "reviewer", "--plan", "nosuch")
-    assert "data/nosuch" in err
+def test_16_integration_refused_before_the_gates_stage(factory, refused):
+    factory.scaffold().plan().state(1)
+    err = refused(factory, "integration", "--build", BUILD)
+    assert (
+        f"the next step on {BUILD} is not the Integration Engineer's:\n"
+        "  Next — Operator: run the build's milestones\n"
+        f"    deltactl run --build {BUILD}\n"
+        "For other integration work, pass --ad-hoc.\n"
+    ) in err
 
 
-def test_12_plan_on_a_build_with_no_plan_is_refused(root, claude_log, capsys):
-    factory_build(root, plan=False)
-    assert "no plan" in refused(root, claude_log, capsys, "reviewer", "--plan", B)
+def test_16_ad_hoc_starts_integration_before_the_gates_stage(factory, started):
+    factory.scaffold().plan().state(1)
+    run, _ = started(factory, "integration", "--build", BUILD, "--ad-hoc")
+    assert run["argv"] == system_prompt("INTEGRATION_ENGINEER.md")
 
 
-def test_12_plan_for_another_role_is_refused(root, claude_log, capsys):
-    factory_build(root)
-    assert "the 'reviewer' role" in refused(root, claude_log, capsys, "architect", "--plan", B)
-
-
-def test_12_plan_on_a_finished_build_is_refused_naming_build(root, claude_log, capsys):
-    foreman(factory_build(root), 2)
-    err = refused(root, claude_log, capsys, "reviewer", "--plan", B)
-    assert f"deltactl session reviewer --build {B}" in err
-
-
-def test_12_plan_with_no_plan_yet_names_the_plan_command(root, claude_log, capsys):
-    factory_build(root, plan=False)
-    err = refused(root, claude_log, capsys, "reviewer", "--plan", B)
-    assert f"no plan yet (deltactl plan --directive <directive> ... --build {B})" in err
-
-
-def test_12_plan_on_a_build_started_but_short_is_refused_naming_build(root, claude_log, capsys):
-    foreman(factory_build(root), 1)
-    err = refused(root, claude_log, capsys, "reviewer", "--plan", B)
-    assert f"deltactl session reviewer --build {B}" in err
-
-
-def test_12_plan_starts_on_a_plan_naming_the_mode1_report(root, claude_log):
-    factory_build(root)
-    assert session_cmd(root, "reviewer", "--plan", B) == 0
-    report = root / ".ai" / "reports" / f"AR_MODE1_PREREVIEW_{B}.md"
-    assert only_run(claude_log)["argv"] == [
-        "--append-system-prompt",
-        TEXT["reviewer"],
-        f"Mode 1 plan review of {B} (data/{B}): its synthesized milestones, before the build. "
-        f"Write the report to {report}.",
-    ]
-
-
-def test_12_plan_names_r3_when_the_report_and_r2_exist(root, claude_log):
-    factory_build(root)
-    write(reports(root) / f"AR_MODE1_PREREVIEW_{B}.md")
-    write(reports(root) / f"AR_MODE1_PREREVIEW_{B}_r2.md")
-    assert session_cmd(root, "reviewer", "--plan", B) == 0
-    prompt = only_run(claude_log)["argv"][-1]
-    assert prompt.endswith(f"Write the report to {reports(root)}/AR_MODE1_PREREVIEW_{B}_r3.md.")
-
-
-# --------------------------------------------------------------------------------------------
-# 13 and 21: architect --build
-# --------------------------------------------------------------------------------------------
-
-
-def test_13_architect_build_is_refused_on_another_owners_step(root, claude_log, capsys):
-    foreman(factory_build(root), 1)
-    err = refused(root, claude_log, capsys, "architect", "--build", B)
-    assert f"the next step on {B} is not the Framework Architect's:" in err
-    assert "  Next — Operator: resume the build" in err
-    assert f"deltactl run --build {B}" in err
-
-
-def test_21a_architect_build_on_a_factory_builds_architect_step(root, claude_log):
-    factory_build(root)
-    assert session_cmd(root, "architect", "--build", B) == 0
-    warnings = reports(root) / f"PLAN_WARNINGS_{B}.md"
-    run = only_run(claude_log)
+def test_16_and_21c_integration_on_the_gates_step(factory, started):
+    factory.built()
+    run, _ = started(factory, "integration", "--build", BUILD)
+    assert run["cwd"] == str(factory.project)
     assert run["argv"] == [
-        "--append-system-prompt",
-        TEXT["architect"],
-        f"Build {B} (data/{B}), stage 'plan review'. Your step: "
-        + WARNINGS_STEP.format(warnings=warnings)
-        + ".",
+        *system_prompt("INTEGRATION_ENGINEER.md"),
+        step(BUILD, "gates", GATE_ACTION),
     ]
-    assert Path(run["cwd"]).resolve() == root
 
 
-def test_21b_architect_build_on_a_satellite_builds_gates_step(root, sat, claude_log):
-    project = satellite_build(root, sat)
-    write(reports(sat) / f"REVIEW_BRIEF_{B}.md")
-    foreman(project, 2)
-    assert session_cmd(root, "architect", "--build", B) == 0
+# ---- 17: satellite builds -------------------------------------------------------------------------
+
+
+def test_17a_architect_build_refused_on_another_owners_step(satellite, refused):
+    satellite.scaffold()
+    err = refused(satellite, "architect", "--build", BUILD)
+    assert (
+        f"the next step on {BUILD} is not the Project Architect's:\n"
+        "  Next — Operator: plan the build's directives\n"
+        f"    deltactl plan --directive <directive> ... --build {BUILD}\n"
+    ) in err
+
+
+def test_17a_and_21b_architect_build_starts_on_the_gates_step(satellite, started):
+    satellite.built()
+    run, _ = started(satellite, "architect", "--build", BUILD)
     action = (
         "the §7.2 gate span on the host (preflight, each directive's gate scripts through "
         "`deltactl gate run`, cleanup), one report per directive at "
-        f"{sat}/.ai/reports/GATE_<directive>_{B}.md"
+        f"{satellite.sat}/.ai/reports/GATE_<directive>_{BUILD}.md"
     )
-    assert only_run(claude_log)["argv"][-1] == (
-        f"Build {B} (data/{B}), stage 'gates'. Your step: {action}."
-    )
+    assert run["cwd"] == str(satellite.sat)
+    assert run["argv"] == ["--append-system-prompt", PA_TEXT, step(BUILD, "gates", action)]
 
 
-def test_21c_integration_build_on_a_factory_builds_gates_step(root, claude_log):
-    foreman(factory_build(root), 2)
-    assert session_cmd(root, "integration", "--build", B) == 0
-    assert only_run(claude_log)["argv"] == [
-        "--append-system-prompt",
-        TEXT["integration"],
-        f"Build {B} (data/{B}), stage 'gates'. Your step: {FACTORY_SPAN}.",
+def test_17b_integration_build_names_the_architect_session(satellite, refused):
+    satellite.built()
+    err = refused(satellite, "integration", "--build", BUILD)
+    assert f"deltactl session architect --build {BUILD}" in err
+
+
+def _without_brief(world) -> None:
+    (world.sat / ".ai" / "reports" / f"REVIEW_BRIEF_{BUILD}.md").unlink()
+
+
+def test_17c_reviewer_build_lists_the_brief_and_the_record(satellite, refused):
+    satellite.built((STEM, "SD_02_beta")).gate().gate("SD_02_beta")
+    (satellite.sat / ".ai" / "_directives" / "SD_02_beta.golden.md").unlink()
+    _without_brief(satellite)
+    err = refused(satellite, "reviewer", "--build", BUILD)
+    sat = satellite.sat
+    assert (
+        f"  {sat}/.ai/reports/REVIEW_BRIEF_{BUILD}.md (the Project Architect's review brief)\n" in err
+    )
+    assert (
+        f"  anchors for {STEM} (deltactl eval anchors --directive {STEM} --build {BUILD} "
+        f"--directives-dir {sat}/.ai/_directives)\n"
+    ) in err
+    assert "SD_02_beta" not in err
+
+
+def test_17c_reviewer_build_starts_with_the_givens(satellite, started, capsys):
+    satellite.built().gate().anchors()
+    assert main(satellite.argv("next", "--build", BUILD)) == 0
+    assert f"deltactl session reviewer --build {BUILD}" in capsys.readouterr().out
+    reports = satellite.sat / ".ai" / "reports"
+    write(reports / f"AR_MODE2_BUILDREVIEW_{BUILD}.md", "first\n")
+    run, _ = started(satellite, "reviewer", "--build", BUILD)
+    sat, root = satellite.sat, satellite.root
+    assert run["cwd"] == str(root)
+    assert run["argv"] == [
+        *system_prompt("ADVERSARIAL_REVIEWER.md"),
+        f"Mode 2 build review of {BUILD} ({root}/data/{BUILD}), a build of the satellite {sat}. "
+        f"Read the brief {sat}/.ai/reports/REVIEW_BRIEF_{BUILD}.md first. The directives are in "
+        f"{sat}/.ai/_directives, the anchor records in {sat}/.ai/reports/anchors/{BUILD}, and the "
+        f"gate reports are {sat}/.ai/reports/GATE_<directive>_{BUILD}.md. Write the report to "
+        f"{reports}/AR_MODE2_BUILDREVIEW_{BUILD}_r2.md.",
     ]
 
 
-# --------------------------------------------------------------------------------------------
-# 14: a bare reviewer
-# --------------------------------------------------------------------------------------------
+def test_17d_plan_review_refused_without_the_brief(satellite, refused):
+    satellite.scaffold().plan()
+    err = refused(satellite, "reviewer", "--plan", BUILD)
+    brief = satellite.sat / ".ai" / "reports" / f"REVIEW_BRIEF_{BUILD}.md"
+    assert f"the Mode 1 review of {BUILD} has no brief yet: {brief}" in err
 
 
-def review_due(root: Path, operator_cwd: Path) -> None:
-    factory_build(root)
-    write(reports(root) / f"PLAN_WARNINGS_{B}.md")
-    write(operator_cwd / ".delta" / "session.json", json.dumps({"project": B}))
-    assert build_cycle(root, B).next.owner == REVIEWER
-
-
-def test_14_a_bare_reviewer_is_refused_while_a_review_is_due(root, operator_cwd, claude_log, capsys):
-    review_due(root, operator_cwd)
-    err = refused(root, claude_log, capsys, "reviewer")
-    assert f"deltactl session reviewer --plan {B}" in err
-    assert "--ad-hoc" in err
-
-
-def test_14_ad_hoc_starts_the_reviewer_with_no_stage_prompt(root, operator_cwd, claude_log):
-    review_due(root, operator_cwd)
-    assert session_cmd(root, "reviewer", "--ad-hoc") == 0
-    assert only_run(claude_log)["argv"] == ["--append-system-prompt", TEXT["reviewer"]]
-
-
-def test_14_a_bare_reviewer_starts_once_no_review_is_due(root, operator_cwd, claude_log):
-    factory_build(root)
-    write(operator_cwd / ".delta" / "session.json", json.dumps({"project": B}))
-    assert build_cycle(root, B).next.owner != REVIEWER
-    assert session_cmd(root, "reviewer") == 0
-    assert only_run(claude_log)["argv"] == ["--append-system-prompt", TEXT["reviewer"]]
-
-
-# --------------------------------------------------------------------------------------------
-# 15: the flags' exclusions
-# --------------------------------------------------------------------------------------------
-
-
-def test_15_plan_with_build_exits_at_parse(root, claude_log):
-    factory_build(root)
-    with pytest.raises(SystemExit) as exc:
-        session_cmd(root, "reviewer", "--plan", B, "--build", B)
-    assert exc.value.code == 2
-    assert runs(claude_log) == []
-
-
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ("reviewer", "--plan", B, "--ad-hoc"),
-        ("reviewer", "--build", B, "--ad-hoc"),
-        ("architect", "--build", B, "--ad-hoc"),
-    ],
-)
-def test_15_ad_hoc_with_a_stage_exits_2(argv, root, claude_log, capsys):
-    factory_build(root)
-    assert "--ad-hoc starts no stage" in refused(root, claude_log, capsys, *argv)
-
-
-@pytest.mark.parametrize("role", ["integration", "coding"])
-def test_15_build_ad_hoc_runs_bare_in_the_build(role, root, claude_log):
-    project = factory_build(root)
-    assert session_cmd(root, role, "--build", B, "--ad-hoc") == 0
-    run = only_run(claude_log)
-    assert Path(run["cwd"]).resolve() == project.resolve()
-    assert run["argv"] == ["--append-system-prompt", TEXT[role]]
-
-
-# --------------------------------------------------------------------------------------------
-# 16: integration --build
-# --------------------------------------------------------------------------------------------
-
-
-def test_16_integration_build_is_refused_before_the_gates(root, claude_log, capsys):
-    factory_build(root)
-    err = refused(root, claude_log, capsys, "integration", "--build", B)
-    assert f"the next step on {B} is not the Integration Engineer's:" in err
-    assert "Next — Framework Architect: disposition deltactl plan's detector warnings" in err
-    assert f"deltactl session architect --build {B}" in err
-    assert "For other integration work, pass --ad-hoc." in err
-
-
-def test_16_integration_build_ad_hoc_starts_with_no_stage_prompt(root, claude_log):
-    factory_build(root)
-    assert session_cmd(root, "integration", "--build", B, "--ad-hoc") == 0
-    assert only_run(claude_log)["argv"] == ["--append-system-prompt", TEXT["integration"]]
-
-
-def test_16_integration_build_on_the_gates_step_starts_with_the_step(root, claude_log):
-    foreman(factory_build(root), 2)
-    assert build_cycle(root, B).next.owner == INTEGRATION
-    assert session_cmd(root, "integration", "--build", B) == 0
-    prompt = only_run(claude_log)["argv"][-1]
-    assert "stage 'gates'" in prompt and FACTORY_SPAN in prompt
-
-
-# --------------------------------------------------------------------------------------------
-# 17: a satellite build
-# --------------------------------------------------------------------------------------------
-
-
-def test_17a_architect_build_is_refused_on_another_owners_step(root, sat, claude_log, capsys):
-    foreman(satellite_build(root, sat), 1)
-    err = refused(root, claude_log, capsys, "architect", "--build", B)
-    assert f"the next step on {B} is not the Project Architect's:" in err
-    assert "  Next — Operator: resume the build" in err
-    assert f"deltactl run --build {B}" in err
-
-
-def test_17a_architect_build_starts_on_its_own_step_in_the_satellite(root, sat, claude_log):
-    satellite_build(root, sat)
-    assert session_cmd(root, "architect", "--build", B) == 0
-    run = only_run(claude_log)
-    assert Path(run["cwd"]).resolve() == sat
-    assert run["argv"][:2] == ["--append-system-prompt", SAT_ARCHITECT]
-    assert run["argv"][2].startswith(f"Build {B} (data/{B}), stage 'plan review'. Your step: ")
-    assert len(run["argv"]) == 3
-
-
-def test_17b_integration_build_is_refused_naming_the_architect(root, sat, claude_log, capsys):
-    foreman(satellite_build(root, sat), 2)
-    err = refused(root, claude_log, capsys, "integration", "--build", B)
-    assert f"deltactl session architect --build {B}" in err
-
-
-def sat_review_ready(root: Path, sat: Path) -> Path:
-    """A satellite build at its last milestone, planned from `A` (a golden) and `Bx` (none)."""
-    project = satellite_build(root, sat, stems=("A", "Bx"))
-    foreman(project, 2)
-    write(sat / ".ai" / "_directives" / "A.golden.md", "# golden\n")
-    for stem in ("A", "Bx"):
-        write(reports(sat) / f"GATE_{stem}_{B}.md", "**Overall Result:** PASS\n")
-    return project
-
-
-def test_17c_reviewer_build_is_refused_listing_both_givens(root, sat, claude_log, capsys):
-    sat_review_ready(root, sat)
-    err = refused(root, claude_log, capsys, "reviewer", "--build", B)
-    assert (
-        f"{sat}/.ai/reports/REVIEW_BRIEF_{B}.md (the Project Architect's review brief)" in err
-    )
-    assert (
-        f"anchors for A (deltactl eval anchors --directive A --build {B} "
-        f"--directives-dir {sat}/.ai/_directives)" in err
-    )
-    assert "anchors for Bx" not in err
-
-
-def test_17c_reviewer_build_starts_with_both_givens(root, sat, claude_log):
-    sat_review_ready(root, sat)
-    write(reports(sat) / f"REVIEW_BRIEF_{B}.md")
-    write(reports(sat) / "anchors" / B / "A.json", "{}\n")
-    nxt = build_cycle(root, B).next
-    assert (nxt.owner, nxt.command) == (REVIEWER, f"deltactl session reviewer --build {B}")
-    write(reports(sat) / f"AR_MODE2_BUILDREVIEW_{B}.md")
-    assert session_cmd(root, "reviewer", "--build", B) == 0
-    run = only_run(claude_log)
-    assert Path(run["cwd"]).resolve() == root
+def test_17d_plan_review_starts_with_the_brief(satellite, started):
+    satellite.scaffold().plan().brief()
+    write(satellite.sat / ".ai" / "reports" / f"AR_MODE1_PREREVIEW_{BUILD}.md", "first\n")
+    # The framework root's reports play no part in the satellite's numbering.
+    write(satellite.root / ".ai" / "reports" / f"AR_MODE1_PREREVIEW_{BUILD}_r2.md", "other\n")
+    run, _ = started(satellite, "reviewer", "--plan", BUILD)
+    sat, root = satellite.sat, satellite.root
+    assert run["cwd"] == str(root)
     assert run["argv"] == [
-        "--append-system-prompt",
-        TEXT["reviewer"],
-        f"Mode 2 build review of {B} ({root}/data/{B}), a build of the satellite {sat}. Read the "
-        f"brief {sat}/.ai/reports/REVIEW_BRIEF_{B}.md first. The directives are in "
-        f"{sat}/.ai/_directives, the anchor records in {sat}/.ai/reports/anchors/{B}, and the gate "
-        f"reports are {sat}/.ai/reports/GATE_<directive>_{B}.md. Write the report to "
-        f"{sat}/.ai/reports/AR_MODE2_BUILDREVIEW_{B}_r2.md.",
-    ]
-
-
-def test_17d_reviewer_plan_is_refused_while_the_brief_is_absent(root, sat, claude_log, capsys):
-    satellite_build(root, sat)
-    err = refused(root, claude_log, capsys, "reviewer", "--plan", B)
-    assert f"{sat}/.ai/reports/REVIEW_BRIEF_{B}.md" in err
-
-
-def test_17d_reviewer_plan_starts_with_the_brief(root, sat, claude_log):
-    satellite_build(root, sat)
-    write(reports(sat) / f"REVIEW_BRIEF_{B}.md")
-    write(reports(sat) / f"AR_MODE1_PREREVIEW_{B}.md")
-    write(reports(root) / f"AR_MODE1_PREREVIEW_{B}.md")
-    write(reports(root) / f"AR_MODE1_PREREVIEW_{B}_r2.md")
-    assert session_cmd(root, "reviewer", "--plan", B) == 0
-    run = only_run(claude_log)
-    assert Path(run["cwd"]).resolve() == root
-    assert run["argv"] == [
-        "--append-system-prompt",
-        TEXT["reviewer"],
-        f"Mode 1 plan review of {B} ({root}/data/{B}), a build of the satellite {sat}: its "
+        *system_prompt("ADVERSARIAL_REVIEWER.md"),
+        f"Mode 1 plan review of {BUILD} ({root}/data/{BUILD}), a build of the satellite {sat}: its "
         f"synthesized milestones, before the build. Read the brief "
-        f"{sat}/.ai/reports/REVIEW_BRIEF_{B}.md first. The directives are in "
-        f"{sat}/.ai/_directives. Write the report to {sat}/.ai/reports/AR_MODE1_PREREVIEW_{B}_r2.md.",
+        f"{sat}/.ai/reports/REVIEW_BRIEF_{BUILD}.md first. The directives are in "
+        f"{sat}/.ai/_directives. Write the report to "
+        f"{sat}/.ai/reports/AR_MODE1_PREREVIEW_{BUILD}_r2.md.",
     ]
 
 
-def test_17e_reviewer_plan_on_a_satellite_build_with_no_plan(root, sat, claude_log, capsys):
-    satellite_build(root, sat, plan=False)
-    assert "no plan" in refused(root, claude_log, capsys, "reviewer", "--plan", B)
+def test_17e_plan_review_with_no_plan(satellite, refused):
+    satellite.scaffold().brief()
+    assert "no plan" in refused(satellite, "reviewer", "--plan", BUILD)
 
 
-def test_17e_reviewer_plan_on_a_started_satellite_build(root, sat, claude_log, capsys):
-    foreman(satellite_build(root, sat), 1)
-    write(reports(sat) / f"REVIEW_BRIEF_{B}.md")
-    err = refused(root, claude_log, capsys, "reviewer", "--plan", B)
-    assert f"deltactl session reviewer --build {B}" in err
+def test_17e_plan_review_of_a_started_build(satellite, refused):
+    satellite.scaffold().plan().brief().state(1)
+    err = refused(satellite, "reviewer", "--plan", BUILD)
+    assert f"deltactl session reviewer --build {BUILD}" in err
 
 
-# --------------------------------------------------------------------------------------------
-# 18: the architect between builds
-# --------------------------------------------------------------------------------------------
+# ---- 18: the architect between builds -------------------------------------------------------------
 
 
-def test_18a_a_bare_architect_runs_the_roots_persona_at_the_root(root, claude_log):
-    assert session_cmd(root, "architect") == 0
-    run = only_run(claude_log)
-    assert Path(run["cwd"]).resolve() == root
-    assert run["argv"] == ["--append-system-prompt", TEXT["architect"]]
+def test_18a_bare_architect_is_the_frameworks(satellite, started):
+    run, _ = started(satellite, "architect")
+    assert run["cwd"] == str(satellite.root)
+    assert run["argv"] == system_prompt("FRAMEWORK_ARCHITECT.md")
 
 
-def test_18b_architect_project_as_an_absolute_path(root, sat, claude_log):
-    assert session_cmd(root, "architect", "--project", str(sat)) == 0
-    run = only_run(claude_log)
-    assert Path(run["cwd"]).resolve() == sat
-    assert run["argv"] == ["--append-system-prompt", SAT_ARCHITECT]
+def test_18b_architect_project_absolute(satellite, started):
+    run, _ = started(satellite, "architect", "--project", str(satellite.sat))
+    assert run["cwd"] == str(satellite.sat)
+    assert run["argv"] == ["--append-system-prompt", PA_TEXT]
 
 
-def test_18c_architect_project_under_home(root, sat, claude_log, home):
-    assert sat.parent == home.resolve()
-    assert session_cmd(root, "architect", "--project", "~/sat") == 0
-    run = only_run(claude_log)
-    assert Path(run["cwd"]).resolve() == sat
-    assert run["argv"] == ["--append-system-prompt", SAT_ARCHITECT]
+def test_18c_architect_project_under_home(satellite, started, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path.resolve()))
+    run, _ = started(satellite, "architect", "--project", "~/sat")
+    assert run["cwd"] == str(satellite.sat)
+    assert run["argv"] == ["--append-system-prompt", PA_TEXT]
 
 
-def test_18d_project_naming_a_builds_path_is_refused(root, claude_log, capsys):
-    project = factory_build(root)
-    err = refused(root, claude_log, capsys, "architect", "--project", str(project))
-    assert "PROJECT_ARCHITECT.md" in err
+def test_18d_project_naming_a_builds_path(factory, refused):
+    factory.scaffold()
+    assert "PROJECT_ARCHITECT.md" in refused(factory, "architect", "--project", str(factory.project))
 
 
-def test_18d_project_naming_a_build_is_refused_naming_build(root, claude_log, capsys):
-    factory_build(root)
-    err = refused(root, claude_log, capsys, "architect", "--project", B)
-    assert f"did you mean --build {B}?" in err
+def test_18d_project_naming_a_builds_name(factory, refused):
+    factory.scaffold()
+    assert f"did you mean --build {BUILD}?" in refused(factory, "architect", "--project", BUILD)
 
 
-def test_18e_project_with_build_is_refused(root, sat, claude_log, capsys):
-    satellite_build(root, sat)
-    err = refused(root, claude_log, capsys, "architect", "--project", str(sat), "--build", B)
+def test_18e_project_with_build(satellite, refused):
+    satellite.scaffold().plan()
+    err = refused(satellite, "architect", "--project", str(satellite.sat), "--build", BUILD)
     assert "not both" in err
 
 
-def test_18f_console_is_not_a_role(root, claude_log, capsys):
-    err = refused(root, claude_log, capsys, "console")
-    assert "'console' is not a built-in role" in err
-    assert "architect, coding, integration, reviewer" in err
+def test_18f_console_is_not_a_role(factory, refused):
+    err = refused(factory, "console")
+    assert "'console' is not a built-in role (architect, coding, integration, reviewer)" in err
 
 
-# --------------------------------------------------------------------------------------------
-# 19: reviewer --build's givens
-# --------------------------------------------------------------------------------------------
+# ---- 19: --build ----------------------------------------------------------------------------------
 
 
-def factory_review(root: Path) -> Path:
-    write(root / ".ai" / "_directives" / f"{SD}.golden.md", "# golden\n")
-    return factory_build(root)
+def test_19a_review_with_no_givens(factory, refused):
+    factory.built()
+    write(factory.root / ".ai" / "_directives" / "SD_02_beta.golden.md", "x\n")
+    err = refused(factory, "reviewer", "--build", BUILD)
+    assert f"PRECONDITIONS_{BUILD}.md" in err
+    for stem in (STEM, "SD_02_beta"):
+        assert f"deltactl eval anchors --directive {stem} --build {BUILD}" in err
 
 
-def test_19a_reviewer_build_with_no_givens(root, claude_log, capsys):
-    factory_review(root)
-    err = refused(root, claude_log, capsys, "reviewer", "--build", B)
-    assert f"PRECONDITIONS_{B}.md" in err
-    assert f"deltactl eval anchors --directive {SD} --build {B}" in err
+def test_19b_review_with_a_record_absent(factory, refused):
+    factory.built().preconditions()
+    err = refused(factory, "reviewer", "--build", BUILD)
+    assert f"deltactl eval anchors --directive {STEM} --build {BUILD}" in err
+    assert "PRECONDITIONS" not in err
 
 
-def test_19b_reviewer_build_with_a_record_absent(root, claude_log, capsys):
-    factory_review(root)
-    write(reports(root) / f"PRECONDITIONS_{B}.md")
-    err = refused(root, claude_log, capsys, "reviewer", "--build", B)
-    assert f"deltactl eval anchors --directive {SD} --build {B}" in err
-    assert f"PRECONDITIONS_{B}.md" not in err
-
-
-def test_19c_reviewer_build_with_both_present_starts(root, claude_log):
-    factory_review(root)
-    write(reports(root) / f"PRECONDITIONS_{B}.md")
-    write(reports(root) / "anchors" / B / f"{SD}.json", "{}\n")
-    assert session_cmd(root, "reviewer", "--build", B) == 0
-    run = only_run(claude_log)
-    assert Path(run["cwd"]).resolve() == root
+def test_19c_review_with_the_givens(factory, started):
+    factory.built().preconditions().anchors()
+    run, _ = started(factory, "reviewer", "--build", BUILD)
+    root = factory.root
+    assert run["cwd"] == str(root)
     assert run["argv"] == [
-        "--append-system-prompt",
-        TEXT["reviewer"],
-        f"Mode 2 build review of {B} (data/{B}): the preconditions are "
-        f"{root}/.ai/reports/PRECONDITIONS_{B}.md, the anchor records are in "
-        f"{root}/.ai/reports/anchors/{B}. Write the report to "
-        f"{root}/.ai/reports/AR_MODE2_BUILDREVIEW_{B}.md.",
+        *system_prompt("ADVERSARIAL_REVIEWER.md"),
+        f"Mode 2 build review of {BUILD} (data/{BUILD}): the preconditions are "
+        f"{root}/.ai/reports/PRECONDITIONS_{BUILD}.md, the anchor records are in "
+        f"{root}/.ai/reports/anchors/{BUILD}. Write the report to "
+        f"{root}/.ai/reports/AR_MODE2_BUILDREVIEW_{BUILD}.md.",
     ]
 
 
-def test_19d_build_on_an_open_role_exits_2(root, claude_log, capsys):
-    factory_build(root)
-    assert "never --build" in refused(root, claude_log, capsys, "qa", "--build", B)
+def test_19d_build_on_an_open_role(factory, checkout, refused):
+    factory.scaffold()
+    assert "never --build" in refused(factory, "scribe", "--build", BUILD)
 
 
-def test_19e_build_on_a_build_with_no_directory_exits_2(root, claude_log, capsys):
-    assert "data/nosuch" in refused(root, claude_log, capsys, "reviewer", "--build", "nosuch")
+@pytest.mark.parametrize("role", ["architect", "reviewer", "integration", "coding"])
+def test_19e_build_with_no_directory(factory, refused, role):
+    assert "no build directory data/nope" in refused(factory, role, "--build", "nope")
 
 
-# --------------------------------------------------------------------------------------------
-# 20: the architect's banner
-# --------------------------------------------------------------------------------------------
-
-HINT = "For a satellite's Project Architect: --project <satellite checkout>, or --build <satellite build>"
+# ---- 20-22: the banner ----------------------------------------------------------------------------
 
 
-def stderr_lines(capsys) -> list[str]:
-    return capsys.readouterr().err.splitlines()
+def test_20_bare_architect_under_home(factory, started, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path.resolve()))
+    _, err = started(factory, "architect")
+    assert err.splitlines()[:2] == ["Framework Architect (framework) — ~/fw", HINT]
+    assert err.splitlines()[2].startswith("session architect: persona ")
 
 
-def test_20_bare_architect_names_the_framework_architect_and_the_hint(root, claude_log, capsys):
-    assert session_cmd(root, "architect") == 0
-    lines = stderr_lines(capsys)
-    assert lines[:2] == ["Framework Architect (framework) — ~/fw", HINT]
-
-
-def test_20_architect_project_names_the_project_architect(root, sat, claude_log, capsys):
-    assert session_cmd(root, "architect", "--project", str(sat)) == 0
-    lines = stderr_lines(capsys)
-    assert lines[0] == "Project Architect (satellite) — ~/sat"
-    assert HINT not in lines
-
-
-def test_20_architect_build_of_a_satellite_build(root, sat, claude_log, capsys):
-    satellite_build(root, sat)
-    assert session_cmd(root, "architect", "--build", B) == 0
-    lines = stderr_lines(capsys)
-    assert lines[0] == "Project Architect (satellite) — ~/sat"
-    assert HINT not in lines
-
-
-def test_20_architect_build_of_a_factory_build_outside_home(
-    root, claude_log, capsys, monkeypatch, tmp_path
-):
-    elsewhere = tmp_path / "elsewhere-home"
-    elsewhere.mkdir()
-    monkeypatch.setenv("HOME", str(elsewhere))
-    factory_build(root)
-    assert session_cmd(root, "architect", "--build", B) == 0
-    lines = stderr_lines(capsys)
-    assert lines[0] == f"Framework Architect (framework) — {root}"
-    assert HINT not in lines
-
-
-def test_20_another_role_prints_no_architect_line(root, claude_log, capsys):
-    assert session_cmd(root, "reviewer", "--ad-hoc") == 0
-    err = capsys.readouterr().err
-    assert "Architect (" not in err and HINT not in err
-
-
-def test_20_a_refused_architect_build_prints_no_architect_line(root, claude_log, capsys):
-    foreman(factory_build(root), 1)
-    err = refused(root, claude_log, capsys, "architect", "--build", B)
-    assert "Framework Architect (framework)" not in err
+def test_20_architect_project(satellite, started, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path.resolve()))
+    _, err = started(satellite, "architect", "--project", str(satellite.sat))
+    assert err.splitlines()[0] == "Project Architect (satellite) — ~/sat"
     assert HINT not in err
 
 
-# --------------------------------------------------------------------------------------------
-# 23–26: a checkout's own role
-# --------------------------------------------------------------------------------------------
+def test_20_architect_build_of_a_satellite(satellite, started, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path.resolve()))
+    satellite.scaffold().plan()
+    _, err = started(satellite, "architect", "--build", BUILD)
+    assert err.splitlines()[0] == "Project Architect (satellite) — ~/sat"
+    assert HINT not in err
 
 
-@pytest.mark.parametrize("name", ["..", "q/a", "q-a", "q.a", "Qa", "1qa"])
-def test_23_a_name_outside_the_form_builds_no_path(name, root, checkout, claude_log, capsys, monkeypatch):
-    def no_path(*args, **kwargs):
+def test_20_architect_build_of_a_factory_build_outside_home(factory, started, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path.resolve() / "home"))
+    factory.scaffold().plan()
+    _, err = started(factory, "architect", "--build", BUILD)
+    assert err.splitlines()[0] == f"Framework Architect (framework) — {factory.root}"
+    assert HINT not in err
+
+
+def test_20_another_role_has_no_banner(factory, started):
+    _, err = started(factory, "reviewer", "--ad-hoc")
+    assert "Architect (" not in err and HINT not in err
+    assert session_banner("reviewer", factory.root, None, flagged=False) == []
+
+
+def test_20_the_home_itself_is_a_tilde(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    lines = session_banner("architect", tmp_path, None, flagged=True)
+    assert lines == ["Framework Architect (framework) — ~"]
+
+
+# ---- 23-26: open roles ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["a..b", "a/b", "my-role", "a.b", "Scribe", "1scribe"])
+def test_23_a_name_outside_the_form(factory, checkout, refused, monkeypatch, name):
+    def unreachable(*args, **kwargs):
         raise AssertionError("a persona path was built")
 
-    monkeypatch.setattr(roles, "persona_path", no_path)
-    err = refused(root, claude_log, capsys, name, "--project", str(checkout))
-    assert "is not a role name" in err
-    assert "[a-z][a-z0-9_]*" in err
+    for attribute in ("persona_path", "project_persona"):
+        monkeypatch.setattr(f"delta_console.roles.{attribute}", unreachable)
+    err = refused(factory, name, "--project", str(checkout))
+    assert "is not a role name: a role is [a-z][a-z0-9_]* (lower case, a letter first)." in err
 
 
 @pytest.mark.parametrize("role", ["reviewer", "integration", "coding"])
-def test_24_a_builtin_role_never_runs_a_checkouts_persona(role, root, tmp_path, claude_log, capsys):
-    factory_build(root)
-    other = tmp_path / "role-checkout"
-    persona = write(other / "blueprints" / "personas" / roles.project_persona(role), "checkout's own\n")
-    assert persona.name == f"PROJECT_{role.upper()}.md"
-    assert roles.session_satellite(root, role, project=str(other)) is None
-    refused(root, claude_log, capsys, role, "--project", str(other))
-    own = {"reviewer": ("--ad-hoc",), "integration": ("--build", B, "--ad-hoc"), "coding": ()}
-    assert session_cmd(root, role, *own[role]) == 0
-    assert only_run(claude_log)["argv"] == ["--append-system-prompt", TEXT[role]]
+def test_24_a_built_in_role_never_runs_a_checkouts_persona(factory, checkout, started, refused, role):
+    persona(checkout, f"PROJECT_{role.upper()}.md", "a hijacking persona\n")
+    factory.scaffold()
+    assert session_satellite(factory.root, role, project=str(checkout)) is None
+    refused(factory, role, "--project", str(checkout))
+    args = [role] if role != "integration" else [role, "--build", BUILD, "--ad-hoc"]
+    run, _ = started(factory, *args)
+    name = SESSION_PERSONAS[role]
+    assert run["argv"] == system_prompt(name)
 
 
-def test_25_persona_path_of_an_open_role_and_the_architect(root, checkout):
+def test_25_the_checkouts_persona_paths(tmp_path, checkout):
     personas = checkout / "blueprints" / "personas"
-    assert roles.persona_path(root, "qa", checkout) == personas / "PROJECT_QA.md"
-    assert roles.persona_path(root, "architect", checkout) == personas / "PROJECT_ARCHITECT.md"
+    assert persona_path(tmp_path, "scribe", satellite=checkout) == personas / "PROJECT_SCRIBE.md"
+    assert persona_path(tmp_path, "architect", satellite=checkout) == personas / "PROJECT_ARCHITECT.md"
 
 
-@pytest.mark.parametrize("form", ["absolute", "home"])
-def test_25_an_open_role_runs_in_its_checkout(form, root, checkout, claude_log, capsys, monkeypatch):
+@pytest.mark.parametrize("form", ["absolute", "tilde"])
+def test_25_an_open_role_runs_in_the_checkout(factory, checkout, started, monkeypatch, tmp_path, form):
+    monkeypatch.setenv("HOME", str(tmp_path.resolve()))
     monkeypatch.setenv(GUARD, "off")
-    monkeypatch.setenv("ROLES_PASS_THROUGH", "kept")
     project = str(checkout) if form == "absolute" else "~/checkout"
-    assert session_cmd(root, "qa", "--project", project) == 0
-    run = only_run(claude_log)
-    assert Path(run["cwd"]).resolve() == checkout
-    assert run["argv"] == ["--append-system-prompt", "the checkout's qa persona\n"]
+    run, err = started(factory, "scribe", "--project", project)
+    assert run["cwd"] == str(checkout)
+    assert run["argv"] == ["--append-system-prompt", "the scribe's persona\n"]
     assert GUARD not in run["env"]
-    assert run["env"]["ROLES_PASS_THROUGH"] == "kept"
-    err = capsys.readouterr().err
-    assert "shell guard on" in err
-    assert "Architect" not in err
+    expected = {name: value for name, value in os.environ.items() if name != GUARD}
+    assert {name: run["env"].get(name) for name in expected} == expected
+    assert "shell guard on" in err and "Architect (" not in err and HINT not in err
 
 
-def test_25_an_open_role_with_build(root, checkout, claude_log, capsys):
-    factory_build(root)
-    err = refused(root, claude_log, capsys, "qa", "--project", str(checkout), "--build", B)
-    assert "never --build" in err
+@pytest.mark.parametrize(
+    "extra, message",
+    [(["--build", BUILD], "never --build"), (["--plan", BUILD], "the 'reviewer' role")],
+)
+def test_25_an_open_role_takes_no_stage(factory, checkout, refused, extra, message):
+    factory.scaffold().plan()
+    assert message in refused(factory, "scribe", "--project", str(checkout), *extra)
 
 
-def test_25_an_open_role_with_plan(root, checkout, claude_log, capsys):
-    factory_build(root)
-    err = refused(root, claude_log, capsys, "qa", "--project", str(checkout), "--plan", B)
-    assert "the 'reviewer' role" in err
+def test_25_an_open_role_ad_hoc_has_no_stage_prompt(factory, checkout, started):
+    run, _ = started(factory, "scribe", "--project", str(checkout), "--ad-hoc")
+    assert run["argv"] == ["--append-system-prompt", "the scribe's persona\n"]
 
 
-def test_25_an_open_role_with_ad_hoc(root, checkout, claude_log):
-    assert session_cmd(root, "qa", "--project", str(checkout), "--ad-hoc") == 0
-    assert only_run(claude_log)["argv"] == ["--append-system-prompt", "the checkout's qa persona\n"]
+def test_26_a_missing_open_persona_names_the_offered_roles(factory, checkout, refused):
+    persona(checkout, "PROJECT_AUDITOR.md", "x\n")
+    persona(checkout, "PROJECT_Mixed.md", "x\n")
+    persona(checkout, "PROJECT_MY-ROLE.md", "x\n")
+    err = refused(factory, "painter", "--project", str(checkout))
+    path = checkout / "blueprints" / "personas" / "PROJECT_PAINTER.md"
+    assert f"the satellite's persona {path} does not exist." in err
+    assert err.endswith("Roles this checkout offers: auditor, scribe.\n")
+    assert offered_roles(checkout) == ["auditor", "scribe"]
 
 
-def test_26_a_missing_open_role_persona_names_the_offered_roles(root, tmp_path, claude_log, capsys):
-    other = tmp_path / "offers"
-    write(other / "blueprints" / "personas" / "PROJECT_DEV.md", "dev\n")
-    write(other / "blueprints" / "personas" / "PROJECT_FOO-BAR.md", "outside the form\n")
-    err = refused(root, claude_log, capsys, "qa", "--project", str(other))
-    assert f"{other.resolve()}/blueprints/personas/PROJECT_QA.md" in err
-    assert "Roles this checkout offers: dev." in err
+def test_26_a_checkout_with_no_personas_offers_none(factory, tmp_path, refused):
+    (tmp_path / "bare").mkdir()
+    err = refused(factory, "painter", "--project", str(tmp_path / "bare"))
+    assert err.endswith("Roles this checkout offers: none.\n")
     assert "Did you mean" not in err
 
 
-def test_26_a_checkout_with_no_personas_offers_none(root, tmp_path, claude_log, capsys):
-    other = tmp_path / "bare"
-    other.mkdir()
-    assert "Roles this checkout offers: none." in refused(
-        root, claude_log, capsys, "qa", "--project", str(other)
-    )
+def test_26_near_a_built_in_with_no_project(factory, refused):
+    assert NEAR_INTEGRATION in refused(factory, "integation")
 
 
-NEAR = "Did you mean the built-in role 'integration'?"
+def test_26_near_a_built_in_with_a_builds_name(factory, refused):
+    factory.scaffold()
+    err = refused(factory, "integation", "--project", BUILD)
+    assert f"did you mean --build {BUILD}? {NEAR_INTEGRATION}" in err
 
 
-def test_26_near_builtin_with_no_project(root, claude_log, capsys):
-    assert NEAR in refused(root, claude_log, capsys, "integation")
+def test_26_near_a_built_in_with_no_directory(factory, tmp_path, refused):
+    err = refused(factory, "integation", "--project", str(tmp_path / "absent"))
+    assert f"no checkout at {tmp_path.resolve() / 'absent'} for the role 'integation'." in err
+    assert NEAR_INTEGRATION in err
 
 
-def test_26_near_builtin_with_a_project_naming_a_build(root, claude_log, capsys):
-    factory_build(root)
-    err = refused(root, claude_log, capsys, "integation", "--project", B)
-    assert f"did you mean --build {B}?" in err
-    assert err.index(f"did you mean --build {B}?") < err.index(NEAR)
+def test_26_near_a_built_in_with_a_checkout_that_lacks_it(factory, checkout, refused):
+    err = refused(factory, "integation", "--project", str(checkout))
+    assert "Roles this checkout offers: scribe." in err and NEAR_INTEGRATION in err
 
 
-def test_26_near_builtin_with_a_project_that_is_no_directory(root, tmp_path, claude_log, capsys):
-    err = refused(root, claude_log, capsys, "integation", "--project", str(tmp_path / "nowhere"))
-    assert "no checkout at" in err and NEAR in err
-
-
-def test_26_near_builtin_with_a_checkout_not_offering_it(root, checkout, claude_log, capsys):
-    err = refused(root, claude_log, capsys, "integation", "--project", str(checkout))
-    assert "Roles this checkout offers: qa." in err and NEAR in err
-
-
-def test_26_a_builtin_role_is_never_hinted_at_itself(root, tmp_path, claude_log, capsys):
-    other = tmp_path / "bare"
-    other.mkdir()
-    err = refused(root, claude_log, capsys, "architect", "--project", str(other))
-    assert err.rstrip("\n").endswith("Roles this checkout offers: none.")
+def test_26_a_built_in_role_is_never_hinted_at_itself(factory, tmp_path, refused):
+    (tmp_path / "bare").mkdir()
+    err = refused(factory, "architect", "--project", str(tmp_path / "bare"))
+    assert err.endswith("Roles this checkout offers: none.\n")
     assert "Did you mean" not in err
 
 
-def test_offered_roles_excludes_names_outside_the_form(tmp_path):
-    personas = tmp_path / "c" / "blueprints" / "personas"
-    for name in ("PROJECT_ZED.md", "PROJECT_DEV.md", "PROJECT_FOO-BAR.md", "PROJECT_Mixed.md"):
-        write(personas / name)
-    assert roles.offered_roles(tmp_path / "c") == ["dev", "zed"]
+# ---- 27-29 ----------------------------------------------------------------------------------------
 
 
-def test_report_path_takes_the_first_free_round(tmp_path):
-    first = tmp_path / ".ai" / "reports" / f"AR_MODE2_BUILDREVIEW_{B}.md"
-    assert roles._report_path(tmp_path, "AR_MODE2_BUILDREVIEW", B) == first
-    write(first)
-    assert roles._report_path(tmp_path, "AR_MODE2_BUILDREVIEW", B) == first.with_name(
-        f"AR_MODE2_BUILDREVIEW_{B}_r2.md"
-    )
-
-
-# --------------------------------------------------------------------------------------------
-# The defining module
-# --------------------------------------------------------------------------------------------
-
-ROLE_NAMES = [
-    "SESSION_PERSONAS", "TARGET_ROLES", "PARENT_ROLES", "PROJECT_PERSONA", "OPEN_ROLE_FORM",
-    "persona_path", "available_roles", "session_argv", "session_cwd", "session_env",
-    "session_satellite", "session_banner", "session_stage_prompt", "step_prompt",
-    "plan_review_prompt", "review_prompt", "review_brief", "satellite_plan_review_prompt",
-    "satellite_review_prompt", "_report_path", "is_open_role", "_open_role_checkout",
-    "_near_builtin", "offered_roles",
-]
-
-
-def test_the_role_constants_by_value():
-    assert roles.SESSION_PERSONAS == {
+def test_27_the_role_constants():
+    assert SESSION_PERSONAS == {
         "architect": "FRAMEWORK_ARCHITECT.md",
         "reviewer": "ADVERSARIAL_REVIEWER.md",
         "integration": "INTEGRATION_ENGINEER.md",
         "coding": "CLAUDE_CODING_AGENT.md",
     }
-    assert roles.PROJECT_PERSONA == "PROJECT_ARCHITECT.md"
-    assert roles.TARGET_ROLES == {"integration"}
-    assert roles.PARENT_ROLES == {"architect", "reviewer"}
+    assert PROJECT_PERSONA == "PROJECT_ARCHITECT.md"
+    assert TARGET_ROLES == {"integration"}
+    assert PARENT_ROLES == {"architect", "reviewer"}
+    assert OPEN_ROLE_FORM.pattern == "[a-z][a-z0-9_]*"
+    assert [is_open_role(role) for role in ("coding", "console")] == [False, True]
 
 
-def test_every_role_helper_is_defined_in_roles_and_nowhere_else():
-    for name in ROLE_NAMES:
-        value = getattr(roles, name)
-        if inspect.isfunction(value):
-            assert value.__module__ == "delta_console.roles", name
-        for module in (cli, session, cycle_commands):
-            assert not hasattr(module, name), (module.__name__, name)
-    assert cycle_commands._cmd_session.__module__ == "delta_console.commands.cycle"
+def test_28_the_no_plan_refusal_by_value(factory, refused):
+    factory.scaffold()
+    err = refused(factory, "reviewer", "--plan", BUILD)
+    assert f"no plan yet (deltactl plan --directive <directive> ... --build {BUILD})" in err
 
 
-def test_the_shell_guard_constant_is_cores():
-    assert roles.SHELL_GUARD_VAR is SHELL_GUARD_VAR
+def test_29a_the_form_comes_before_the_builds_name(factory, refused):
+    factory.scaffold()
+    err = refused(factory, "Bad", "--project", BUILD)
+    assert "is not a role name" in err and "did you mean --build" not in err
+
+
+def test_29b_the_builds_name_comes_before_the_open_roles_build(factory, refused):
+    factory.scaffold()
+    err = refused(factory, "scribe", "--build", BUILD, "--project", BUILD)
+    assert f"did you mean --build {BUILD}?" in err and "never --build" not in err
+
+
+def test_29c_the_builds_name_comes_before_takes_no_project(factory, refused):
+    factory.scaffold()
+    err = refused(factory, "reviewer", "--project", BUILD)
+    assert f"did you mean --build {BUILD}?" in err and "takes no --project" not in err
+    with pytest.raises(ValueError, match="the 'reviewer' role takes no --project"):
+        refuse_project("reviewer", BUILD)
+
+
+def test_a_role_with_no_satellite_runs_where_its_kind_says(tmp_path):
+    assert session_cwd(tmp_path, "reviewer", build="b9") == tmp_path
+    assert session_cwd(tmp_path, "coding") == tmp_path
+
+
+# ---- 30: coding --build -----------------------------------------------------------------------------
+
+
+def test_30a_coding_build_runs_the_builds_persona(satellite, started):
+    satellite.scaffold()
+    path = persona(satellite.project, "CLAUDE_CODING_AGENT.md", "the build's coding agent\n")
+    run, err = started(satellite, "coding", "--build", BUILD)
+    assert run["cwd"] == str(satellite.project)
+    assert run["argv"] == ["--append-system-prompt", "the build's coding agent\n"]
+    assert f"session coding: persona {path};" in err
+
+
+def test_30b_coding_build_without_the_builds_persona(satellite, refused):
+    satellite.scaffold()
+    path = satellite.project / "blueprints" / "personas" / "CLAUDE_CODING_AGENT.md"
+    err = refused(satellite, "coding", "--build", BUILD)
+    assert f"the build's coding persona {path} does not exist" in err
+
+
+def test_30c_bare_coding_runs_the_roots_persona(satellite, started):
+    satellite.scaffold()
+    persona(satellite.project, "CLAUDE_CODING_AGENT.md", "the build's coding agent\n")
+    run, err = started(satellite, "coding")
+    assert run["argv"] == system_prompt("CLAUDE_CODING_AGENT.md")
+    path = satellite.root / "blueprints" / "personas" / "CLAUDE_CODING_AGENT.md"
+    assert f"session coding: persona {path};" in err

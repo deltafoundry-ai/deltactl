@@ -1,12 +1,8 @@
-"""The same-named test report (DeltaConsolePromote §4.6): report-only, `rich`-free.
+"""The same-named test report: a parent test a build redefines under the same name with a different body.
 
-A build that keeps a parent test's name but changes its body would overwrite the parent's guard on
-promotion without notice. This module compares the test files both trees hold, by name, on the
-normalized AST alone: a moved, reformatted or re-documented test is silent; a changed body,
-decorator or argument list is listed. Test files are parsed from their source, never imported.
+Pure and `rich`-free; report-only (never a gate, never writes). It reads test files as text and parses
+them with `ast`; it never imports one.
 """
-
-from __future__ import annotations
 
 import ast
 import copy
@@ -16,14 +12,12 @@ from pathlib import Path
 TEST_GLOB = "modules/*/tests/**/test_*.py"
 _TEST_PREFIX = "test"
 
-# Whatever reading or parsing a file raises, the file is listed, never raised (§4.6).
-_UNPARSED_ERRORS = (SyntaxError, ValueError, RecursionError, MemoryError, OSError)
+_FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
+_DOCSTRING_HOLDERS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
 
 @dataclass(frozen=True)
 class SameNameTest:
-    """A test both trees name in the same file, whose normalized body differs."""
-
     path: str
     name: str
     parent_line: int
@@ -34,99 +28,95 @@ class SameNameTest:
 class SameNameReport:
     parent_root: Path
     build_root: Path
-    differing: list = field(default_factory=list)
+    differing: list[SameNameTest] = field(default_factory=list)
     compared: int = 0
     shared_files: int = 0
-    unparsed: list = field(default_factory=list)
+    unparsed: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
         text = (
-            f"{len(self.differing)} same-named test(s) with a different body, of {self.compared} "
-            f"compared in {self.shared_files} shared test file(s)"
+            f"{len(self.differing)} same-named test(s) with a different body, "
+            f"of {self.compared} compared in {self.shared_files} shared test file(s)"
         )
-        if self.unparsed:
+        if len(self.unparsed) > 0:
             text += f"; {len(self.unparsed)} file(s) not parsed"
         return text
 
 
 def tree_test_files(root: Path) -> dict[str, Path]:
-    """Every file under `root` matching `TEST_GLOB`, keyed by its POSIX path relative to `root`."""
+    """Every file under `root` matching `TEST_GLOB`, by tree-relative POSIX path."""
     root = Path(root)
-    return {
-        path.relative_to(root).as_posix(): path
-        for path in root.glob(TEST_GLOB)
-        if path.is_file()
-    }
+    return {path.relative_to(root).as_posix(): path for path in root.glob(TEST_GLOB) if path.is_file()}
 
 
-def _is_docstring(node: ast.stmt) -> bool:
+def _is_docstring(statement: ast.stmt) -> bool:
     return (
-        isinstance(node, ast.Expr)
-        and isinstance(node.value, ast.Constant)
-        and isinstance(node.value.value, str)
+        isinstance(statement, ast.Expr)
+        and isinstance(statement.value, ast.Constant)
+        and isinstance(statement.value.value, str)
     )
 
 
-def normalized(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
-    """The function's AST dump, without positions and with every docstring removed.
-
-    A docstring is the first statement of a `def`, `async def` or `class` body, and only when it
-    is a string expression; a later string statement is code. A body the removal empties is
-    `pass`. The decorators and arguments stay part of what is compared.
-    """
-    node = copy.deepcopy(fn)
-    for scope in ast.walk(node):
-        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if scope.body and _is_docstring(scope.body[0]):
-                scope.body = scope.body[1:] or [ast.Pass()]
-    return ast.dump(node, include_attributes=False)
+def _strip_docstrings(node: ast.AST) -> None:
+    for child in ast.walk(node):
+        if isinstance(child, _DOCSTRING_HOLDERS):
+            if child.body and _is_docstring(child.body[0]):
+                del child.body[0]
+            if not child.body:
+                child.body.append(ast.Pass())
 
 
-def _is_test(node: ast.stmt) -> bool:
-    return isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
-        _TEST_PREFIX
-    )
+def normalized(fn: ast.AST) -> str:
+    """`ast.dump` of a copy of `fn` with every docstring removed, an emptied body being `pass`."""
+    clone = copy.deepcopy(fn)
+    _strip_docstrings(clone)
+    return ast.dump(clone, include_attributes=False)
 
 
 def named_tests(source: str) -> dict[str, tuple[int, str]]:
-    """Each test the source defines: `test_x` or `Class::test_x` → (its `def` line, its body)."""
+    """Qualified test name -> (the `def` line, the normalized body); the last definition wins."""
     tests: dict[str, tuple[int, str]] = {}
     for node in ast.parse(source).body:
-        if _is_test(node):
-            tests[node.name] = (node.lineno, normalized(node))
+        if isinstance(node, _FUNCTION_NODES):
+            if node.name.startswith(_TEST_PREFIX):
+                tests[node.name] = (node.lineno, normalized(node))
         elif isinstance(node, ast.ClassDef):
             for member in node.body:
-                if _is_test(member):
+                if isinstance(member, _FUNCTION_NODES) and member.name.startswith(_TEST_PREFIX):
                     tests[f"{node.name}::{member.name}"] = (member.lineno, normalized(member))
     return tests
 
 
-def _read_tests(path: Path) -> dict[str, tuple[int, str]]:
-    return named_tests(path.read_text(encoding="utf-8", errors="replace"))
+def _parse_file(path: Path) -> dict[str, tuple[int, str]]:
+    text = path.read_bytes().decode("utf-8", errors="replace")
+    return named_tests(text)
 
 
 def find_same_name_tests(parent_root: Path, build_root: Path) -> SameNameReport:
-    """Compare the test files both trees hold; list each same-named test whose body differs."""
-    parent_root, build_root = Path(parent_root), Path(build_root)
+    parent_root = Path(parent_root)
+    build_root = Path(build_root)
     if not build_root.is_dir():
-        raise FileNotFoundError(f"no build at {build_root}")
+        raise FileNotFoundError(f"no build directory at {build_root}")
     report = SameNameReport(parent_root, build_root)
     parent_files = tree_test_files(parent_root)
     build_files = tree_test_files(build_root)
-    for rel in sorted(parent_files.keys() & build_files.keys()):
-        report.shared_files += 1
+    shared = sorted(set(parent_files) & set(build_files))
+    report.shared_files = len(shared)
+    for rel in shared:
         try:
-            parent_tests = _read_tests(parent_files[rel])
-            build_tests = _read_tests(build_files[rel])
-        except _UNPARSED_ERRORS:
+            parent_tests = _parse_file(parent_files[rel])
+            build_tests = _parse_file(build_files[rel])
+        except (SyntaxError, ValueError, RecursionError, MemoryError, OSError):
             report.unparsed.append(rel)
             continue
-        common = parent_tests.keys() & build_tests.keys()
-        report.compared += len(common)
-        rows = [
-            SameNameTest(rel, name, parent_tests[name][0], build_tests[name][0])
-            for name in common
-            if parent_tests[name][1] != build_tests[name][1]
-        ]
-        report.differing.extend(sorted(rows, key=lambda row: (row.parent_line, row.name)))
+        rows = []
+        for name, (parent_line, parent_body) in parent_tests.items():
+            if name not in build_tests:
+                continue
+            report.compared += 1
+            build_line, build_body = build_tests[name]
+            if parent_body != build_body:
+                rows.append(SameNameTest(rel, name, parent_line, build_line))
+        rows.sort(key=lambda row: row.parent_line)
+        report.differing.extend(rows)
     return report

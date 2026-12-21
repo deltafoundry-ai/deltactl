@@ -51,8 +51,8 @@ declares items other sections prescribe, and is mapped to no milestone.)
    and autouse-isolates git config (`GIT_CONFIG_GLOBAL` = `os.devnull`, `GIT_CONFIG_NOSYSTEM=1`):
    NEVER the host's global or system git config, and NEVER a `GIT_AUTHOR_*`/`GIT_COMMITTER_*`
    variable, which would override the identity a command under test passes.
-   *Carry:* §7.1 [CLI] 1–6; §7.1 [Session] 1–2; §7.1 [Suite isolation] 1–2
-   *Carry:* §4.1 [The help block] (1)–(7); §4.1 [The framework root] (1); §4.1 [A build given as a path] (1)–(7); §4.1 [The subcommand flag] (1)–(2)
+   *Carry:* §7.1 [CLI] 1–7; §7.1 [Session] 1–2, 4; §7.1 [Suite isolation] 1–2
+   *Carry:* §4.1 [The help block] (1)–(7); §4.1 [The framework root] (1); §4.1 [A build given as a path] (1)–(8); §4.1 [The subcommand flag] (1)–(2)
    *Carry:* §4.1 [The command registry] (1)–(7)
    `@produces: DeltaConsole/cli.main` `@produces: DeltaConsole/cli.error_boundary` `@produces: DeltaConsole/cli.framework_root` `@produces: DeltaConsole/cli.registry` `@produces: DeltaConsole/cli.build_flag` `@produces: DeltaConsole/session.state`
 
@@ -84,7 +84,7 @@ declares items other sections prescribe, and is mapped to no milestone.)
    child still running when the stream ends early: never orphan it. `_stream` splits lines on `\n`
    itself, so a line past 64 KiB is one line, NEVER the `StreamReader`'s `async for`, which
    raises on it. Tests (one test per case, every fixture by value):
-   *Carry:* §7.1 [Framework] 1–12; §7.1 [The installers] 1–6
+   *Carry:* §7.1 [Framework] 1–14; §7.1 [The installers] 1–6
    Then `delta_console/build_records.py` (§4.2.1), pure readers importing no later directive's
    module: `CLOSE_PACKET_TRAILER`, `SUPERSEDED_BY_TRAILER`, `gate_result`, `accepted_fail`,
    `planned_stems` (under `.ai/milestones`, NEVER the build root), `satellite_gate_report` and
@@ -126,7 +126,7 @@ declares items other sections prescribe, and is mapped to no milestone.)
    in place of the fixed next command when it is set, and `run` after a foreman exit 0 or 2, NOT 1;
    a None reporter prints nothing (DeltaConsoleCycle sets it): NEVER import `cycle` from Core.
    Tests (one test per case, every fixture by value; this milestone HAS a Tests section, its ACs are not one):
-   *Carry:* §7.1 [Workflows] 1–8, 10; §4.3 1–7
+   *Carry:* §7.1 [Workflows] 1–8, 10–13; §4.3 1–7
    `@produces: DeltaConsole/commands.core_init` `@produces: DeltaConsole/commands.core_plan` `@produces: DeltaConsole/commands.core_run` `@produces: DeltaConsole/workflows.next_report` `@produces: DeltaConsole/plan.thread_capture` `@produces: DeltaConsole/workflows.seed_env` `@produces: DeltaConsole/workflows.run_compose_up` `@produces: DeltaConsole/run.phase1_routing_passthrough`
 
 4. **M4 - Live Build Feed `follow` (Covers Contract §4.4).** Author
@@ -149,7 +149,7 @@ declares items other sections prescribe, and is mapped to no milestone.)
    Command `follow <build> [--thread --once --from-start --poll --framework-root]` (`--framework-root` from M1's registry, NEVER a second `_add_framework_root` call) → `project_dir =
    root/data/<build>` → the handler returns `asyncio.run(follow(...))`'s value, NEVER `sys.exit` (§5.2: a handler returns its code), exit 0 on every rendered path (a missing source is `FileNotFoundError`, exit 2 through `main`), never prompts. `args.build` (the positional `build`) is already the build's name (M1's `main` resolved it): do NOT call `_resolve_build_arg` here.
    Tests (one test per case, every fixture by value):
-   *Carry:* §7.1 [Follow] 1–10
+   *Carry:* §7.1 [Follow] 1–15
    `@produces: DeltaConsole/follow.event_sources` `@produces: DeltaConsole/follow.merge` `@produces: DeltaConsole/follow.rollup` `@produces: DeltaConsole/commands.core_follow`
 
 5. **M5 - Git Branch Lifecycle + Multi-Directive Plan (Covers Contract §4.5).** This milestone also
@@ -208,7 +208,7 @@ declares items other sections prescribe, and is mapped to no milestone.)
    Author `tests/gitrepo.py`, §7.1's test helper (`git`, `init_repo`, `commit_file`, `head`, `status`, `branch_of`, `log`, `snapshot`), imported ONLY as
    `from tests.gitrepo import …`, never `from gitrepo import …`.
    Tests (one test per case, every fixture by value, all on synthetic git repos / stubs):
-   *Carry:* §7.1 [Gitflow] 1–14; §4.5 (1)–(24); §4.5 [Scaffold commit tests] (1)–(8)
+   *Carry:* §7.1 [Gitflow] 1–17; §4.5 (1)–(26); §4.5 [Scaffold commit tests] (1)–(9)
    *Carry:* §7.1 [Workflows] 9; §7.1 [Session] 3
    `@produces: DeltaConsole/tests.gitrepo` `@produces: DeltaConsole/gitflow.helpers` `@produces: DeltaConsole/gitflow.lifecycle` `@produces: DeltaConsole/commands.core_workflow_git` `@produces: DeltaConsole/commands.core_abort_finish`
 
@@ -289,7 +289,7 @@ declares items other sections prescribe, and is mapped to no milestone.)
    its host venv needing
    executable `.venv/bin/python` and `pytest`).
    REQUIRED tests (one test per case, every fixture by value; names are not prescribed):
-   *Carry:* §4.6 1–44
+   *Carry:* §4.6 1–45
    `@produces: DeltaConsole/gate.discovery` `@produces: DeltaConsole/gate.subject_archive` `@produces: DeltaConsole/gate.run_record` `@produces: DeltaConsole/gate.preflight` `@produces: DeltaConsole/gate.cleanup` `@produces: DeltaConsole/commands.core_gate`
 
 7. **M7 - Framework Stack Reaping `reap` (Covers Contract §4.7).** Author `delta_console/reap.py`
@@ -348,7 +348,7 @@ declares items other sections prescribe, and is mapped to no milestone.)
    skips the check.
    REQUIRED tests (one test per case, every fixture by value, on git repositories the test makes;
    names are not prescribed):
-   *Carry:* §4.8 1–15
+   *Carry:* §4.8 1–17
    `@produces: DeltaConsole/layout.declarations` `@produces: DeltaConsole/layout.check`
 
 9. **M9 - Scoped Builds: the Seed, the Scope Check, the Carried Paths (Covers Contract §4.9).**
@@ -380,5 +380,5 @@ declares items other sections prescribe, and is mapped to no milestone.)
    it.
    REQUIRED tests (one test per case, every fixture by value, on git repositories the test makes;
    names are not prescribed):
-   *Carry:* §4.9 1–18
+   *Carry:* §4.9 1–24
    `@produces: DeltaConsole/seed.seed` `@produces: DeltaConsole/seed.carried` `@produces: DeltaConsole/scope.check`

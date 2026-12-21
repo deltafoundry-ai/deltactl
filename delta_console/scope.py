@@ -1,244 +1,233 @@
-"""Scoped builds: the scope check (DeltaConsoleCore §4.9).
+"""The scope check: which directives a scoped build must rebuild, replayed from the factory's router.
 
-A seeded build may be planned only when its scope holds every directive that must be rebuilt: each
-whose routed contract text (the factory's slicer, replayed here) or golden changed since the last
-promotion's `Plan-Source`, and each that consumes from a changed directive a name whose tagged
-section changed. `scope_check` computes that minimal scope, refuses a seeded scope that misses it,
-and `write_scope` records the result as `.ai/SCOPE.json`.
+Every subprocess here is `git`, a child process: no factory Python is imported. Nothing is written
+into the source checkout.
 """
-
-from __future__ import annotations
 
 import json
 import re
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from delta_console.build_records import satellite_root
 from delta_console.layout import fenced_block, read_contracts
 from delta_console.seed import SeedRecord, seed_record
 
-SCOPE_RECORD = ".ai/SCOPE.json"
-PLAN_SOURCE_TRAILER = "Plan-Source"
-
-_DIRECTIVES_DIR = ".ai/_directives"
-_GOLDEN_SUFFIX = ".golden.md"
-_GIT_TIMEOUT = 30
-
-_HEADING_RE = re.compile(r"^(#{2,4})\s+(\d+(?:\.\d+)*)")
-_ANY_HEADING_RE = re.compile(r"^(#{1,6})\s")
-_OPEN_FENCE_RE = re.compile(r"^\s*```")
-_CLOSE_FENCE_RE = re.compile(r"^\s*```\s*$")
+_GIT_TIMEOUT_S = 30
+_FENCE_RE = re.compile(r"^\s*`{3,}")
+_INLINE_CODE_RE = re.compile(r"(`+)([^`]*)\1")
 _GLOBAL_RE = re.compile(r"^\*\*Global sections:\*\*\s*(.+)$", re.MULTILINE)
 _BULLET_RE = re.compile(r"^(\d+)\.\s")
 _COVERS_RE = re.compile(r"\(Covers Contract\s+([^)]+)\)")
 _CARRY_RE = re.compile(r"^[ \t]*\*Carry:\*[ \t]*(.+?)[ \t]*$")
 _CARRY_HEAD_RE = re.compile(r"^§(\d+(?:\.\d+)*)")
-_ID_RE = re.compile(r"§?(\d+(?:\.\d+)*)")
-_DASHES = ("-", "–", "—")
-_DASH_RE = re.compile(r"[-–—]")
+_SECTION_ID_RE = re.compile(r"§?(\d+(?:\.\d+)*)")
+_NUMBERED_HEADING_RE = re.compile(r"^(#{2,4})\s+(\d+(?:\.\d+)*)")
+_ANY_HEADING_RE = re.compile(r"^(#{1,6})\s")
+_RANGE_SPLIT_RE = re.compile(r"[-–—]")
 
 
 @dataclass
 class ScopeResult:
-    """What `scope_check` found for a seeded build."""
-
     seed: SeedRecord
     plan_source: str | None
-    changed: list[str] = field(default_factory=list)
-    consumers: list[str] = field(default_factory=list)
-    minimal: list[str] = field(default_factory=list)
-    gates_rerun: list[str] = field(default_factory=list)
+    changed: list[str]
+    consumers: list[str]
+    minimal: list[str]
+    gates_rerun: list[str]
 
 
-def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
+def _git(repo: Path, args: list[str]) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", *args],
-        cwd=cwd,
+        cwd=repo,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        timeout=_GIT_TIMEOUT,
+        timeout=_GIT_TIMEOUT_S,
     )
-
-
-def _git_out(cwd: Path, *args: str) -> str:
-    result = _git(cwd, *args)
-    if result.returncode != 0:
-        raise RuntimeError(f"git {' '.join(args)} failed in {cwd}: {result.stderr.strip()}")
-    return result.stdout
 
 
 def plan_base(source: Path, seed_source: str) -> str | None:
-    """The newest `Plan-Source` trailer reachable from `seed_source` in `source`; None without one."""
-    output = _git_out(
-        Path(source), "log", f"--format=%x1e%(trailers:key={PLAN_SOURCE_TRAILER},valueonly)", seed_source
-    )
-    for record in output.split("\x1e"):
-        for value in record.splitlines():
-            if value.strip():
-                return value.strip()
+    result = _git(source, ["log", "--format=%x1e%(trailers:key=Plan-Source,valueonly)", seed_source])
+    if result.returncode != 0:
+        raise RuntimeError(f"git log {seed_source} failed in {source}: {result.stderr.strip()}")
+    for record in result.stdout.split("\x1e"):
+        if record.strip():
+            return record.strip()
     return None
 
 
-# --------------------------------------------------------------------------------------------
-# Headings and spans
-# --------------------------------------------------------------------------------------------
+# ---- masking and routing -------------------------------------------------------------------
 
 
-def _headings(lines: list[str]) -> list[tuple[int, int, str | None]]:
-    """Each heading outside a fence as `(line index, level, numbered id or None)`."""
-    found: list[tuple[int, int, str | None]] = []
+def _blank(text: str) -> str:
+    return " " * len(text)
+
+
+def mask_code(text: str) -> str:
+    out: list[str] = []
+    in_fence = False
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        ending = line[len(body) :]
+        if _FENCE_RE.match(body):
+            in_fence = not in_fence
+            out.append(_blank(body) + ending)
+        elif in_fence:
+            out.append(_blank(body) + ending)
+        else:
+            out.append(_INLINE_CODE_RE.sub(lambda match: _blank(match.group(0)), body) + ending)
+    return "".join(out)
+
+
+def _fenced_lines(lines: list[str]) -> set[int]:
+    """Indexes of the lines that are a fence delimiter or inside a fenced block."""
+    found: set[int] = set()
     in_fence = False
     for index, line in enumerate(lines):
-        if in_fence:
-            if _CLOSE_FENCE_RE.match(line):
-                in_fence = False
-            continue
-        if _OPEN_FENCE_RE.match(line):
-            in_fence = True
-            continue
-        heading = _ANY_HEADING_RE.match(line)
-        if heading is None:
-            continue
-        numbered = _HEADING_RE.match(line)
-        found.append((index, len(heading.group(1)), numbered.group(2) if numbered else None))
+        if _FENCE_RE.match(line):
+            in_fence = not in_fence
+            found.add(index)
+        elif in_fence:
+            found.add(index)
     return found
 
 
-def _span_bounds(lines: list[str], section: str, *, intro: bool = False) -> tuple[int, int] | None:
-    """The line range of `section`: to the next heading of its level or higher, or (`intro`) any."""
+def _ids(payload: str) -> list[str]:
+    return [match.group(1) for match in _SECTION_ID_RE.finditer(payload)]
+
+
+def _expand_range(low: str, high: str) -> list[str]:
+    a = low.split(".")
+    b = high.split(".")
+    if len(b) < len(a):
+        b = a[: len(a) - len(b)] + b
+    if len(a) == len(b) and a[:-1] == b[:-1] and int(a[-1]) <= int(b[-1]):
+        prefix = a[:-1]
+        return [".".join(prefix + [str(n)]) for n in range(int(a[-1]), int(b[-1]) + 1)]
+    return [low, ".".join(b)]
+
+
+def _expand(payload: str) -> list[str]:
+    sections: list[str] = []
+    for token in re.split(r"[+,]", payload):
+        parts = _RANGE_SPLIT_RE.split(token, maxsplit=1)
+        if len(parts) == 2:
+            low, high = _ids(parts[0]), _ids(parts[1])
+            if low and high:
+                sections.extend(_expand_range(low[0], high[0]))
+                continue
+        sections.extend(_ids(token))
+    return sections
+
+
+def _headings(lines: list[str]) -> list[tuple[int, int, str | None]]:
+    """`(line index, level, section id or None)` of each markdown heading outside a fence."""
+    fenced = _fenced_lines(lines)
+    found = []
+    for index, line in enumerate(lines):
+        if index in fenced:
+            continue
+        match = _ANY_HEADING_RE.match(line)
+        if match:
+            numbered = _NUMBERED_HEADING_RE.match(line)
+            found.append((index, len(match.group(1)), numbered.group(2) if numbered else None))
+    return found
+
+
+def _span_bounds(lines: list[str], section: str) -> tuple[int, int] | None:
     headings = _headings(lines)
     for position, (index, level, ident) in enumerate(headings):
-        if ident != section:
+        if ident != section or not _NUMBERED_HEADING_RE.match(lines[index]):
             continue
         end = len(lines)
         for later_index, later_level, _ in headings[position + 1 :]:
-            if intro or later_level <= level:
+            if later_level <= level:
                 end = later_index
                 break
         return index, end
     return None
 
 
+def _intro_bounds(lines: list[str], section: str) -> tuple[int, int] | None:
+    headings = _headings(lines)
+    for position, (index, _, ident) in enumerate(headings):
+        if ident != section or not _NUMBERED_HEADING_RE.match(lines[index]):
+            continue
+        end = headings[position + 1][0] if position + 1 < len(headings) else len(lines)
+        return index, end
+    return None
+
+
 def section_span(contract_text: str, section: str) -> str | None:
-    """The text of `section`'s heading through the next heading of its level or higher."""
     lines = contract_text.splitlines()
     bounds = _span_bounds(lines, section)
     if bounds is None:
         return None
-    return "\n".join(lines[bounds[0] : bounds[1]])
+    return "\n".join(lines[bounds[0] : bounds[1]]).rstrip()
 
 
-# --------------------------------------------------------------------------------------------
-# The slicer replayed
-# --------------------------------------------------------------------------------------------
-
-
-def _components(ident: str) -> list[str]:
-    return ident.split(".")
-
-
-def _expand_range(start: str, end: str) -> list[str]:
-    a = _components(start)
-    b = _components(end)
-    if len(b) == 1 and len(a) > 1:
-        b = a[:-1] + b
-    if len(a) == len(b) and a[:-1] == b[:-1]:
-        first, last = int(a[-1]), int(b[-1])
-        if first <= last:
-            return [".".join(a[:-1] + [str(n)]) for n in range(first, last + 1)]
-    return [".".join(a), ".".join(b)]
-
-
-def _payload_ids(payload: str) -> list[str]:
-    """The section ids a `Global sections` or `Covers Contract` payload names, ranges expanded."""
-    ids: list[str] = []
-    for part in re.split(r"[+,]", payload):
-        if any(dash in part for dash in _DASHES):
-            left, right = _DASH_RE.split(part, maxsplit=1)
-            start = _ID_RE.search(left)
-            end = _ID_RE.search(right)
-            if start is not None and end is not None:
-                ids.extend(_expand_range(start.group(1), end.group(1)))
-                continue
-        ids.extend(match.group(1) for match in _ID_RE.finditer(part))
-    return ids
-
-
-def _routed_ids(golden_text: str) -> list[str]:
-    ids: list[str] = []
-    found = _GLOBAL_RE.search(golden_text)
-    if found is not None:
-        ids.extend(_payload_ids(found.group(1)))
-
-    bullet: list[str] | None = None
-    bullets: list[list[str]] = []
-    for line in golden_text.splitlines():
-        if _BULLET_RE.match(line):
-            bullet = [line]
-            bullets.append(bullet)
-        elif bullet is not None:
-            bullet.append(line)
-    for lines in bullets:
-        for payload in _COVERS_RE.findall("\n".join(lines)):
-            ids.extend(_payload_ids(payload))
-
-    for line in golden_text.splitlines():
-        carry = _CARRY_RE.match(line)
-        if carry is None:
+def _slice(contract_text: str, sections: list[str]) -> str:
+    lines = contract_text.splitlines()
+    spans: list[tuple[int, int]] = []
+    for section in dict.fromkeys(sections):
+        bounds = _span_bounds(lines, section)
+        if bounds is None:
             continue
-        for reference in carry.group(1).split(";"):
-            head = _CARRY_HEAD_RE.match(reference.strip())
-            if head is not None:
-                ids.append(head.group(1))
-    return ids
-
-
-def _ancestors(ident: str) -> list[str]:
-    parts = _components(ident)
-    return [".".join(parts[:n]) for n in range(1, len(parts))]
+        spans.append(bounds)
+        parts = section.split(".")
+        for size in range(1, len(parts)):
+            ancestor = ".".join(parts[:size])
+            if ancestor in sections:
+                continue
+            intro = _intro_bounds(lines, ancestor)
+            if intro is not None:
+                spans.append(intro)
+    spans.sort()
+    merged: list[list[int]] = []
+    for start, end in spans:
+        if merged and start < merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return "\n\n".join("\n".join(lines[start:end]).rstrip() for start, end in merged)
 
 
 def routed_text(contract_text: str, golden_text: str) -> str:
-    """The golden and the contract text the factory's slicer routes to its milestones."""
-    lines = contract_text.splitlines()
-    listed: list[str] = []
-    for ident in _routed_ids(golden_text):
-        if ident not in listed:
-            listed.append(ident)
+    masked = mask_code(golden_text)
+    sections: list[str] = []
+    match = _GLOBAL_RE.search(masked)
+    if match:
+        sections.extend(_expand(match.group(1)))
 
-    pieces: dict[tuple[int, int], str] = {}
-    for ident in listed:
-        bounds = _span_bounds(lines, ident)
-        if bounds is not None:
-            pieces[bounds] = "\n".join(lines[bounds[0] : bounds[1]])
-    for ident in listed:
-        for ancestor in _ancestors(ident):
-            if ancestor in listed:
+    masked_lines = masked.splitlines()
+    golden_lines = golden_text.splitlines()
+    starts = [index for index, line in enumerate(masked_lines) if _BULLET_RE.match(line)]
+    for position, start in enumerate(starts):
+        end = starts[position + 1] if position + 1 < len(starts) else len(masked_lines)
+        for covers in _COVERS_RE.finditer("\n".join(masked_lines[start:end])):
+            sections.extend(_expand(covers.group(1)))
+        for line in golden_lines[start:end]:
+            carry = _CARRY_RE.match(line)
+            if carry is None:
                 continue
-            bounds = _span_bounds(lines, ancestor, intro=True)
-            if bounds is not None:
-                pieces[bounds] = "\n".join(lines[bounds[0] : bounds[1]])
-    joined = "\n\n".join(pieces[key] for key in sorted(pieces))
-    return golden_text + "\x1e" + joined
+            for reference in carry.group(1).split(";"):
+                head = _CARRY_HEAD_RE.match(reference.strip())
+                if head:
+                    sections.append(head.group(1))
+    return golden_text + "\x1e" + _slice(contract_text, sections)
 
 
-# --------------------------------------------------------------------------------------------
-# Tags
-# --------------------------------------------------------------------------------------------
+# ---- consumed tags -------------------------------------------------------------------------
 
 
 def consumed_tags(contract_text: str) -> list[tuple[str, str | None]]:
-    """The `(producer, tag)` of each §8.2 line's comment; the tag None for `untagged`."""
-    try:
-        block = fenced_block(contract_text, "8.2")
-    except ValueError:
+    block = fenced_block(contract_text, "8.2")
+    if block is None:
         return []
-    if not block:
-        return []
-    tags: list[tuple[str, str | None]] = []
+    found: list[tuple[str, str | None]] = []
     for number, line in enumerate(block, start=1):
         if not line.strip():
             continue
@@ -246,131 +235,133 @@ def consumed_tags(contract_text: str) -> list[tuple[str, str | None]]:
         words = comment.split()
         if not marker or not words:
             raise ValueError(f"§8.2 line {number} names no producer: {line!r}")
-        producer = words[0]
-        tag = words[1].strip("`") if len(words) > 1 else None
-        tags.append((producer, None if tag in (None, "untagged") else tag))
-    return tags
+        tag = words[1] if len(words) > 1 else None
+        found.append((words[0], None if tag == "untagged" else tag))
+    return found
 
 
 def tag_section(contract_text: str, tag: str) -> str | None:
-    """The id of the numbered heading nearest above `tag`'s `@produces:` declaration line."""
-    declaration = "`@" + "produces: " + tag + "`"
+    declaration = f"`@produces: {tag}`"
     lines = contract_text.splitlines()
-    numbered = [(index, ident) for index, _, ident in _headings(lines) if ident is not None]
+    fenced = _fenced_lines(lines)
     for index, line in enumerate(lines):
         if declaration not in line:
             continue
-        above = [ident for heading_index, ident in numbered if heading_index <= index]
-        return above[-1] if above else None
+        for above in range(index, -1, -1):
+            if above in fenced:
+                continue
+            heading = _NUMBERED_HEADING_RE.match(lines[above])
+            if heading:
+                return heading.group(2)
+        return None
     return None
 
 
-# --------------------------------------------------------------------------------------------
-# The check
-# --------------------------------------------------------------------------------------------
+# ---- the check -----------------------------------------------------------------------------
 
 
-def _golden_now(source: Path, stem: str) -> str:
-    path = source / _DIRECTIVES_DIR / f"{stem}{_GOLDEN_SUFFIX}"
-    return path.read_text(encoding="utf-8") if path.is_file() else ""
+def _current_texts(source: Path) -> tuple[dict[str, str], dict[str, str]]:
+    contracts = read_contracts(source, None)
+    directory = source / ".ai" / "_directives"
+    goldens = {}
+    for stem in contracts:
+        golden = directory / f"{stem}.golden.md"
+        goldens[stem] = golden.read_text(encoding="utf-8") if golden.is_file() else ""
+    return contracts, goldens
 
 
-def _golden_at(source: Path, commit: str, stem: str) -> str:
-    result = _git(source, "show", f"{commit}:{_DIRECTIVES_DIR}/{stem}{_GOLDEN_SUFFIX}")
-    return result.stdout if result.returncode == 0 else ""
+def _base_texts(source: Path, base: str | None) -> tuple[dict[str, str], dict[str, str]]:
+    if base is None:
+        return {}, {}
+    contracts = read_contracts(source, base)
+    goldens = {}
+    for stem in contracts:
+        shown = _git(source, ["show", f"{base}:.ai/_directives/{stem}.golden.md"])
+        goldens[stem] = shown.stdout if shown.returncode == 0 else ""
+    return contracts, goldens
 
 
-def _tag_changed(producer_base: str | None, producer_now: str, tag: str | None) -> bool:
-    if tag is None or producer_base is None:
-        return True
-    base_section = tag_section(producer_base, tag)
-    now_section = tag_section(producer_now, tag)
-    if base_section is None or now_section is None:
-        return True
-    return section_span(producer_base, base_section) != section_span(producer_now, now_section)
-
-
-def _joined(stems: list[str]) -> str:
-    return ", ".join(stems) or "none"
+def _joined(items: list[str], sep: str = ", ") -> str:
+    return sep.join(items)
 
 
 def scope_check(build_dir: Path, planned: list[str]) -> ScopeResult | None:
-    """The seeded build's minimal scope; ValueError when the plan or the seed falls short of it."""
-    build_dir = Path(build_dir)
     seed = seed_record(build_dir)
     if seed is None:
         return None
     source = satellite_root(build_dir)
     if source is None:
-        raise RuntimeError(
-            f"{build_dir} has a seed commit but no .ai/source_root: its checkout is unknown"
-        )
-    source = Path(source)
+        raise RuntimeError(f"{build_dir} has a seed commit but no .ai/source_root: its checkout is unknown")
     base = plan_base(source, seed.source)
 
-    contracts_now = read_contracts(source, None)
-    goldens_now = {stem: _golden_now(source, stem) for stem in contracts_now}
-    contracts_base: dict[str, str] = read_contracts(source, base) if base is not None else {}
-    goldens_base = (
-        {stem: _golden_at(source, base, stem) for stem in contracts_base} if base is not None else {}
-    )
+    now_contracts, now_goldens = _current_texts(source)
+    then_contracts, then_goldens = _base_texts(source, base)
 
-    changed: list[str] = []
-    for stem in sorted(contracts_now):
-        if base is None or stem not in contracts_base:
+    changed = []
+    for stem in sorted(now_contracts):
+        if stem not in then_contracts:
             changed.append(stem)
-        elif routed_text(contracts_now[stem], goldens_now[stem]) != routed_text(
-            contracts_base[stem], goldens_base[stem]
+            continue
+        if routed_text(now_contracts[stem], now_goldens[stem]) != routed_text(
+            then_contracts[stem], then_goldens.get(stem, "")
         ):
             changed.append(stem)
 
-    consumers: list[str] = []
-    for stem in sorted(contracts_now):
+    consumers = []
+    for stem in sorted(now_contracts):
         if stem in changed:
             continue
-        for producer, tag in consumed_tags(contracts_now[stem]):
+        for producer, tag in consumed_tags(now_contracts[stem]):
             if producer not in changed:
                 continue
-            producer_now = contracts_now.get(producer, "")
-            if _tag_changed(contracts_base.get(producer), producer_now, tag):
+            if tag is None:
+                consumers.append(stem)
+                break
+            now_text = now_contracts.get(producer, "")
+            then_text = then_contracts.get(producer, "")
+            now_id = tag_section(now_text, tag)
+            then_id = tag_section(then_text, tag)
+            if (
+                now_id is None
+                or then_id is None
+                or now_id != then_id
+                or section_span(now_text, now_id) != section_span(then_text, then_id)
+            ):
                 consumers.append(stem)
                 break
 
     minimal = sorted(set(changed) | set(consumers))
     gates_rerun = sorted(
         stem
-        for stem in contracts_now
-        if section_span(contracts_now[stem], "7.2")
-        != section_span(contracts_base.get(stem, ""), "7.2")
+        for stem in now_contracts
+        if section_span(now_contracts[stem], "7.2") != section_span(then_contracts.get(stem, ""), "7.2")
     )
 
     if set(planned) != set(seed.scope):
         raise ValueError(
-            f"the build was seeded for {', '.join(seed.scope)} (Seed-Scope) but plan names "
-            f"{', '.join(planned)}: plan exactly the seeded directives"
+            f"the build was seeded for {_joined(seed.scope)} (Seed-Scope) but plan names "
+            f"{_joined(planned)}: plan exactly the seeded directives"
         )
     if set(minimal) - set(seed.scope):
-        base_desc = base[:12] if base is not None else "the first promotion"
-        union = ",".join(sorted(set(seed.scope) | set(minimal)))
+        union = sorted(set(seed.scope) | set(minimal))
         raise ValueError(
-            f"the seeded scope {','.join(seed.scope)} is smaller than the minimal scope "
-            f"{','.join(minimal)}: changed since {base_desc}: {_joined(sorted(changed))}; "
-            f"consumers of a changed item: {_joined(sorted(consumers))}; "
-            f"seed a new build with --scope {union}"
+            f"the seeded scope {_joined(seed.scope, ',')} is smaller than the minimal scope "
+            f"{_joined(minimal, ',')}: changed since {base[:12] if base else 'the first promotion'}: "
+            f"{_joined(changed) or 'none'}; consumers of a changed item: "
+            f"{_joined(consumers) or 'none'}; seed a new build with --scope {_joined(union, ',')}"
         )
     return ScopeResult(
         seed=seed,
         plan_source=base,
-        changed=sorted(changed),
-        consumers=sorted(consumers),
+        changed=changed,
+        consumers=consumers,
         minimal=minimal,
         gates_rerun=gates_rerun,
     )
 
 
 def write_scope(build_dir: Path, result: ScopeResult) -> Path:
-    """Write `.ai/SCOPE.json`, its seven keys in order and every list sorted; return its path."""
-    path = Path(build_dir) / SCOPE_RECORD
+    path = build_dir / ".ai" / "SCOPE.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     record = {
         "seed_source": result.seed.source,

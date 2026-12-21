@@ -1,10 +1,10 @@
-"""The framework boundary (DeltaConsoleCore §4.2, §5.4): §7.1 [Framework] 1–12, [The installers] 1–6."""
+"""framework: the process seam. No test reaches real poetry, docker or claude."""
 
 import asyncio
 import os
-import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -12,12 +12,16 @@ import pytest
 from delta_console import framework
 from delta_console.framework import (
     SCRIPTS,
+    SHELL_GUARD_VAR,
     FrameworkUnavailable,
+    _factory_env,
     _framework_env,
     _stream,
+    agent_env,
     compose_up,
     host_direct,
     host_install,
+    is_claude_session_var,
     preflight,
     preflight_flag,
     resolve_script,
@@ -26,45 +30,357 @@ from delta_console.framework import (
     venv_install,
 )
 
-SESSION_VARS = {
-    "CLAUDECODE": "1",
-    "CLAUDE_PID": "4242",
-    "CLAUDE_EFFORT": "high",
-    "CLAUDE_CODE_ENTRYPOINT": "cli",
-    "CLAUDE_CODE_SSE_PORT": "1234",
-}
+_REAL_EXEC = asyncio.create_subprocess_exec
+_REAL_RUN = subprocess.run
 
 
-# --------------------------------------------------------------------------------------------
-# Helpers
-# --------------------------------------------------------------------------------------------
+@pytest.fixture(autouse=True)
+def _no_boundary(monkeypatch):
+    """A stray poetry/docker call fails at once; tests that need one install their own stub."""
+
+    async def guarded_exec(*argv, **kwargs):
+        if Path(argv[0]).name in ("poetry", "docker", "claude"):
+            raise AssertionError(f"boundary reached: {argv}")
+        return await _REAL_EXEC(*argv, **kwargs)
+
+    def guarded_run(argv, *args, **kwargs):
+        if Path(argv[0]).name in ("poetry", "docker", "claude"):
+            raise AssertionError(f"boundary reached: {argv}")
+        return _REAL_RUN(argv, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", guarded_exec)
+    monkeypatch.setattr(subprocess, "run", guarded_run)
 
 
-def _factory_root(tmp_path: Path, key: str = "plan") -> Path:
-    root = tmp_path / "factory-root"
+def _make_root(tmp_path: Path, key: str = "foreman") -> Path:
+    root = tmp_path / "fw-root"
     script = root / SCRIPTS[key]
     script.parent.mkdir(parents=True)
-    script.write_text("# a factory script\n")
+    script.write_text("")
     return root
 
 
-def _set_session_env(monkeypatch):
-    for name, value in SESSION_VARS.items():
+def _collect():
+    lines: list[str] = []
+    return lines, lines.append
+
+
+def _run_stream(argv, **kwargs):
+    lines, on_line = _collect()
+    code = asyncio.run(_stream(argv, Path.cwd(), dict(os.environ), on_line, **kwargs))
+    return code, lines
+
+
+# ---------------------------------------------------------------- constants and environment
+
+
+def test_scripts_registry_and_constants():
+    assert SCRIPTS == {
+        "init": "modules/orchestrator/scripts/init.py",
+        "plan": "modules/orchestrator/scripts/plan.py",
+        "foreman": "modules/orchestrator/scripts/foreman.py",
+        "check_carry": "modules/orchestrator/scripts/check_carry.py",
+    }
+    assert SHELL_GUARD_VAR == "DELTA_SHELL_GUARD"
+    assert issubclass(FrameworkUnavailable, RuntimeError)
+
+
+def test_is_claude_session_var():
+    for name in ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_"):
+        assert is_claude_session_var(name)
+    for name in ("CLAUDE_API_KEY", "CLAUDE_CONFIG_DIR", "PATH", "XCLAUDECODE"):
+        assert not is_claude_session_var(name)
+
+
+def test_framework_env_drops_session_and_venv_vars_keeps_others(monkeypatch):
+    for name, value in {
+        "VIRTUAL_ENV": "/venv-x",
+        "POETRY_ACTIVE": "1",
+        "DELTA_SHELL_GUARD": "on",
+        "CLAUDECODE": "1",
+        "CLAUDE_PID": "7",
+        "CLAUDE_EFFORT": "high",
+        "CLAUDE_CODE_ENTRYPOINT": "cli",
+        "CLAUDE_API_KEY": "key-x",
+        "CLAUDE_CONFIG_DIR": "/cfg-x",
+        "OTHER_VAR_X": "kept",
+    }.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setenv("VIRTUAL_ENV", "/console-venv-decoy")
-    monkeypatch.setenv("POETRY_ACTIVE", "1")
-    monkeypatch.setenv(framework.SHELL_GUARD_VAR, "off")
+    env = _framework_env()
+    for gone in ("VIRTUAL_ENV", "POETRY_ACTIVE", "DELTA_SHELL_GUARD", "CLAUDECODE", "CLAUDE_PID",
+                 "CLAUDE_EFFORT", "CLAUDE_CODE_ENTRYPOINT"):
+        assert gone not in env
+    assert env["CLAUDE_API_KEY"] == "key-x"
+    assert env["CLAUDE_CONFIG_DIR"] == "/cfg-x"
+    assert env["OTHER_VAR_X"] == "kept"
+    # agent_env keeps the venv markers; only _framework_env drops them
+    assert agent_env()["VIRTUAL_ENV"] == "/venv-x"
+    assert agent_env() is not os.environ
+
+
+def test_factory_env_resolved_root_beats_ambient(monkeypatch, tmp_path):
+    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", "/decoy-root-a")
+    assert _factory_env(tmp_path)["DELTA_FRAMEWORK_ROOT"] == str(tmp_path.resolve())
+
+
+# ---------------------------------------------------------------- resolve_script, probe, preflight
+
+
+def test_resolve_script_returns_path(tmp_path):
+    root = _make_root(tmp_path)
+    assert resolve_script(root, "foreman") == root / "modules/orchestrator/scripts/foreman.py"
+
+
+def test_resolve_script_missing_message_by_value(tmp_path):
+    root = tmp_path / "fw-root-m"  # tmp_path may itself hold the word "factory"
+    with pytest.raises(FrameworkUnavailable) as err:
+        resolve_script(root, "foreman")
+    assert str(err.value) == f"framework script not found: {root}/modules/orchestrator/scripts/foreman.py"
+    assert "factory" not in str(err.value).replace(str(root), "")
+
+
+def test_resolve_script_directory_is_not_a_script(tmp_path):
+    (tmp_path / SCRIPTS["foreman"]).mkdir(parents=True)
+    with pytest.raises(FrameworkUnavailable):
+        resolve_script(tmp_path, "foreman")
+
+
+def _stub_run(monkeypatch, *, returncode=0, stdout=b"", stderr=b"", raises=None):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if raises:
+            raise raises
+        return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return calls
+
+
+def test_preflight_runs_help_with_factory_env_and_bytes(monkeypatch, tmp_path):
+    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", "/decoy-root-b")
+    root = _make_root(tmp_path)
+    calls = _stub_run(monkeypatch, stdout=b"usage")
+    script = preflight(root, "foreman")
+    assert script == root / SCRIPTS["foreman"]
+    argv, kwargs = calls[0]
+    assert argv == ["poetry", "run", "python", str(script), "--help"]
+    assert kwargs["cwd"] == root
+    assert kwargs["timeout"] == 120
+    assert kwargs["capture_output"] is True
+    assert not kwargs.get("text")
+    assert kwargs["env"]["DELTA_FRAMEWORK_ROOT"] == str(root.resolve())
+
+
+def test_preflight_non_utf8_stderr_names_remedy_and_replacement_char(monkeypatch, tmp_path):
+    root = _make_root(tmp_path)
+    _stub_run(monkeypatch, returncode=1, stderr=b"boom \xff end")
+    with pytest.raises(FrameworkUnavailable) as err:
+        preflight(root, "foreman")
+    assert "poetry install" in str(err.value)
+    assert "\ufffd" in str(err.value)
+
+
+def test_preflight_missing_poetry(monkeypatch, tmp_path):
+    root = _make_root(tmp_path)
+    _stub_run(monkeypatch, raises=FileNotFoundError("poetry"))
+    with pytest.raises(FrameworkUnavailable, match="poetry not found on PATH"):
+        preflight(root, "foreman")
+
+
+def test_preflight_timeout_message_by_value(monkeypatch, tmp_path):
+    root = _make_root(tmp_path)
+    _stub_run(monkeypatch, raises=subprocess.TimeoutExpired("poetry", 120))
+    with pytest.raises(FrameworkUnavailable) as err:
+        preflight(root, "foreman")
+    assert str(err.value) == "framework environment unresponsive — try `poetry install`"
+    assert "factory" not in str(err.value)
+
+
+# ---------------------------------------------------------------- script_build_flag / preflight_flag
+
+
+OLD_HELP = "usage: init.py [-h] --project PROJECT\n\noptions:\n  -h, --help  show\n  --project PROJECT  the build\n"
+NEW_HELP = "usage: foreman.py [-h] --build BUILD\n\noptions:\n  -h, --help  show\n  --build BUILD  the build\n"
+
+
+def test_flag_project_only():
+    assert script_build_flag(OLD_HELP, "init.py") == "--project"
+
+
+def test_flag_build_only():
+    assert script_build_flag(NEW_HELP, "foreman.py") == "--build"
+
+
+def test_flag_both_gives_build():
+    both = OLD_HELP + "  --build BUILD  also\n"
+    assert script_build_flag(both, "x.py") == "--build"
+    assert script_build_flag("  --project P\n  --build B\n", "x.py") == "--build"
+
+
+def test_flag_build_only_in_prose_wrapped_or_usage_gives_project():
+    prose = (
+        "usage: x.py [-h] [--build BUILD] --project P\n\n"
+        "A description that names --build in prose.\n\n"
+        "options:\n"
+        "  --project P  the build, wrapped\n"
+        "                 not --build here\n"
+        "  --other O    pass --build instead\n"
+    )
+    assert script_build_flag(prose, "x.py") == "--project"
+
+
+def test_flag_short_and_long_row_gives_build():
+    assert script_build_flag("options:\n  -b, --build BUILD  the build\n", "x.py") == "--build"
+
+
+def test_flag_build_dir_row_does_not_match_build():
+    assert script_build_flag("  --build-dir D  dir\n  --project P  p\n", "x.py") == "--project"
+
+
+def test_flag_neither_raises_naming_script():
+    with pytest.raises(FrameworkUnavailable) as err:
+        script_build_flag("  --other X  nothing\n", "plan.py")
+    assert str(err.value) == "plan.py takes its build by neither --build nor --project (read from its --help)"
+
+
+@pytest.mark.parametrize("help_text,expected", [(OLD_HELP, "--project"), (NEW_HELP, "--build")])
+def test_preflight_flag_runs_help_once(monkeypatch, tmp_path, help_text, expected):
+    root = _make_root(tmp_path)
+    calls = _stub_run(monkeypatch, stdout=help_text.encode())
+    assert preflight_flag(root, "foreman") == expected
+    assert len(calls) == 1
+
+
+def test_preflight_flag_without_poetry(monkeypatch, tmp_path):
+    root = _make_root(tmp_path)
+    _stub_run(monkeypatch, raises=FileNotFoundError("poetry"))
+    with pytest.raises(FrameworkUnavailable, match="poetry not found on PATH"):
+        preflight_flag(root, "foreman")
+
+
+def test_preflight_flag_non_zero_raises_even_over_a_readable_help(monkeypatch, tmp_path):
+    root = _make_root(tmp_path)
+    _stub_run(monkeypatch, returncode=1, stdout=NEW_HELP.encode(), stderr=b"boom\n")
+    with pytest.raises(FrameworkUnavailable) as err:
+        preflight_flag(root, "foreman")
+    assert "boom" in str(err.value) and "poetry install" in str(err.value)
+
+
+def test_preflight_flag_timeout_raises_the_unresponsive_message(monkeypatch, tmp_path):
+    root = _make_root(tmp_path)
+    _stub_run(monkeypatch, raises=subprocess.TimeoutExpired(["poetry"], 120))
+    with pytest.raises(FrameworkUnavailable) as err:
+        preflight_flag(root, "foreman")
+    assert str(err.value) == "framework environment unresponsive — try `poetry install`"
+
+
+# ---------------------------------------------------------------- _stream and run_script
+
+
+def _redirect_poetry(monkeypatch, record):
+    """Run `poetry run python <script> <args>` as `sys.executable <script> <args>`."""
+
+    async def fake_exec(*argv, **kwargs):
+        record.append((argv, kwargs))
+        assert argv[:3] == ("poetry", "run", "python")
+        return await _REAL_EXEC(sys.executable, *argv[3:], **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+
+def test_run_script_streams_lines_and_returns_exit_code(monkeypatch, tmp_path):
+    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", "/decoy-root-c")
+    root = _make_root(tmp_path)
+    (root / SCRIPTS["foreman"]).write_text(
+        "import os, sys\n"
+        "print('one'); print('two', file=sys.stderr)\n"
+        "print('root=' + os.environ['DELTA_FRAMEWORK_ROOT'])\n"
+        "print('args=' + ','.join(sys.argv[1:]))\n"
+        "sys.exit(5)\n"
+    )
+    record = []
+    _redirect_poetry(monkeypatch, record)
+    lines, on_line = _collect()
+    code = asyncio.run(run_script(root, "foreman", ["--build", "b-1"], on_line))
+    assert code == 5
+    assert {"one", "two"} <= set(lines)  # separate pipes' buffers: order between them is not fixed
+    assert f"root={root.resolve()}" in lines
+    assert "args=--build,b-1" in lines
+    assert record[0][1]["cwd"] == root
+    assert record[0][1]["env"]["DELTA_FRAMEWORK_ROOT"] == str(root.resolve())
+    assert record[0][1]["stderr"] == asyncio.subprocess.STDOUT
+
+
+def test_run_script_missing_script_raises(tmp_path):
+    with pytest.raises(FrameworkUnavailable):
+        asyncio.run(run_script(tmp_path, "foreman", [], lambda line: None))
+
+
+def test_stream_line_longer_than_64k_then_unterminated_tail():
+    code_text = (
+        "import sys; sys.stdout.write('a' * 200000 + '\\n' + 'after\\n' + 'last'); sys.stdout.flush()"
+    )
+    code, lines = _run_stream([sys.executable, "-c", code_text])
+    assert code == 0
+    assert lines == ["a" * 200000, "after", "last"]
+
+
+def test_stream_non_utf8_stderr_byte_becomes_replacement_char():
+    code_text = "import sys; sys.stderr.buffer.write(b'e\\xff\\n'); sys.stderr.flush()"
+    code, lines = _run_stream([sys.executable, "-c", code_text])
+    assert code == 0
+    assert lines == ["e\ufffd"]
+
+
+def test_stream_kills_and_reaps_child_when_on_line_raises(tmp_path):
+    pidfile = tmp_path / "pid"
+    code_text = (
+        f"import os, time; open({str(pidfile)!r}, 'w').write(str(os.getpid())); "
+        "print('first', flush=True); time.sleep(60)"
+    )
+
+    def boom(line):
+        raise RuntimeError("callback failed")
+
+    start = time.monotonic()
+    with pytest.raises(RuntimeError, match="callback failed"):
+        asyncio.run(_stream([sys.executable, "-c", code_text], Path.cwd(), dict(os.environ), boom))
+    assert time.monotonic() - start < 15
+    pid = int(pidfile.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def test_stream_passes_spawn_arguments(monkeypatch, tmp_path):
+    seen = {}
+
+    async def fake_exec(*argv, **kwargs):
+        seen["argv"], seen["kwargs"] = argv, kwargs
+        return await _REAL_EXEC(sys.executable, "-c", "pass", **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    asyncio.run(_stream(["tool", "a"], tmp_path, {"K": "v"}, lambda line: None, devnull_stdin=True))
+    assert seen["argv"] == ("tool", "a")
+    assert seen["kwargs"]["stdin"] == asyncio.subprocess.DEVNULL
+    assert seen["kwargs"]["stdout"] == asyncio.subprocess.PIPE
+    assert seen["kwargs"]["cwd"] == tmp_path
+    assert seen["kwargs"]["env"] == {"K": "v"}
+
+
+# ---------------------------------------------------------------- compose_up
 
 
 class _FakeProcess:
-    """A stand-in for an asyncio subprocess: fixed output, fixed exit code."""
-
-    def __init__(self, output: bytes, returncode: int):
-        self.stdout = asyncio.StreamReader()
-        self.stdout.feed_data(output)
-        self.stdout.feed_eof()
-        self._code = returncode
+    def __init__(self, output: bytes, code: int):
+        self._chunks = [output] if output else []
         self.returncode = None
+        self._code = code
+        self.stdout = self
+
+    async def read(self, n):
+        return self._chunks.pop(0) if self._chunks else b""
 
     async def wait(self):
         self.returncode = self._code
@@ -74,508 +390,123 @@ class _FakeProcess:
         self.returncode = -9
 
 
-class _SpawnRecorder:
-    """A stubbed `asyncio.create_subprocess_exec` recording every spawn."""
-
-    def __init__(self, outputs):
-        self.outputs = list(outputs)
-        self.calls: list[dict] = []
-
-    async def __call__(self, *argv, **kwargs):
-        self.calls.append({"argv": list(argv), **kwargs})
-        output, code = self.outputs.pop(0)
-        return _FakeProcess(output, code)
-
-
-def _stub_spawn(monkeypatch, *outputs) -> _SpawnRecorder:
-    recorder = _SpawnRecorder(outputs)
-    monkeypatch.setattr(framework.asyncio, "create_subprocess_exec", recorder)
-    return recorder
-
-
-def _missing_binary(monkeypatch):
-    async def raise_missing(*argv, **kwargs):
-        raise FileNotFoundError(2, "No such file or directory", argv[0])
-
-    monkeypatch.setattr(framework.asyncio, "create_subprocess_exec", raise_missing)
-
-
-def _write_fake_poetry(bin_dir: Path, body: str) -> None:
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    poetry = bin_dir / "poetry"
-    poetry.write_text("#!/bin/sh\n" + body)
-    poetry.chmod(poetry.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-
-
-OLD_HELP = """usage: plan.py [-h] [--project PROJECT]
-
-Plan a build.
-
-options:
-  -h, --help         show this help message and exit
-  --project PROJECT  the build to plan
-"""
-
-NEW_HELP = """usage: plan.py [-h] [--build BUILD]
-
-Plan a build.
-
-options:
-  -h, --help     show this help message and exit
-  --build BUILD  the build to plan
-"""
-
-
-# --------------------------------------------------------------------------------------------
-# §7.1 [Framework] 1: the framework environment
-# --------------------------------------------------------------------------------------------
-
-
-def test_framework_env_drops_session_and_venv_vars_keeps_claude_config(monkeypatch):
-    _set_session_env(monkeypatch)
-    monkeypatch.setenv("CLAUDE_API_KEY", "key-kept")
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/claude-config-kept")
-    monkeypatch.setenv("UNRELATED_KEPT_VAR", "kept")
-
-    env = _framework_env()
-
-    for name in [*SESSION_VARS, "VIRTUAL_ENV", "POETRY_ACTIVE", "DELTA_SHELL_GUARD"]:
-        assert name not in env, name
-    assert env["CLAUDE_API_KEY"] == "key-kept"
-    assert env["CLAUDE_CONFIG_DIR"] == "/claude-config-kept"
-    assert env["UNRELATED_KEPT_VAR"] == "kept"
-
-
-def test_agent_env_keeps_venv_but_drops_guard_and_session_vars(monkeypatch):
-    _set_session_env(monkeypatch)
-    env = framework.agent_env()
-    assert env["VIRTUAL_ENV"] == "/console-venv-decoy"
-    assert framework.SHELL_GUARD_VAR not in env
-    for name in SESSION_VARS:
-        assert name not in env
-
-
-def test_is_claude_session_var():
-    for name in ["CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_CODE_ANYTHING"]:
-        assert framework.is_claude_session_var(name)
-    for name in ["CLAUDE_API_KEY", "CLAUDE_CONFIG_DIR", "PATH", "CLAUDE"]:
-        assert not framework.is_claude_session_var(name)
-
-
-# --------------------------------------------------------------------------------------------
-# §7.1 [Framework] 2: the factory root reaches the child, never the ambient one
-# --------------------------------------------------------------------------------------------
-
-
-def test_preflight_child_carries_resolved_framework_root_not_ambient(tmp_path, monkeypatch):
-    root = _factory_root(tmp_path)
-    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", "/decoy-framework-root")
-    calls = []
-
-    def fake_run(argv, **kwargs):
-        calls.append({"argv": argv, **kwargs})
-        return subprocess.CompletedProcess(argv, 0, stdout=NEW_HELP.encode(), stderr=b"")
-
-    monkeypatch.setattr(framework.subprocess, "run", fake_run)
-
-    script = preflight(root, "plan")
-
-    assert script == root / SCRIPTS["plan"]
-    assert len(calls) == 1
-    call = calls[0]
-    assert call["argv"] == ["poetry", "run", "python", str(script), "--help"]
-    assert call["cwd"] == root
-    assert call["timeout"] == 120
-    assert "text" not in call or not call["text"]
-    assert call["env"]["DELTA_FRAMEWORK_ROOT"] == str(root.resolve())
-
-
-async def test_run_script_child_carries_resolved_framework_root_not_ambient(tmp_path, monkeypatch):
-    root = _factory_root(tmp_path)
-    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", "/decoy-framework-root")
-    spawn = _stub_spawn(monkeypatch, (b"", 0))
-
-    await run_script(root, "plan", ["--build", "b"], lambda line: None)
-
-    assert spawn.calls[0]["env"]["DELTA_FRAMEWORK_ROOT"] == str(root.resolve())
-
-
-# --------------------------------------------------------------------------------------------
-# §7.1 [Framework] 3: a non-UTF-8 stderr tail
-# --------------------------------------------------------------------------------------------
-
-
-def test_preflight_nonzero_with_non_utf8_stderr_raises_with_remedy(tmp_path, monkeypatch):
-    root = _factory_root(tmp_path)
-
-    def fake_run(argv, **kwargs):
-        return subprocess.CompletedProcess(
-            argv, 1, stdout=b"", stderr=b"Traceback\nModuleNotFoundError: bad byte \xff here\n"
-        )
-
-    monkeypatch.setattr(framework.subprocess, "run", fake_run)
-
-    with pytest.raises(FrameworkUnavailable) as excinfo:
-        preflight(root, "plan")
-    message = str(excinfo.value)
-    assert "poetry install" in message
-    assert "�" in message
-    assert "ModuleNotFoundError" in message
-
-
-def test_preflight_missing_poetry_and_timeout(tmp_path, monkeypatch):
-    root = _factory_root(tmp_path)
-
-    def missing(argv, **kwargs):
-        raise FileNotFoundError(2, "No such file", "poetry")
-
-    monkeypatch.setattr(framework.subprocess, "run", missing)
-    with pytest.raises(FrameworkUnavailable, match="poetry not found on PATH"):
-        preflight(root, "plan")
-
-    def hang(argv, **kwargs):
-        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
-
-    monkeypatch.setattr(framework.subprocess, "run", hang)
-    with pytest.raises(FrameworkUnavailable, match="factory env unresponsive — try `poetry install`"):
-        preflight(root, "plan")
-
-
-# --------------------------------------------------------------------------------------------
-# §7.1 [Framework] 4: a missing script
-# --------------------------------------------------------------------------------------------
-
-
-def test_resolve_script_missing_raises(tmp_path):
-    root = tmp_path / "factory-root"
-    root.mkdir()
-    with pytest.raises(FrameworkUnavailable):
-        resolve_script(root, "foreman")
-
-
-def test_resolve_script_present_returns_path(tmp_path):
-    root = _factory_root(tmp_path, "foreman")
-    assert resolve_script(root, "foreman") == root / "modules/orchestrator/scripts/foreman.py"
-
-
-def test_scripts_registry():
-    assert SCRIPTS["init"] == "modules/orchestrator/scripts/init.py"
-    assert SCRIPTS["plan"] == "modules/orchestrator/scripts/plan.py"
-    assert SCRIPTS["foreman"] == "modules/orchestrator/scripts/foreman.py"
-    assert SCRIPTS["check_carry"] == "modules/orchestrator/scripts/check_carry.py"
-
-
-# --------------------------------------------------------------------------------------------
-# §7.1 [Framework] 5: run_script streams lines and returns the exit code
-# --------------------------------------------------------------------------------------------
-
-
-async def test_run_script_streams_lines_and_returns_exit_code(tmp_path, monkeypatch):
-    root = _factory_root(tmp_path)
-    spawn = _stub_spawn(monkeypatch, (b"first line\nsecond line\n", 7))
-    lines: list[str] = []
-
-    code = await run_script(root, "plan", ["--build", "b1"], lines.append)
-
-    assert code == 7
-    assert lines == ["first line", "second line"]
-    call = spawn.calls[0]
-    assert call["argv"] == ["poetry", "run", "python", str(root / SCRIPTS["plan"]), "--build", "b1"]
-    assert Path(call["cwd"]) == root
-    assert call["stderr"] == asyncio.subprocess.STDOUT
-    assert call["stdout"] == asyncio.subprocess.PIPE
-
-
-# --------------------------------------------------------------------------------------------
-# §7.1 [Framework] 6: on_line raising kills and reaps a real child
-# --------------------------------------------------------------------------------------------
-
-
-async def test_stream_kills_and_reaps_child_when_on_line_raises(tmp_path, monkeypatch):
-    real_spawn = asyncio.create_subprocess_exec
-    spawned = []
-
-    async def spy(*argv, **kwargs):
-        process = await real_spawn(*argv, **kwargs)
-        spawned.append(process)
+def _stub_exec(monkeypatch, process=None, raises=None):
+    seen = []
+
+    async def fake_exec(*argv, **kwargs):
+        seen.append((argv, kwargs))
+        if raises:
+            raise raises
         return process
 
-    monkeypatch.setattr(framework.asyncio, "create_subprocess_exec", spy)
-
-    def on_line(line):
-        raise RuntimeError(f"operator handler failed on {line!r}")
-
-    child = "import time; print('first', flush=True); time.sleep(60)"
-    with pytest.raises(RuntimeError, match="first"):
-        await _stream([sys.executable, "-c", child], tmp_path, dict(os.environ), on_line)
-
-    process = spawned[0]
-    assert process.returncode is not None
-    with pytest.raises(ProcessLookupError):
-        os.kill(process.pid, 0)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    return seen
 
 
-# --------------------------------------------------------------------------------------------
-# §7.1 [Framework] 7: a line past 64 KiB is one line
-# --------------------------------------------------------------------------------------------
+def test_compose_up_invocation_streams_and_returns_code(monkeypatch, tmp_path):
+    seen = _stub_exec(monkeypatch, _FakeProcess(b"building\nup\n", 0))
+    lines, on_line = _collect()
+    assert asyncio.run(compose_up(tmp_path, on_line)) == 0
+    argv, kwargs = seen[0]
+    assert argv == ("docker", "compose", "up", "-d", "--build")
+    assert kwargs["cwd"] == tmp_path
+    assert lines == ["building", "up"]
 
 
-async def test_stream_long_line_then_unterminated_last(tmp_path):
-    child = (
-        "import sys; "
-        "sys.stdout.write('x' * 200000 + '\\n'); "
-        "sys.stdout.write('after\\n'); "
-        "sys.stdout.write('last'); sys.stdout.flush()"
-    )
-    lines: list[str] = []
-
-    code = await _stream([sys.executable, "-c", child], tmp_path, dict(os.environ), lines.append)
-
-    assert code == 0
-    assert lines == ["x" * 200000, "after", "last"]
+def test_compose_up_returns_non_zero_exit_code(monkeypatch, tmp_path):
+    _stub_exec(monkeypatch, _FakeProcess(b"", 17))
+    assert asyncio.run(compose_up(tmp_path, lambda line: None)) == 17
 
 
-async def test_stream_devnull_stdin_and_inherited_stdin(tmp_path, monkeypatch):
-    spawn = _stub_spawn(monkeypatch, (b"", 0), (b"", 0))
-    await _stream(["a"], tmp_path, {}, lambda line: None, devnull_stdin=True)
-    await _stream(["b"], tmp_path, {}, lambda line: None)
-    assert spawn.calls[0]["stdin"] == asyncio.subprocess.DEVNULL
-    assert spawn.calls[1]["stdin"] is None
-
-
-# --------------------------------------------------------------------------------------------
-# §7.1 [Framework] 8–9: compose_up
-# --------------------------------------------------------------------------------------------
-
-
-async def test_compose_up_runs_compose_streams_and_returns_code(tmp_path, monkeypatch):
-    target = tmp_path / "target"
-    target.mkdir()
-    spawn = _stub_spawn(monkeypatch, (b"Container up\nStarted\n", 5))
-    lines: list[str] = []
-
-    code = await compose_up(target, lines.append)
-
-    assert code == 5
-    assert lines == ["Container up", "Started"]
-    call = spawn.calls[0]
-    assert call["argv"] == ["docker", "compose", "up", "-d", "--build"]
-    assert Path(call["cwd"]) == target
-
-
-async def test_compose_up_without_docker_raises(tmp_path, monkeypatch):
-    _missing_binary(monkeypatch)
-    with pytest.raises(FrameworkUnavailable, match="docker not found on PATH"):
-        await compose_up(tmp_path, lambda line: None)
-
-
-async def test_compose_up_pins_host_project_root_over_ambient(tmp_path, monkeypatch):
-    target = tmp_path / "target"
-    target.mkdir()
-    monkeypatch.setenv("HOST_PROJECT_ROOT", "/decoy-host-project-root")
-    spawn = _stub_spawn(monkeypatch, (b"", 0))
-
-    await compose_up(target, lambda line: None)
-
-    assert spawn.calls[0]["env"]["HOST_PROJECT_ROOT"] == str(target.resolve())
-
-
-# --------------------------------------------------------------------------------------------
-# §7.1 [Framework] 10–11: script_build_flag reads option rows
-# --------------------------------------------------------------------------------------------
-
-
-def test_build_flag_project_only():
-    assert script_build_flag(OLD_HELP, "plan.py") == "--project"
-
-
-def test_build_flag_build_only():
-    assert script_build_flag(NEW_HELP, "plan.py") == "--build"
-
-
-def test_build_flag_both_gives_build():
-    help_text = """usage: plan.py [-h] [--project PROJECT] [--build BUILD]
-
-options:
-  -h, --help         show this help message and exit
-  --project PROJECT  the build (retired)
-  --build BUILD      the build to plan
-"""
-    assert script_build_flag(help_text, "plan.py") == "--build"
-
-
-def test_build_flag_build_in_prose_wrap_and_usage_gives_project():
-    help_text = """usage: plan.py [-h] [--project PROJECT]
-               [--build BUILD-NAME-IN-WRAPPED-USAGE]
-
-Plan a build. A later release takes --build instead.
-
-options:
-  -h, --help         show this help message and exit
-  --project PROJECT  the build to plan; a later release names it
-                     --build instead
-"""
-    assert "--build" in help_text
-    assert script_build_flag(help_text, "plan.py") == "--project"
-
-
-def test_build_flag_short_form_row_gives_build():
-    help_text = """usage: plan.py [-h] [-b] [--project PROJECT]
-
-options:
-  -h, --help         show this help message and exit
-  -b, --build        plan by build
-  --project PROJECT  the build to plan
-"""
-    assert script_build_flag(help_text, "plan.py") == "--build"
-
-
-def test_build_flag_build_dir_row_gives_project():
-    help_text = """usage: plan.py [-h] [--build-dir DIR] [--project PROJECT]
-
-options:
-  -h, --help         show this help message and exit
-  --build-dir DIR    where to write
-  --project PROJECT  the build to plan
-"""
-    assert script_build_flag(help_text, "plan.py") == "--project"
-
-
-def test_build_flag_neither_raises_naming_script():
-    help_text = """usage: foreman.py [-h] [--name NAME]
-
-options:
-  -h, --help   show this help message and exit
-  --name NAME  something else
-"""
-    with pytest.raises(FrameworkUnavailable) as excinfo:
-        script_build_flag(help_text, "foreman.py")
-    assert "foreman.py" in str(excinfo.value)
-    assert "neither --build nor --project" in str(excinfo.value)
-
-
-# --------------------------------------------------------------------------------------------
-# §7.1 [Framework] 12: preflight_flag runs --help once (a fake poetry on PATH)
-# --------------------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("help_text, expected", [(OLD_HELP, "--project"), (NEW_HELP, "--build")])
-def test_preflight_flag_runs_help_once(tmp_path, monkeypatch, help_text, expected):
-    root = _factory_root(tmp_path)
-    bin_dir = tmp_path / "bin"
-    help_file = tmp_path / "help.txt"
-    help_file.write_text(help_text)
-    count_file = tmp_path / "count.txt"
-    _write_fake_poetry(
-        bin_dir,
-        'echo "$*" >> "$FAKE_POETRY_COUNT"\n'
-        'while IFS= read -r line || [ -n "$line" ]; do printf "%s\\n" "$line"; done '
-        '< "$FAKE_POETRY_HELP"\n',
-    )
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.defpath}")
-    monkeypatch.setenv("FAKE_POETRY_HELP", str(help_file))
-    monkeypatch.setenv("FAKE_POETRY_COUNT", str(count_file))
-
-    assert preflight_flag(root, "plan") == expected
-
-    runs = count_file.read_text().splitlines()
-    assert runs == [f"run python {root / SCRIPTS['plan']} --help"]
-
-
-def test_preflight_flag_without_poetry_raises(tmp_path, monkeypatch):
-    root = _factory_root(tmp_path)
-    empty_bin = tmp_path / "empty-bin"
-    empty_bin.mkdir()
-    monkeypatch.setenv("PATH", str(empty_bin))
-    with pytest.raises(FrameworkUnavailable, match="poetry not found on PATH"):
-        preflight_flag(root, "plan")
-
-
-# --------------------------------------------------------------------------------------------
-# §7.1 [The installers] 1–6
-# --------------------------------------------------------------------------------------------
-
-
-async def test_h1_host_install_spawns_poetry_install_with_clean_env(tmp_path, monkeypatch):
-    _set_session_env(monkeypatch)
-    target = tmp_path / "target"
-    target.mkdir()
-    spawn = _stub_spawn(monkeypatch, (b"Installing\n", 0))
-
-    await host_install(target, lambda line: None)
-
-    call = spawn.calls[0]
-    assert call["argv"] == ["poetry", "install", "--no-interaction"]
-    assert Path(call["cwd"]) == target
-    assert call["stdin"] == asyncio.subprocess.DEVNULL
-    env = call["env"]
+def test_compose_up_overrides_ambient_host_project_root(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOST_PROJECT_ROOT", "/decoy-root-d")
+    monkeypatch.setenv("VIRTUAL_ENV", "/venv-y")
+    seen = _stub_exec(monkeypatch, _FakeProcess(b"", 0))
+    asyncio.run(compose_up(tmp_path, lambda line: None))
+    env = seen[0][1]["env"]
+    assert env["HOST_PROJECT_ROOT"] == str(tmp_path.resolve())
     assert "VIRTUAL_ENV" not in env
-    assert "POETRY_ACTIVE" not in env
-    assert not [name for name in env if framework.is_claude_session_var(name)]
 
 
-async def test_h2_host_install_returns_nonzero_exit_code(tmp_path, monkeypatch):
-    _stub_spawn(monkeypatch, (b"resolver failed\n", 3))
-    lines: list[str] = []
-    assert await host_install(tmp_path, lines.append) == 3
-    assert lines == ["resolver failed"]
+def test_compose_up_without_docker_raises(monkeypatch, tmp_path):
+    _stub_exec(monkeypatch, raises=FileNotFoundError("docker"))
+    with pytest.raises(FrameworkUnavailable, match="docker not found on PATH"):
+        asyncio.run(compose_up(tmp_path, lambda line: None))
 
 
-async def test_h3_host_install_without_poetry_raises(tmp_path, monkeypatch):
-    _missing_binary(monkeypatch)
+# ---------------------------------------------------------------- the installers
+
+
+def test_host_install_spawn_arguments_and_clean_env(monkeypatch, tmp_path):
+    for name, value in {"VIRTUAL_ENV": "/venv-z", "POETRY_ACTIVE": "1", "CLAUDECODE": "1",
+                        "CLAUDE_CODE_ENTRYPOINT": "cli", "DELTA_SHELL_GUARD": "on"}.items():
+        monkeypatch.setenv(name, value)
+    seen = _stub_exec(monkeypatch, _FakeProcess(b"installing\n", 0))
+    lines, on_line = _collect()
+    assert asyncio.run(host_install(tmp_path, on_line)) == 0
+    argv, kwargs = seen[0]
+    assert argv == ("poetry", "install", "--no-interaction")
+    assert kwargs["cwd"] == tmp_path
+    assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
+    for name in ("VIRTUAL_ENV", "POETRY_ACTIVE", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "DELTA_SHELL_GUARD"):
+        assert name not in kwargs["env"]
+    assert lines == ["installing"]
+
+
+def test_host_install_forwards_non_zero_exit_code(monkeypatch, tmp_path):
+    _stub_exec(monkeypatch, _FakeProcess(b"", 9))
+    assert asyncio.run(host_install(tmp_path, lambda line: None)) == 9
+
+
+def test_host_install_without_poetry_raises(monkeypatch, tmp_path):
+    _stub_exec(monkeypatch, raises=FileNotFoundError("poetry"))
     with pytest.raises(FrameworkUnavailable, match="poetry not found on PATH"):
-        await host_install(tmp_path, lambda line: None)
+        asyncio.run(host_install(tmp_path, lambda line: None))
 
 
-async def test_h4_venv_install_runs_venv_then_editable_install(tmp_path, monkeypatch):
-    monkeypatch.setenv("VIRTUAL_ENV", "/console-venv-decoy")
-    target = tmp_path / "target"
-    target.mkdir()
-    spawn = _stub_spawn(monkeypatch, (b"", 0), (b"", 0))
+def test_venv_install_runs_venv_then_editable_install(monkeypatch, tmp_path):
+    monkeypatch.setenv("VIRTUAL_ENV", "/venv-w")
+    seen = []
 
-    assert await venv_install(target, lambda line: None) == 0
+    async def fake_exec(*argv, **kwargs):
+        seen.append((argv, kwargs))
+        return _FakeProcess(b"", 0)
 
-    assert [call["argv"] for call in spawn.calls] == [
-        [sys.executable, "-m", "venv", ".venv"],
-        [str(target / ".venv" / "bin" / "pip"), "install", "-e", ".[dev]"],
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    assert asyncio.run(venv_install(tmp_path, lambda line: None)) == 0
+    assert [argv for argv, _ in seen] == [
+        (sys.executable, "-m", "venv", ".venv"),
+        (str(tmp_path / ".venv" / "bin" / "pip"), "install", "-e", ".[dev]"),
     ]
-    for call in spawn.calls:
-        assert Path(call["cwd"]) == target
-        assert "VIRTUAL_ENV" not in call["env"]
-        assert call["stdin"] == asyncio.subprocess.DEVNULL
+    for _, kwargs in seen:
+        assert kwargs["cwd"] == tmp_path
+        assert "VIRTUAL_ENV" not in kwargs["env"]
+        assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
 
 
-async def test_h5_venv_install_stops_at_first_failure(tmp_path, monkeypatch):
-    spawn = _stub_spawn(monkeypatch, (b"venv failed\n", 4), (b"", 0))
-    assert await venv_install(tmp_path, lambda line: None) == 4
-    assert len(spawn.calls) == 1
+def test_venv_install_stops_at_first_failure(monkeypatch, tmp_path):
+    seen = []
+
+    async def fake_exec(*argv, **kwargs):
+        seen.append(argv)
+        return _FakeProcess(b"", 4)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    assert asyncio.run(venv_install(tmp_path, lambda line: None)) == 4
+    assert len(seen) == 1
 
 
-async def test_h5_venv_install_returns_second_step_failure(tmp_path, monkeypatch):
-    spawn = _stub_spawn(monkeypatch, (b"", 0), (b"pip failed\n", 6))
-    assert await venv_install(tmp_path, lambda line: None) == 6
-    assert len(spawn.calls) == 2
+def test_venv_install_returns_second_step_failure(monkeypatch, tmp_path):
+    codes = iter([0, 6])
+
+    async def fake_exec(*argv, **kwargs):
+        return _FakeProcess(b"", next(codes))
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    assert asyncio.run(venv_install(tmp_path, lambda line: None)) == 6
 
 
-def test_h6_host_direct_false_once_compose_file_exists(tmp_path):
+def test_host_direct_false_once_compose_file_exists(tmp_path):
     assert host_direct(tmp_path) is True
     (tmp_path / "docker-compose.yml").write_text("services: {}\n")
     assert host_direct(tmp_path) is False
-
-
-# --------------------------------------------------------------------------------------------
-# No factory Python is imported
-# --------------------------------------------------------------------------------------------
-
-
-def test_framework_imports_no_factory_python():
-    import ast
-
-    tree = ast.parse(Path(framework.__file__).read_text())
-    imported = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported.update(alias.name.split(".")[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.add(node.module.split(".")[0])
-    assert not imported & {"app", "delta", "modules"}

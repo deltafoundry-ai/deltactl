@@ -23,7 +23,7 @@ literal rendering are cross-cutting CLI discipline every milestone respects, so 
    `plan_carry_into`, `write_carry`, `promotion_message`), reusing Promote's `parse_rules`, `classify`,
    `tracked_paths`, `is_build_run_state` and `PROMOTED_BUILD_TRAILER`, never redefining them, each
    name as §8.2 lists it. Create `delta_console/commands/release.py`: its `register(registry)`
-   adds `promote satellite --build <b> [--repo] [--dry-run] [-y]` to the group
+   adds `promote satellite --build <b> [--repo] [--dry-run] [-y]` and `promote records --build <b> [--repo] [--dry-run]` (§4.2: the build's records, committed alone) to the group
    `registry.group("promote")` returns, NEVER assuming DeltaConsolePromote's module made the group
    first, and NEVER from `cli.py`; the registry gives the leaf `--framework-root`, which its
    handler resolves. `--repo` defaults through ONE resolver the three commands share,
@@ -66,14 +66,14 @@ literal rendering are cross-cutting CLI discipline every milestone respects, so 
    Tests (one test per case, every fixture by value, named by the builder): the properties
    carried below; of property 36, only the `promote satellite` case, since M2 and M3 build the
    other two commands.
-   *Carry:* §7.1 [The manifest] 1–10, 39–40, 42, 45–47; §7.1 [Directives] 35–36; §7.1 [Literal] 37
+   *Carry:* §7.1 [The manifest] 1–10, 39–40, 42, 45–47, 49–58, 62–66, 77, 80–81; §7.1 [Directives] 35–36; §7.1 [Literal] 37
    *Carry:* §8.2 1
    `@produces: DeltaConsole/satellite.manifest` `@produces: DeltaConsole/satellite.promotion` `@produces: DeltaConsole/commands.release_satellite`
 
 2. **M2 - promote release + the Claims List (Covers Contract §4.3).** In `satellite.py`, add
    `Claim` (`render()`), `claim_tokens`, `Release` (`message()`, `claims_summary()`),
    `plan_release` and `apply_release`, reusing M1's claim constants, NEVER redefining them. Add
-   `promote release --tag <t> [--repo] [--commit] [--dry-run]` to M1's `register` in
+   `promote release (--tag <t> | --docs) [--repo] [--commit] [--dry-run]` to M1's `register` in
    `commands/release.py`, `--repo` through M1's
    `_satellite_repo`; `--commit` defaults to `refs/heads/<branch>`'s tip, NEVER `HEAD`; it
    carries the registry's `--framework-root` and NEVER resolves it.
@@ -103,25 +103,31 @@ literal rendering are cross-cutting CLI discipline every milestone respects, so 
      <ref> moved back to <old, 12>: …` (`<ref> removed: …`), NEVER leaving the branch moved
      untagged;
    - the claims list (`[satellite] claims`, default `README.md`, each file read from the commit it
-     is published from, `C` or the plan entries' commit, NEVER the working tree) is printed in the dry run and the live run before any write, and NEVER refuses: tokens
+     is published from, `C` or the plan entries' commit, NEVER the working tree) is printed in the dry run and the live run before any write, and NEVER refuses a tagged release: tokens
      are backtick-span words and link targets only (no `#fragment`, `./` or trailing `/`; a URL
      is no token, NEVER its scheme stripped); a
      directory holding a published file is NEVER listed; a tag is listed unless its commit is in
      the release tip's history; the home is the real `Path.home()`, matched anywhere in a line,
      NEVER `~/`; an explicit `claims` file unpublished at `C` refuses, a missing default
-     `README.md` is one line.
+     `README.md` is one line;
+   - `--docs` (`plan_docs_release`, `apply_docs_release`, `DocsRelease`, `DocsChange`): the tip's
+     tree with ONLY `C`'s docs paths (a `docs = true` rule of `C`'s manifest, NEVER
+     `hard-assets.toml`), a docs path `C` lacks deleted; NO tag, and ONLY `Docs-Source: <C>`,
+     NEVER `Release-Source` or `Promotion-Commit`; a tip carrying `Docs-Source` is a release tip
+     for both commands, and its source must be in `C`'s history; NEVER on an empty release branch;
+     a claim REFUSES it.
 
    Tests (one test per case, every fixture by value, named by the builder; each lettered item of
-   13, 16, 18, 27 and 32 its own case): the properties carried below; of property 36, only the
+   13, 16, 18, 27, 32 and 70–72 its own case): the properties carried below; of property 36, only the
    `promote release` case, since M3 builds `promote publish`.
-   *Carry:* §7.1 [`promote release`] 11–18; §7.1 [Directives] 26–29, 31–36; §7.1 [Literal] 38
+   *Carry:* §7.1 [`promote release`] 11–18, 59–60, 70–74, 79; §7.1 [Directives] 26–29, 31–36; §7.1 [Literal] 38
    *Carry:* §8.2 1
    `@produces: DeltaConsole/satellite.release` `@produces: DeltaConsole/commands.release_release`
 
 3. **M3 - promote publish (Covers Contract §4.4).** In `satellite.py`, add `Publish`
    (`refspecs()`, `argv()`, `published`), `plan_publish` and `apply_publish`, whose `ls-remote`
    and push take M1's `_PUSH_TIMEOUT`.
-   Add `promote publish --tag <t> --remote <r> [--repo] [--dry-run]` to M1's `register` in
+   Add `promote publish [--tag <t>] --remote <r> [--repo] [--dry-run]` to M1's `register` in
    `commands/release.py`; `--remote` is
    REQUIRED, `--repo` goes through M1's `_satellite_repo`, and it carries the registry's `--framework-root` and NEVER
    resolves it.
@@ -136,11 +142,13 @@ literal rendering are cross-cutting CLI discipline every milestone respects, so 
      remote holding one ref at the push's value but not the other (a tag behind the tip, pushed
      alone, is allowed); both refs already there is `already published`, exit 0;
    - after the push it reads both refs back and prints old → new; it NEVER adds a remote, and no
-     other command runs it.
+     other command runs it;
+   - with NO `--tag` it pushes the release branch ALONE, fast-forward only, and REFUSES when any
+     commit the remote lacks is not a docs release (`Docs-Source`), naming its tag.
 
    Tests (one test per case, every fixture by value, named by the builder; each refusal its own
    case): the properties carried below; of property 36, only the `promote publish` case.
-   *Carry:* §7.1 [`promote publish`] 19; §7.1 [Directives] 36
+   *Carry:* §7.1 [`promote publish`] 19, 67–68, 75, 82; §7.1 [Directives] 36
    *Carry:* §8.2 1
    `@produces: DeltaConsole/satellite.publish` `@produces: DeltaConsole/commands.release_publish`
 
@@ -177,11 +185,11 @@ literal rendering are cross-cutting CLI discipline every milestone respects, so 
    Tests (one test per case, every fixture by value, on a real git framework repository with its
    build in `data/`; Promote's `promote_build.run` replaced for every command but `git`, and
    `promote_build.poll_container_up`, for every test; named by the builder; each refusal of 24 its own case):
-   the properties carried below; and §5.1's Core §4.1's subcommand-flag case (1) over this directive's four
-   subcommands (`satellite`, `release`, `publish`, `framework`), all four existing here: a
+   the properties carried below; and §5.1's Core §4.1's subcommand-flag case (1) over this directive's five
+   subcommands (`satellite`, `records`, `release`, `publish`, `framework`), all five existing here: a
    top-level `--framework-root` survives, one after the subcommand wins over it, and neither
-   leaves `None`; and property 41, the command module's registration, all four leaves existing
+   leaves `None`; and property 41, the command module's registration, all five leaves existing
    here.
-   *Carry:* §7.1 [`promote framework`] 20–25, 43–44, 48; §7.1 [Directives] 30; §7.1 [The command module] 41
+   *Carry:* §7.1 [`promote framework`] 20–25, 43–44, 48, 61, 69, 76, 78; §7.1 [Directives] 30; §7.1 [The command module] 41, 83
    *Carry:* §8.2 1
    `@produces: DeltaConsole/inplace.promotion` `@produces: DeltaConsole/commands.release_framework`

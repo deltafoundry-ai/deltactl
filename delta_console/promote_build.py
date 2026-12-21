@@ -1,16 +1,9 @@
-"""The promotion executor: `promote build` (DeltaConsolePromote §4.2).
+"""The promotion executor: carve a completed build into a fresh parent, wire it, and seal it.
 
-Carves a completed build into a clean next-parent tree: only tracked files travel (plus `.env`),
-the build's run state stays behind, the `delta.*` packages move to `app.*` and the namespace is
-renamed by five narrow rules (never a blanket `delta` → `app`), an independent AST walk verifies
-the rename, the configuration is repointed at the destination, and the tree gets a fresh git
-history. The wire phase installs and imports it on the host and in its container; the seal commits
-the lockfiles the wire produced. Given a parent, the carry (§4.4) brings the parent's hard assets
-forward by its `hard-assets.toml`, commits them with the `Promoted-Build` trailer, and restarts the
-container. The source and the parent are never written.
+Host-direct and factory-free: it shells `git`, `poetry` and `docker compose`, and rewrites text. The
+phased runner is `delta_console.steps`; this module holds the profile (the constants, the rename
+engine, the AST verifier, the step helpers and the step list).
 """
-
-from __future__ import annotations
 
 import ast
 import os
@@ -18,11 +11,10 @@ import re
 import shutil
 import subprocess
 import time
-from pathlib import Path, PurePosixPath
-from typing import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable
+from pathlib import Path
 
 from delta_console.assets import (
-    MANIFEST_FILENAME,
     CarryPlan,
     check_assets,
     classify,
@@ -32,11 +24,12 @@ from delta_console.assets import (
 )
 from delta_console.steps import RunResult, Step, StepResult, run_steps
 
-# --------------------------------------------------------------------------------------------
-# The profile constants (§4.2.2)
-# --------------------------------------------------------------------------------------------
-
 MODULES = ("core", "orchestrator")
+PYPROJECT_PATHS = (
+    "pyproject.toml",
+    "modules/core/pyproject.toml",
+    "modules/orchestrator/pyproject.toml",
+)
 _PROMOTED_PACKAGES = ("core", "orchestrator")
 _PACKAGE_DIRS = ("core", "orchestrator", "cli")
 _RENAME_DIRS = ("modules", "scripts")
@@ -50,101 +43,40 @@ _BUILD_RUN_LOG_RE = re.compile(r"\.claude/[^/]+\.jsonl")
 _POETRY_TIMEOUT = 900
 _DOCKER_TIMEOUT = 1800
 _CONTAINER_UP_TIMEOUT = 120
-PROMOTED_BUILD_TRAILER = "Promoted-Build"
-PYPROJECT_PATHS = (
-    "pyproject.toml",
-    "modules/core/pyproject.toml",
-    "modules/orchestrator/pyproject.toml",
-)
-
-_GIT_TIMEOUT = 120
-_IMPORT_CHECK = "import app.core; import app.orchestrator; print('OK')"
-_GENESIS_SUBJECT = "feat: promote {source} to {dest}"
-_SEAL_SUBJECT = "chore: add poetry.lock files from promotion"
-_CARRY_SUBJECT = "chore: carry the hard assets forward from {parent}@{sha}"
-_PARENT_WINS_HEADING = "Parent wins (overwrote the build's copy):"
-_BUILD_KEPT_HEADING = "Build kept (differs from the parent; the build's copy stays):"
-_DIRECTIVES_DIR = ".ai/_directives"
-_DIRECTIVES_COUNT = "ls -A /app/.ai/_directives | wc -l"
-_MAX_REPORTED_FINDINGS = 8
-
-# The container poll's clock and sleep, module-level so a test can fake them.
-_clock: Callable[[], float] = time.monotonic
-_sleep: Callable[[float], None] = time.sleep
+_GIT_STEP_TIMEOUT = 120
 _POLL_INTERVAL = 2
+PROMOTED_BUILD_TRAILER = "Promoted-Build"
 
-
-# --------------------------------------------------------------------------------------------
-# Run state and nativeness
-# --------------------------------------------------------------------------------------------
+_LOCKFILES = ("poetry.lock", *(f"modules/{m}/poetry.lock" for m in MODULES))
+_IMPORT_CHECK = "import app.core; import app.orchestrator; print('OK')"
 
 
 def is_build_run_state(rel: str) -> bool:
-    """True for a build's run state: the cursor, the log, milestones, synthesis, run logs."""
+    """True for a path that is the build's own run state, which the carve never copies."""
     return (
         rel in _BUILD_RUN_STATE_FILES
         or any(rel.startswith(prefix) for prefix in _BUILD_RUN_STATE_DIRS)
-        or _BUILD_RUN_LOG_RE.fullmatch(rel) is not None
+        or bool(_BUILD_RUN_LOG_RE.fullmatch(rel))
     )
 
 
-def is_app_native(root: Path) -> bool:
-    """True when every module holds `src/app` and none holds `src/delta`."""
-    root = Path(root)
-    return all(
-        (root / "modules" / m / "src" / "app").is_dir()
-        and not (root / "modules" / m / "src" / "delta").is_dir()
-        for m in MODULES
-    )
+# ---- the namespace rename -----------------------------------------------------------------------
 
-
-_CARVED_PACKAGE_RE = re.compile(r"^modules/([^/]+)/src/(delta|app)/(.*)$", re.S)
-
-
-def _carved_name(rel: str, native: bool) -> str:
-    """Where the carve puts the tracked `rel`: `src/delta/` → `src/app/` for a `delta.*` build."""
-    if native:
-        return rel
-    match = _CARVED_PACKAGE_RE.match(rel)
-    if match and match.group(1) in MODULES and match.group(2) == "delta":
-        return f"modules/{match.group(1)}/src/app/{match.group(3)}"
-    return rel
-
-
-def carved_paths(source: Path) -> list[str]:
-    """The source's tracked paths, run state left out, named as the carve writes them."""
-    source = Path(source)
-    tracked = tracked_paths(source)
-    native = is_app_native(source)
-    return sorted(_carved_name(rel, native) for rel in tracked if not is_build_run_state(rel))
-
-
-def carved_file(source: Path) -> Callable[[str], Path]:
-    """`carved_paths`' inverse for reading bytes: a carved `src/app/` path read at `src/delta/`."""
-    source = Path(source)
-    native = is_app_native(source)
-
-    def locate(rel: str) -> Path:
-        if not native:
-            match = _CARVED_PACKAGE_RE.match(rel)
-            if match and match.group(1) in MODULES and match.group(2) == "app":
-                return source / "modules" / match.group(1) / "src" / "delta" / match.group(3)
-        return source / rel
-
-    return locate
-
-
-# --------------------------------------------------------------------------------------------
-# The namespace rename (§4.2.3)
-# --------------------------------------------------------------------------------------------
-
-_RENAME_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+_RENAME_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bdelta\.(" + "|".join(_PROMOTED_PACKAGES) + r")\b"), r"app.\1"),
     (re.compile(r"(/\s*)([\"'])delta\2"), r"\1\2app\2"),
     (re.compile(r"\bsrc/delta\b"), "src/app"),
     (re.compile(r"\bdelta/(" + "|".join(_PACKAGE_DIRS) + r")\b"), r"app/\1"),
     (re.compile(r"(\.(?:startswith|endswith)\()([\"'])delta(\.?)\2"), r"\1\2app\3\2"),
-)
+]
+
+
+def is_app_native(root: Path) -> bool:
+    """True when every module holds `src/app` and none holds `src/delta`."""
+    root = Path(root)
+    return all((root / "modules" / m / "src" / "app").exists() for m in MODULES) and not any(
+        (root / "modules" / m / "src" / "delta").exists() for m in MODULES
+    )
 
 
 def apply_namespace_rename(text: str) -> str:
@@ -153,339 +85,278 @@ def apply_namespace_rename(text: str) -> str:
     return text
 
 
-def _regular_files_under(root: Path, top: str, suffixes: tuple[str, ...]) -> list[Path]:
-    """Regular files (never symlinks, never through one) under `root/top` with a listed suffix."""
-    base = root / top
-    if base.is_symlink() or not base.is_dir():
-        return []
+def _walk_files(base: Path) -> list[Path]:
+    """Every regular file under `base`, never through a symlink (a linked directory is not entered)."""
     found: list[Path] = []
-    for dirpath, _dirnames, filenames in os.walk(base, followlinks=False):
-        for filename in filenames:
-            path = Path(dirpath) / filename
-            if path.suffix in suffixes and not path.is_symlink() and path.is_file():
+    if base.is_symlink() or not base.is_dir():
+        return found
+    for current, dirnames, filenames in os.walk(base, followlinks=False):
+        dirnames.sort()
+        for name in filenames:
+            path = Path(current) / name
+            if path.is_file() and not path.is_symlink():
                 found.append(path)
     return sorted(found)
 
 
-def iter_rename_targets(root: Path) -> Iterator[Path]:
-    """The files the rename rewrites: under `modules/` and `scripts/`, then the two root docs."""
+def iter_rename_targets(root: Path) -> list[Path]:
     root = Path(root)
-    for top in _RENAME_DIRS:
-        yield from _regular_files_under(root, top, _RENAME_SUFFIXES)
+    targets: list[Path] = []
+    for directory in _RENAME_DIRS:
+        targets += [
+            p for p in _walk_files(root / directory) if p.suffix in _RENAME_SUFFIXES
+        ]
     for name in _RENAME_FILES:
         path = root / name
-        if not path.is_symlink() and path.is_file():
-            yield path
+        if path.is_file() and not path.is_symlink():
+            targets.append(path)
+    return targets
 
 
 def is_rename_target(rel: str) -> bool:
-    """True when the relative path `rel` is one `iter_rename_targets` would yield."""
     if rel in _RENAME_FILES:
         return True
-    path = PurePosixPath(rel)
-    return bool(path.parts) and path.parts[0] in _RENAME_DIRS and path.suffix in _RENAME_SUFFIXES
+    return rel.split("/")[0] in _RENAME_DIRS and Path(rel).suffix in _RENAME_SUFFIXES
 
 
-# --------------------------------------------------------------------------------------------
-# The independent AST verifier
-# --------------------------------------------------------------------------------------------
-
-_NAME = "delta"
+# ---- the AST verifier ---------------------------------------------------------------------------
 
 
 class _Scope:
-    def __init__(self, kind: str, parent: "_Scope | None") -> None:
-        self.kind = kind
-        self.parent = parent
-        self.bound: set[str] = set()
-
-    def covers(self, name: str) -> bool:
-        """Python's lookup: this scope, then enclosing scopes, skipping enclosing class bodies."""
-        scope: _Scope | None = self
-        first = True
-        while scope is not None:
-            if (first or scope.kind != "class") and name in scope.bound:
-                return True
-            first = False
-            scope = scope.parent
-        return False
+    def __init__(self, kind: str, names: set[str]) -> None:
+        self.kind = kind  # "module" | "function" | "class"
+        self.names = names
 
 
-def _bind_arguments(arguments: ast.arguments, scope: _Scope) -> None:
-    for arg in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs):
-        scope.bound.add(arg.arg)
-    if arguments.vararg is not None:
-        scope.bound.add(arguments.vararg.arg)
-    if arguments.kwarg is not None:
-        scope.bound.add(arguments.kwarg.arg)
+def _arg_names(args: ast.arguments) -> set[str]:
+    names = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+    if args.vararg is not None:
+        names.add(args.vararg.arg)
+    if args.kwarg is not None:
+        names.add(args.kwarg.arg)
+    return names
 
 
-class _Collector:
-    """One pass: the scopes and their bindings, every `delta` read, and the direct findings."""
+def _bound_in(nodes: Iterable[ast.AST]) -> set[str]:
+    """The names a scope's own statements bind, not entering a nested scope."""
+    names: set[str] = set()
+    stack = list(nodes)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+            continue
+        if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    names.add(alias.asname)
+                # a plain `import delta` binds nothing for the read rule: it is an import finding
+                elif alias.name.split(".")[0] != "delta":
+                    names.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                names.add(alias.asname or alias.name)
+        elif isinstance(node, ast.MatchAs) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchStar) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            names.add(node.rest)
+        stack.extend(ast.iter_child_nodes(node))
+    return names
 
-    def __init__(self) -> None:
-        self.reads: list[tuple[ast.Name, _Scope]] = []
+
+class _NamespaceVisitor:
+    def __init__(self, rel: str) -> None:
+        self.rel = rel
         self.findings: list[tuple[int, str]] = []
 
-    def visit(self, node: ast.AST, scope: _Scope) -> None:
-        method = getattr(self, f"_visit_{type(node).__name__}", None)
-        if method is not None:
-            method(node, scope)
-        else:
-            self._check(node)
-            self.children(node, scope)
+    def add(self, node: ast.AST, reason: str) -> None:
+        self.findings.append((getattr(node, "lineno", 0), f"{self.rel}:{getattr(node, 'lineno', 0)}: {reason}"))
 
-    def children(self, node: ast.AST, scope: _Scope) -> None:
-        for child in ast.iter_child_nodes(node):
-            self.visit(child, scope)
+    @staticmethod
+    def _bound(scopes: tuple[_Scope, ...], name: str) -> bool:
+        for depth, scope in enumerate(reversed(scopes)):
+            if scope.kind == "class" and depth != 0:
+                continue  # a class body's names are visible to that body only
+            if name in scope.names:
+                return True
+        return False
 
-    def many(self, nodes: Iterable[ast.AST | None], scope: _Scope) -> None:
+    def visit_all(self, nodes: Iterable[ast.AST], scopes: tuple[_Scope, ...]) -> None:
         for node in nodes:
-            if node is not None:
-                self.visit(node, scope)
+            self.visit(node, scopes)
 
-    # -- direct findings -----------------------------------------------------------------------
-
-    def _check(self, node: ast.AST) -> None:
-        line = getattr(node, "lineno", 0)
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if "delta/" in node.value or "/delta" in node.value:
-                self.findings.append((line, f"string {node.value!r} names a delta path"))
-        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-            if _is_delta(node.left) or _is_delta(node.right):
-                self.findings.append((line, '"delta" joined with /'))
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if any(_is_delta(arg) for arg in node.args):
-                self.findings.append((line, f'"delta" passed to the method .{node.func.attr}()'))
-
-    # -- bindings and scopes -------------------------------------------------------------------
-
-    def _visit_Name(self, node: ast.Name, scope: _Scope) -> None:
-        if isinstance(node.ctx, ast.Load):
-            if node.id == _NAME:
-                self.reads.append((node, scope))
+    def visit(self, node: ast.AST, scopes: tuple[_Scope, ...]) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            self.visit_all(node.decorator_list, scopes)
+            self._visit_signature(node.args, scopes)
+            if node.returns is not None:
+                self.visit(node.returns, scopes)
+            inner = scopes + (_Scope("function", _arg_names(node.args) | _bound_in(node.body)),)
+            self.visit_all(node.body, inner)
+        elif isinstance(node, ast.Lambda):
+            self._visit_signature(node.args, scopes)
+            inner = scopes + (_Scope("function", _arg_names(node.args)),)
+            self.visit(node.body, inner)
+        elif isinstance(node, ast.ClassDef):
+            self.visit_all(node.decorator_list, scopes)
+            self.visit_all(node.bases, scopes)
+            self.visit_all([k.value for k in node.keywords], scopes)
+            inner = scopes + (_Scope("class", _bound_in(node.body)),)
+            self.visit_all(node.body, inner)
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            self.visit(node.generators[0].iter, scopes)
+            targets: set[str] = set()
+            for generator in node.generators:
+                targets |= _bound_in([generator.target])
+            inner = scopes + (_Scope("function", targets),)
+            for position, generator in enumerate(node.generators):
+                self.visit(generator.target, inner)
+                if position:
+                    self.visit(generator.iter, inner)
+                self.visit_all(generator.ifs, inner)
+            if isinstance(node, ast.DictComp):
+                self.visit(node.key, inner)
+                self.visit(node.value, inner)
+            else:
+                self.visit(node.elt, inner)
         else:
-            scope.bound.add(node.id)
+            self._visit_plain(node, scopes)
+            for child in ast.iter_child_nodes(node):
+                self.visit(child, scopes)
 
-    def _visit_Import(self, node: ast.Import, scope: _Scope) -> None:
-        for alias in node.names:
-            if alias.name == _NAME or alias.name.startswith(_NAME + "."):
-                self.findings.append((node.lineno, f"import {alias.name}"))
-            scope.bound.add(alias.asname or alias.name.split(".", 1)[0])
-
-    def _visit_ImportFrom(self, node: ast.ImportFrom, scope: _Scope) -> None:
-        module = node.module or ""
-        if node.level == 0 and (module == _NAME or module.startswith(_NAME + ".")):
-            self.findings.append((node.lineno, f"from {module} import"))
-        for alias in node.names:
-            if alias.name != "*":
-                scope.bound.add(alias.asname or alias.name)
-
-    def _visit_ExceptHandler(self, node: ast.ExceptHandler, scope: _Scope) -> None:
-        if node.name:
-            scope.bound.add(node.name)
-        self.children(node, scope)
-
-    def _visit_MatchAs(self, node: ast.AST, scope: _Scope) -> None:
-        if getattr(node, "name", None):
-            scope.bound.add(node.name)
-        self.children(node, scope)
-
-    def _visit_MatchStar(self, node: ast.AST, scope: _Scope) -> None:
-        self._visit_MatchAs(node, scope)
-
-    def _visit_MatchMapping(self, node: ast.AST, scope: _Scope) -> None:
-        if getattr(node, "rest", None):
-            scope.bound.add(node.rest)
-        self.children(node, scope)
-
-    def _function(self, node: ast.AST, scope: _Scope, body: list[ast.AST]) -> None:
-        arguments = node.args
-        # Defaults, annotations and decorators are evaluated in the enclosing scope.
-        self.many(arguments.defaults, scope)
-        self.many(arguments.kw_defaults, scope)
-        self.many(getattr(node, "decorator_list", []), scope)
-        for arg in (
-            *arguments.posonlyargs,
-            *arguments.args,
-            *arguments.kwonlyargs,
-            arguments.vararg,
-            arguments.kwarg,
-        ):
+    def _visit_signature(self, args: ast.arguments, scopes: tuple[_Scope, ...]) -> None:
+        self.visit_all(args.defaults, scopes)
+        self.visit_all([d for d in args.kw_defaults if d is not None], scopes)
+        for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg):
             if arg is not None and arg.annotation is not None:
-                self.visit(arg.annotation, scope)
-        if getattr(node, "returns", None) is not None:
-            self.visit(node.returns, scope)
-        inner = _Scope("function", scope)
-        _bind_arguments(arguments, inner)
-        self.many(body, inner)
+                self.visit(arg.annotation, scopes)
 
-    def _visit_FunctionDef(self, node: ast.FunctionDef, scope: _Scope) -> None:
-        scope.bound.add(node.name)
-        self._function(node, scope, node.body)
-
-    def _visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef, scope: _Scope) -> None:
-        self._visit_FunctionDef(node, scope)  # type: ignore[arg-type]
-
-    def _visit_Lambda(self, node: ast.Lambda, scope: _Scope) -> None:
-        self._function(node, scope, [node.body])
-
-    def _visit_ClassDef(self, node: ast.ClassDef, scope: _Scope) -> None:
-        scope.bound.add(node.name)
-        self.many(node.decorator_list, scope)
-        self.many(node.bases, scope)
-        self.many(node.keywords, scope)
-        inner = _Scope("class", scope)
-        self.many(node.body, inner)
-
-    def _comprehension(self, node: ast.AST, scope: _Scope, results: list[ast.AST]) -> None:
-        generators = node.generators
-        # The first iterable is evaluated in the enclosing scope.
-        self.visit(generators[0].iter, scope)
-        inner = _Scope("comprehension", scope)
-        for index, generator in enumerate(generators):
-            self.visit(generator.target, inner)
-            if index:
-                self.visit(generator.iter, inner)
-            self.many(generator.ifs, inner)
-        self.many(results, inner)
-
-    def _visit_ListComp(self, node: ast.ListComp, scope: _Scope) -> None:
-        self._comprehension(node, scope, [node.elt])
-
-    def _visit_SetComp(self, node: ast.SetComp, scope: _Scope) -> None:
-        self._comprehension(node, scope, [node.elt])
-
-    def _visit_GeneratorExp(self, node: ast.GeneratorExp, scope: _Scope) -> None:
-        self._comprehension(node, scope, [node.elt])
-
-    def _visit_DictComp(self, node: ast.DictComp, scope: _Scope) -> None:
-        self._comprehension(node, scope, [node.key, node.value])
-
-    # Constants, joins and calls are checked, then walked, through the default path.
+    def _visit_plain(self, node: ast.AST, scopes: tuple[_Scope, ...]) -> None:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "delta" or alias.name.startswith("delta."):
+                    self.add(node, f"import of the delta package ({alias.name})")
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if node.level == 0 and (module == "delta" or module.startswith("delta.")):
+                self.add(node, f"import from the delta package ({module})")
+        elif isinstance(node, ast.Name):
+            if node.id == "delta" and isinstance(node.ctx, ast.Load) and not self._bound(scopes, "delta"):
+                self.add(node, "read of an unbound name delta")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if "delta/" in node.value or "/delta" in node.value:
+                self.add(node, f"string constant holds a delta path ({node.value!r})")
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            for operand in (node.left, node.right):
+                if isinstance(operand, ast.Constant) and operand.value == "delta":
+                    self.add(operand, 'the path segment "delta" in a / operation')
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            for arg in node.args:
+                if isinstance(arg, ast.Constant) and arg.value == "delta":
+                    self.add(arg, 'the string "delta" passed to a method call')
 
 
-def _is_delta(node: ast.AST) -> bool:
-    return isinstance(node, ast.Constant) and node.value == _NAME
-
-
-def _file_findings(path: Path, rel: str) -> list[str]:
+def _verify_file(root: Path, rel: str) -> list[str]:
     try:
-        tree = ast.parse(path.read_bytes(), filename=rel)
-    except (SyntaxError, ValueError) as exc:
+        tree = ast.parse((root / rel).read_bytes(), filename=rel)
+    except (SyntaxError, ValueError, RecursionError, OSError) as exc:
         return [f"{rel}: unparseable ({exc})"]
-    collector = _Collector()
-    module = _Scope("module", None)
-    collector.many(tree.body, module)
-    found = list(collector.findings)
-    for node, scope in collector.reads:
-        if not scope.covers(_NAME):
-            found.append((node.lineno, "reads `delta`, unbound in its scope"))
-    return [f"{rel}:{line}: {reason}" for line, reason in sorted(found, key=lambda f: f[0])]
+    visitor = _NamespaceVisitor(rel)
+    scopes = (_Scope("module", _bound_in(tree.body)),)
+    visitor.visit_all(tree.body, scopes)
+    return [text for _, text in sorted(visitor.findings, key=lambda f: f[0])]
 
 
-def _listed_py_file(root: Path, raw: str) -> Path | None:
-    """`root/raw` when it is a regular `.py` file under `_RENAME_DIRS`, reached through no link."""
-    rel = PurePosixPath(raw)
-    if rel.is_absolute():
-        try:
-            rel = PurePosixPath(Path(raw).relative_to(root).as_posix())
-        except ValueError:
-            return None
-    if not rel.parts or rel.parts[0] not in _RENAME_DIRS or rel.suffix != ".py" or ".." in rel.parts:
-        return None
-    path = root
-    for part in rel.parts:
-        path = path / part
-        if path.is_symlink():
-            return None
-    return path if path.is_file() else None
+def _is_sweepable(root: Path, rel: str) -> bool:
+    parts = rel.split("/")
+    if ".." in parts or parts[0] not in _RENAME_DIRS or not rel.endswith(".py"):
+        return False
+    path = root / rel
+    return path.is_file() and not path.is_symlink()
 
 
-def verify_namespace(root: Path, paths: Iterable[str] | None = None) -> list[str]:
-    """Every `delta` namespace reference left in the `.py` files under `_RENAME_DIRS`, by AST."""
+def verify_namespace(root: Path, paths: list[str] | None = None) -> list[str]:
+    """Findings of every `.py` file under `modules/` and `scripts/` (or just `paths`) still naming `delta`."""
     root = Path(root)
     if paths is None:
-        files = [path for top in _RENAME_DIRS for path in _regular_files_under(root, top, (".py",))]
+        rels = [
+            p.relative_to(root).as_posix()
+            for directory in _RENAME_DIRS
+            for p in _walk_files(root / directory)
+            if p.suffix == ".py"
+        ]
     else:
-        listed = {_listed_py_file(root, str(raw)) for raw in paths}
-        files = sorted(path for path in listed if path is not None)
+        rels = [rel for rel in paths if _is_sweepable(root, rel)]
     findings: list[str] = []
-    for path in files:
-        findings.extend(_file_findings(path, path.relative_to(root).as_posix()))
+    for rel in rels:
+        findings += _verify_file(root, rel)
     return findings
 
 
-# --------------------------------------------------------------------------------------------
-# The pure text rewriters (§4.2.4)
-# --------------------------------------------------------------------------------------------
+# ---- pure text rewrites -------------------------------------------------------------------------
 
 
 def rewrite_pyproject_text(text: str, source_name: str, dest_name: str) -> str:
-    """`{include = "delta"` → `"app"`, the template name, and a whole-value `name` only."""
     text = text.replace('{include = "delta"', '{include = "app"')
-    text = text.replace("{{PROJECT_NAME}}", dest_name)
-    return re.sub(
+    text = re.sub(
         r"^(\s*name\s*=\s*)([\"'])" + re.escape(source_name) + r"\2[ \t]*$",
-        lambda match: f"{match.group(1)}{match.group(2)}{dest_name}{match.group(2)}",
+        lambda m: f"{m.group(1)}{m.group(2)}{dest_name}{m.group(2)}",
         text,
         flags=re.M,
     )
-
-
-_COMPOSE_NAME_RE = re.compile(r"^name:.*$", re.M)
-_SOCKET = "/var/run/docker.sock"
-_DATA_MOUNT = ":/app/data"
+    return text.replace("{{PROJECT_NAME}}", dest_name)
 
 
 def rewrite_compose_text(
     text: str, source: Path | str, dest: Path | str, name: str | None = None
 ) -> tuple[str, list[str]]:
-    """Name the stack, repoint the source's path, and inject the data mount if none exists."""
+    dest_name = name if name is not None else Path(dest).name
     notes: list[str] = []
-    compose_name = name if name is not None else Path(dest).name
-    text, renamed = _COMPOSE_NAME_RE.subn(lambda _m: f'name: "{compose_name}"', text)
-    if renamed:
-        notes.append(f'name: "{compose_name}"')
-    source_text, dest_text = str(source), str(dest)
-    if source_text and source_text in text:
-        text = text.replace(source_text, dest_text)
-        notes.append(f"{source_text} repointed to {dest_text}")
-    if _DATA_MOUNT not in text:
-        mount = f"{dest_text}/data:/app/data"
+    if str(source):
+        text = text.replace(str(source), str(dest))
+    text = re.sub(r"^name:[^\r\n]*", lambda m: f'name: "{dest_name}"', text, flags=re.M)
+    if ":/app/data" not in text:
         lines = text.splitlines(keepends=True)
         for index, line in enumerate(lines):
-            if _SOCKET in line:
-                indent = line[: len(line) - len(line.lstrip(" \t"))]
-                lines.insert(index, f"{indent}- {mount}\n")
+            if "/var/run/docker.sock" in line:
+                indent = line[: len(line) - len(line.lstrip())]
+                ending = line[len(line.rstrip("\r\n")) :] or "\n"
+                lines.insert(index, f"{indent}- {dest}/data:/app/data{ending}")
                 text = "".join(lines)
-                notes.append(f"injected {mount} before the docker socket line")
+                notes.append("injected data mount")
                 break
         else:
-            notes.append(f"WARNING: no {_SOCKET} line — the {mount} mount was not injected")
+            notes.append("WARNING: no docker socket line — the /app/data mount was not injected")
     return text, notes
 
 
 def rewrite_gitignore_text(text: str) -> str:
-    """Drop every line that is exactly `poetry.lock`, so the seal can commit the lockfiles."""
     return "".join(
-        line for line in text.splitlines(keepends=True) if line.rstrip("\r\n") != "poetry.lock"
+        line for line in text.splitlines(keepends=True) if line.strip() != "poetry.lock"
     )
 
 
-# --------------------------------------------------------------------------------------------
-# The subprocess and environment helpers
-# --------------------------------------------------------------------------------------------
+# ---- subprocess primitives ----------------------------------------------------------------------
 
 
-def _completed(
+def _run_raw(
     cmd: list[str] | str,
     *,
-    timeout: float,
-    cwd: Path | None,
-    env: dict[str, str] | None,
-    shell: bool,
+    timeout: int,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    shell: bool = False,
+    text: bool = True,
 ) -> subprocess.CompletedProcess:
+    cmd_str = " ".join(cmd) if isinstance(cmd, list) else cmd
     result = subprocess.run(
         cmd,
         cwd=cwd,
@@ -493,14 +364,15 @@ def _completed(
         shell=shell,
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        text=True,
+        text=text,
         timeout=timeout,
     )
     if result.returncode != 0:
-        cmd_str = cmd if isinstance(cmd, str) else " ".join(str(part) for part in cmd)
-        stderr = (result.stderr or "").strip()
-        tail = (stderr or (result.stdout or "").strip())[-400:]
-        raise RuntimeError(f"`{cmd_str}` exited {result.returncode}: {tail}")
+        out, err = result.stdout, result.stderr
+        if not text:
+            out, err = os.fsdecode(out or b""), os.fsdecode(err or b"")
+        tail = (err or "").strip() or (out or "").strip()
+        raise RuntimeError(f"`{cmd_str}` exited {result.returncode}: {tail[-400:]}")
     return result
 
 
@@ -512,17 +384,16 @@ def run(
     env: dict[str, str] | None = None,
     shell: bool = False,
 ) -> str:
-    """Run `cmd` with `stdin` closed; the stripped stdout, or RuntimeError on a non-zero exit."""
-    return _completed(cmd, timeout=timeout, cwd=cwd, env=env, shell=shell).stdout.strip()
+    """Run a command with stdin closed; its stripped stdout, or a RuntimeError on a non-zero exit."""
+    return (_run_raw(cmd, timeout=timeout, cwd=cwd, env=env, shell=shell).stdout or "").strip()
 
 
 def _host_env() -> dict[str, str]:
-    """The caller's environment without an activated virtualenv."""
     env = dict(os.environ)
     venv = env.pop("VIRTUAL_ENV", None)
     env.pop("POETRY_ACTIVE", None)
     if venv and "PATH" in env:
-        venv_bin = os.path.normpath(os.path.join(venv, "bin"))
+        venv_bin = os.path.normpath(f"{venv}/bin")
         env["PATH"] = os.pathsep.join(
             entry for entry in env["PATH"].split(os.pathsep) if os.path.normpath(entry) != venv_bin
         )
@@ -530,119 +401,53 @@ def _host_env() -> dict[str, str]:
 
 
 def _compose_env(dest: Path) -> dict[str, str]:
-    """The caller's environment with `HOST_PROJECT_ROOT` set to the destination, resolved."""
     env = dict(os.environ)
     env["HOST_PROJECT_ROOT"] = str(Path(dest).resolve())
     return env
 
 
-def _compose_name(root: Path) -> str:
-    for filename in _COMPOSE_FILE_NAMES:
-        path = root / filename
-        if not path.is_file():
-            continue
-        match = re.search(r"^name:[ \t]*(.*?)[ \t]*$", path.read_text(encoding="utf-8"), re.M)
-        if match is None:
-            continue
-        value = match.group(1)
-        if value[:1] in ("'", '"'):
-            end = value.find(value[0], 1)
-            value = value[1:end] if end > 0 else value[1:]
-        else:
-            value = value.split(" #")[0].strip()
-        if value:
-            return value
-    return root.name
-
-
-def poll_container_up(root: Path, timeout: int = _CONTAINER_UP_TIMEOUT) -> bool:
-    """Poll `docker ps` every 2s until the stack's `delta` service is Up, within `timeout`."""
-    root = Path(root)
-    name = _compose_name(root)
-    argv = [
-        "docker",
-        "ps",
-        "--filter",
-        f"label=com.docker.compose.project={name}",
-        "--filter",
-        "label=com.docker.compose.service=delta",
-        "--format",
-        "{{.Status}}",
-    ]
-    started = _clock()
-    while True:
-        remaining = timeout - (_clock() - started)
-        if remaining <= 0:
-            return False
-        try:
-            status = run(argv, timeout=remaining, env=_compose_env(root))
-        except subprocess.TimeoutExpired:
-            return False
-        except RuntimeError:
-            status = ""  # a non-zero probe is never Up, whatever it printed
-        if status.startswith("Up"):
-            return True
-        remaining = timeout - (_clock() - started)
-        if remaining <= 0:
-            return False
-        _sleep(min(_POLL_INTERVAL, remaining))
-
-
-# --------------------------------------------------------------------------------------------
-# The public step helpers (reused by DeltaConsoleRelease)
-# --------------------------------------------------------------------------------------------
+# ---- step helpers -------------------------------------------------------------------------------
 
 
 def validate_source(source: Path) -> str:
-    """Refuse a source that is not a git repo, lacks a required file, or lacks a module package."""
     source = Path(source)
-    if not (source / ".git").exists():
-        raise FileNotFoundError(f"source {source} is not a git repository (no .git)")
-    for name in _REQUIRED_IN_SOURCE:
-        if not (source / name).is_file():
-            raise FileNotFoundError(f"source {source} has no {name}")
-    for m in MODULES:
-        src = source / "modules" / m / "src"
-        if not ((src / "delta").is_dir() or (src / "app").is_dir()):
-            raise FileNotFoundError(f"source {source} has no modules/{m}/src/delta or src/app")
-    namespace = "app.*-native" if is_app_native(source) else "delta.*"
-    return f"{source} ({namespace})"
-
-
-def _last_line(output: str) -> str:
-    lines = [line for line in output.splitlines() if line.strip()]
-    return lines[-1].strip() if lines else "ok"
+    if not source.is_dir() or not (source / ".git").exists():
+        raise FileNotFoundError("source must be a git repository (carve copies tracked files)")
+    missing = [name for name in _REQUIRED_IN_SOURCE if not (source / name).is_file()]
+    if missing:
+        raise FileNotFoundError(f"source is missing {', '.join(missing)}")
+    missing = [
+        f"modules/{m}/src/delta (or src/app)"
+        for m in MODULES
+        if not (source / "modules" / m / "src" / "delta").exists()
+        and not (source / "modules" / m / "src" / "app").exists()
+    ]
+    if missing:
+        raise FileNotFoundError(f"source is missing {', '.join(missing)}")
+    return f"valid source {source.name}"
 
 
 def host_poetry_install(dest: Path) -> str:
-    output = run(
+    run(
         ["poetry", "install", "--no-interaction"],
-        cwd=Path(dest),
+        cwd=dest,
         env=_host_env(),
         timeout=_POETRY_TIMEOUT,
     )
-    return f"poetry install: {_last_line(output)}"
+    return "host poetry install complete"
 
 
 def docker_rebuild(dest: Path) -> str:
-    dest = Path(dest)
-    run(["docker", "compose", "down"], cwd=dest, env=_compose_env(dest), timeout=_DOCKER_TIMEOUT)
-    run(
-        ["docker", "compose", "up", "-d", "--build"],
-        cwd=dest,
-        env=_compose_env(dest),
-        timeout=_DOCKER_TIMEOUT,
-    )
+    env = _compose_env(dest)
+    run(["docker", "compose", "down"], cwd=dest, env=env, timeout=_DOCKER_TIMEOUT)
+    run(["docker", "compose", "up", "-d", "--build"], cwd=dest, env=env, timeout=_DOCKER_TIMEOUT)
     if not poll_container_up(dest, timeout=_CONTAINER_UP_TIMEOUT):
-        raise RuntimeError(
-            f"the delta container did not come Up within {_CONTAINER_UP_TIMEOUT}s"
-        )
-    return "down; up -d --build; delta Up"
+        raise RuntimeError("container failed to reach Up status")
+    return "container rebuilt and Up"
 
 
 def container_poetry_install(dest: Path, module: str) -> str:
-    # `docker compose exec -T delta bash -c '…' < /dev/null`: `run` closes stdin itself.
-    output = run(
+    run(
         [
             "docker",
             "compose",
@@ -653,258 +458,359 @@ def container_poetry_install(dest: Path, module: str) -> str:
             "-c",
             f"cd /app/modules/{module} && poetry install --no-interaction",
         ],
-        cwd=Path(dest),
-        env=_compose_env(Path(dest)),
+        cwd=dest,
+        env=_compose_env(dest),
         timeout=_POETRY_TIMEOUT,
     )
-    return f"{module}: {_last_line(output)}"
+    return f"container poetry install complete for {module}"
 
 
 def verify_host_import(dest: Path) -> str:
-    output = run(
+    return run(
         ["poetry", "run", "python3", "-c", _IMPORT_CHECK],
-        cwd=Path(dest),
+        cwd=dest,
         env=_host_env(),
         timeout=_POETRY_TIMEOUT,
     )
-    return f"host import: {_last_line(output)}"
 
 
 def verify_container_import(dest: Path) -> str:
-    output = run(
+    return run(
         ["docker", "compose", "exec", "-T", "delta", "python3", "-c", _IMPORT_CHECK],
-        cwd=Path(dest),
-        env=_compose_env(Path(dest)),
+        cwd=dest,
+        env=_compose_env(dest),
         timeout=_POETRY_TIMEOUT,
     )
-    return f"container import: {_last_line(output)}"
 
 
-# --------------------------------------------------------------------------------------------
-# The carve steps
-# --------------------------------------------------------------------------------------------
+def _compose_project_name(root: Path) -> str:
+    """The `name:` of the first compose file holding a non-empty one, else the directory's name."""
+    for file_name in _COMPOSE_FILE_NAMES:
+        path = Path(root) / file_name
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for match in re.finditer(r"^name:([^\r\n]*)", text, flags=re.M):
+            raw = match.group(1)
+            value = raw.strip()
+            if value[:1] in ("'", '"') and value.find(value[0], 1) > 0:
+                value = value[1 : value.find(value[0], 1)]
+            else:
+                value = raw.split(" #", 1)[0].strip()
+            if value:
+                return value
+    return Path(root).name
 
 
-def _git(args: list[str], cwd: Path) -> str:
-    return run(["git", *args], cwd=cwd, timeout=_GIT_TIMEOUT)
+def poll_container_up(root: Path, timeout: int = _CONTAINER_UP_TIMEOUT) -> bool:
+    """Poll the stack's `delta` service until it is `Up`; False when `timeout` runs out."""
+    project = _compose_project_name(root)
+    argv = [
+        "docker",
+        "ps",
+        "--filter",
+        f"label=com.docker.compose.project={project}",
+        "--filter",
+        "label=com.docker.compose.service=delta",
+        "--format",
+        "{{.Status}}",
+    ]
+    deadline = time.monotonic() + timeout
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        try:
+            probe = subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=_compose_env(root),
+                timeout=left,
+            )
+        except subprocess.TimeoutExpired:
+            return False
+        if probe.returncode == 0 and (probe.stdout or "").strip().startswith("Up"):
+            return True
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(_POLL_INTERVAL, left))
 
 
-def _check_destination(dest: Path) -> str:
-    if not dest.parent.exists():
-        raise FileNotFoundError(f"the destination's parent {dest.parent} does not exist")
+# ---- carve steps --------------------------------------------------------------------------------
+
+
+def _read(path: Path) -> str:
+    return path.read_bytes().decode("utf-8", errors="surrogateescape")
+
+
+def _write(path: Path, text: str) -> None:
+    path.write_bytes(text.encode("utf-8", errors="surrogateescape"))
+
+
+def _is_regular(path: Path) -> bool:
+    return path.is_file() and not path.is_symlink()
+
+
+def check_destination(dest: Path) -> str:
     if os.path.lexists(dest):
-        raise FileExistsError(f"destination {dest} already exists")
+        raise FileExistsError(f"destination already exists: {dest}")
+    if not dest.parent.exists():
+        raise FileNotFoundError(f"destination's parent directory does not exist: {dest.parent}")
     return f"{dest} is free"
 
 
-def _copy_entry(src: Path, target: Path) -> bool:
-    """Copy one tracked path: a symlink as a link, a regular file with its mode; False if absent."""
-    if os.path.islink(src):
-        target.parent.mkdir(parents=True, exist_ok=True)
-        os.symlink(os.readlink(src), target)
-        return True
-    if src.is_file():
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, target, follow_symlinks=False)
-        os.chmod(target, src.stat().st_mode & 0o777)
-        return True
-    return False
+def _copy_entry(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.is_symlink():
+        os.symlink(os.readlink(src), dst)
+    else:
+        shutil.copyfile(src, dst)
+        os.chmod(dst, src.stat().st_mode & 0o777)
 
 
-def _copy_tree(source: Path, dest: Path, parent: Path | None = None) -> str:
-    listing = _completed(
-        ["git", "ls-files", "-z"], timeout=_GIT_TIMEOUT, cwd=source, env=None, shell=False
-    ).stdout
-    tracked = [rel for rel in listing.split("\0") if rel]
-    withheld: set[str] = set()
-    from_parent: set[str] = set()
+def copy_tree(source: Path, dest: Path, parent: Path | None = None) -> str:
+    left_out: set[str] = set()
+    taken: set[str] = set()
+    plan: CarryPlan | None = None
+    native = is_app_native(source)
     if parent is not None:
+        # The gate and the plan run before the mkdir: a refused carve leaves no destination.
         _carry_gate(parent)
         plan = _plan_against_build(parent, source)
-        withheld = set(plan.exclude) | set(plan.remove)
-        from_parent = set(plan.parent_wins)
-    native = is_app_native(source)
-    dest.mkdir(parents=True)  # never exist_ok: a carve never writes into an existing tree
+        left_out = set(plan.exclude) | set(plan.remove)
+        taken = set(plan.parent_wins)
+    dest.mkdir(parents=True)  # no exist_ok: an existing destination is refused, never written into
+    done = False
     try:
-        written = skipped = left_out = taken = 0
+        listing = _run_raw(
+            ["git", "ls-files", "-z"], cwd=source, timeout=_GIT_STEP_TIMEOUT, text=False
+        ).stdout
+        tracked = [os.fsdecode(p) for p in listing.split(b"\0") if p] if isinstance(
+            listing, bytes
+        ) else [p for p in listing.split("\0") if p]
+        written = 0
+        skipped = 0
+        withheld = 0
+        taken_count = 0
+        copied: set[str] = set()
         for rel in tracked:
             if is_build_run_state(rel):
                 skipped += 1
                 continue
             carved = _carved_name(rel, native)
-            if carved in withheld:
-                left_out += 1
+            if carved in left_out:
+                withheld += 1
                 continue
-            if carved in from_parent:
-                if _copy_entry(parent / carved, dest / rel):
-                    written += 1
-                    taken += 1
-                continue
-            if _copy_entry(source / rel, dest / rel):
+            src = source / rel
+            if parent is not None and carved in taken:
+                _copy_entry(parent / carved, dest / rel)
+                copied.add(rel)
                 written += 1
-        env_copied = ".env" not in tracked and _copy_entry(source / ".env", dest / ".env")
-    except BaseException:
-        shutil.rmtree(dest, ignore_errors=True)
-        raise
-    env_note = " + .env" if env_copied else ""
-    detail = f"{written} tracked files{env_note}; {skipped} build run-state file(s) skipped"
-    if parent is not None:
-        detail += (
-            f"; {left_out} left out by {parent.name}'s manifest; {taken} taken from {parent.name}"
-        )
-    return detail
+                taken_count += 1
+                continue
+            if not os.path.lexists(src):
+                continue  # tracked, deleted from the working tree
+            if not src.is_symlink() and src.is_dir():
+                continue  # a gitlink: no file to copy
+            _copy_entry(src, dest / rel)
+            copied.add(rel)
+            written += 1
+        env_note = ""
+        env_src = source / ".env"
+        if ".env" not in copied and os.path.lexists(env_src) and (
+            env_src.is_symlink() or env_src.is_file()
+        ):
+            _copy_entry(env_src, dest / ".env")
+            env_note = " + .env"
+        done = True
+        detail = f"{written} tracked files{env_note}; {skipped} build run-state file(s) skipped"
+        if parent is not None:
+            detail += (
+                f"; {withheld} left out by {parent.name}'s manifest; "
+                f"{taken_count} taken from {parent.name}"
+            )
+        return detail
+    finally:
+        if not done:
+            shutil.rmtree(dest, ignore_errors=True)
 
 
-def _move_packages(source: Path, dest: Path) -> str:
+def move_packages(source: Path, dest: Path) -> str:
     if is_app_native(source):
-        return "app.*-native — nothing to move"
-    moved = []
+        return "native build — no package to move"
+    moved = 0
     for m in MODULES:
-        src = dest / "modules" / m / "src"
-        old, new = src / "delta", src / "app"
-        if os.path.lexists(old) and os.path.lexists(new):
-            raise FileExistsError(f"modules/{m}/src holds both delta and app")
-        if old.is_dir() and not old.is_symlink():
-            old.rename(new)
-            moved.append(f"modules/{m}/src/delta → app")
-    return "; ".join(moved) if moved else "nothing to move"
+        old = dest / "modules" / m / "src" / "delta"
+        new = dest / "modules" / m / "src" / "app"
+        if not os.path.lexists(old):
+            continue
+        if os.path.lexists(new):
+            raise FileExistsError(f"both {old} and {new} exist")
+        old.rename(new)
+        moved += 1
+    return f"moved {moved} package(s) to app"
 
 
-def _rename_namespace(source: Path, dest: Path) -> str:
+def rename_namespace(source: Path, dest: Path) -> str:
     if is_app_native(source):
-        return "app.*-native — nothing to rename"
-    total = changed = 0
-    for path in iter_rename_targets(dest):
-        total += 1
-        text = path.read_text(encoding="utf-8")
-        renamed = apply_namespace_rename(text)
-        if renamed != text:
-            path.write_text(renamed, encoding="utf-8")
+        return "native build — nothing to rename"
+    targets = iter_rename_targets(dest)
+    changed = 0
+    for path in targets:
+        text = _read(path)
+        new = apply_namespace_rename(text)
+        if new != text:
+            _write(path, new)
             changed += 1
-    return f"{changed} of {total} file(s) rewritten"
+    return f"rewrote {changed} of {len(targets)} files"
 
 
-def _rewrite_pyproject(source: Path, dest: Path) -> str:
-    rewritten = []
+def rewrite_pyproject(source: Path, dest: Path) -> str:
+    changed = 0
+    seen = 0
     for rel in PYPROJECT_PATHS:
         path = dest / rel
-        if path.is_symlink() or not path.is_file():
+        if not _is_regular(path):
             continue
-        text = path.read_text(encoding="utf-8")
+        seen += 1
+        text = _read(path)
         new = rewrite_pyproject_text(text, source.name, dest.name)
         if new != text:
-            path.write_text(new, encoding="utf-8")
-            rewritten.append(rel)
-    return f"rewrote {', '.join(rewritten)}" if rewritten else "no pyproject change"
+            _write(path, new)
+            changed += 1
+    return f"rewrote {changed} of {seen} pyproject files"
 
 
-_ENV_ROOT_RE = re.compile(r"^([ \t]*)HOST_PROJECT_ROOT=.*$", re.M)
-
-
-def _rewrite_env(dest: Path) -> str:
+def rewrite_env(dest: Path) -> str:
     path = dest / ".env"
     if path.is_symlink():
         return ".env is a symlink — skipped, nothing written through it"
-    if not path.exists():
-        return "no .env file — skipped"
-    text = path.read_text(encoding="utf-8")
-    if not _ENV_ROOT_RE.search(text):
+    if not path.is_file():
+        return "no .env — nothing repointed"
+    text = _read(path)
+    pattern = re.compile(r"^HOST_PROJECT_ROOT=[^\r\n]*", flags=re.M)
+    if not pattern.search(text):
         return "no HOST_PROJECT_ROOT line in .env — nothing repointed"
-    # A callable replacement writes the destination literally, backslashes included.
-    path.write_text(
-        _ENV_ROOT_RE.sub(lambda match: f"{match.group(1)}HOST_PROJECT_ROOT={dest}", text),
-        encoding="utf-8",
-    )
+    _write(path, pattern.sub(lambda m: f"HOST_PROJECT_ROOT={dest}", text))
     return "HOST_PROJECT_ROOT repointed"
 
 
-def _rewrite_compose(source: Path, dest: Path) -> str:
-    for filename in _COMPOSE_FILE_NAMES:
-        path = dest / filename
+def rewrite_compose(source: Path, dest: Path) -> str:
+    for file_name in _COMPOSE_FILE_NAMES:
+        path = dest / file_name
         if os.path.lexists(path):
             break
     else:
         raise FileNotFoundError(
-            f"no compose file in {dest} (looked for {', '.join(_COMPOSE_FILE_NAMES)})"
+            f"no compose file in the destination (looked for {', '.join(_COMPOSE_FILE_NAMES)})"
         )
     if path.is_symlink():
-        return f"{filename} is a symlink — skipped, nothing written through it"
-    text, notes = rewrite_compose_text(path.read_text(encoding="utf-8"), source, dest)
-    path.write_text(text, encoding="utf-8")
-    return "; ".join([f"{filename} rewritten", *notes])
+        return f"{file_name} is a symlink — skipped, nothing written through it"
+    text, notes = rewrite_compose_text(_read(path), source, dest)
+    _write(path, text)
+    return "; ".join([f"{file_name} rewritten", *notes])
 
 
-def _rewrite_gitignore(dest: Path) -> str:
+def rewrite_gitignore(dest: Path) -> str:
     path = dest / ".gitignore"
-    if path.is_symlink():
-        return ".gitignore is a symlink — skipped, nothing written through it"
-    if not path.is_file():
-        return "no .gitignore — skipped"
-    text = path.read_text(encoding="utf-8")
-    new = rewrite_gitignore_text(text)
-    path.write_text(new, encoding="utf-8")
-    return "dropped poetry.lock" if new != text else "no poetry.lock line"
+    if not _is_regular(path):
+        return "no .gitignore — nothing to rewrite"
+    text = _read(path)
+    _write(path, rewrite_gitignore_text(text))
+    return ".gitignore rewritten"
 
 
-def _verify_namespace(dest: Path) -> str:
+def verify_carve_namespace(dest: Path) -> str:
     findings = verify_namespace(dest)
     if findings:
-        shown = "; ".join(findings[:_MAX_REPORTED_FINDINGS])
-        more = len(findings) - _MAX_REPORTED_FINDINGS
-        suffix = f"; … and {more} more" if more > 0 else ""
-        raise RuntimeError(f"{len(findings)} delta namespace finding(s): {shown}{suffix}")
-    return "no delta namespace reference left"
+        more = f" (and {len(findings) - 8} more)" if len(findings) > 8 else ""
+        raise RuntimeError(
+            f"{len(findings)} namespace finding(s): " + "; ".join(findings[:8]) + more
+        )
+    return "no delta references remain"
 
 
-def _git_init(source: Path, dest: Path) -> str:
-    _git(["init", "-b", "main"], dest)
-    _git(["add", "-A"], dest)
-    _git(["commit", "-m", _GENESIS_SUBJECT.format(source=source.name, dest=dest.name)], dest)
-    return f"genesis commit {_git(['rev-parse', '--short', 'HEAD'], dest)} on main"
+def git_init(source: Path, dest: Path) -> str:
+    run(["git", "init", "-b", "main"], cwd=dest, timeout=_GIT_STEP_TIMEOUT)
+    run(["git", "add", "-A"], cwd=dest, timeout=_GIT_STEP_TIMEOUT)
+    run(
+        ["git", "commit", "-m", f"feat: promote {source.name} to {dest.name}"],
+        cwd=dest,
+        timeout=_GIT_STEP_TIMEOUT,
+    )
+    return "genesis commit on main"
 
 
-def _commit_lockfiles(dest: Path) -> str:
-    candidates = ["poetry.lock", *(f"modules/{m}/poetry.lock" for m in MODULES)]
-    present = sorted(rel for rel in candidates if (dest / rel).is_file())
+def commit_lockfiles(dest: Path) -> str:
+    present = [rel for rel in _LOCKFILES if (dest / rel).is_file()]
     if not present:
         return "no lockfiles present — nothing to commit"
-    _git(["add", "--", *present], dest)
+    run(["git", "add", "--", *present], cwd=dest, timeout=_GIT_STEP_TIMEOUT)
     staged = sorted(
-        _git(["diff", "--cached", "--name-only", "--", *present], dest).split("\n")
+        line
+        for line in run(
+            ["git", "diff", "--cached", "--name-only", "--", *present],
+            cwd=dest,
+            timeout=_GIT_STEP_TIMEOUT,
+        ).splitlines()
+        if line
     )
-    staged = [rel for rel in staged if rel]
     if not staged:
         return "lockfiles already committed — no change"
-    _git(["commit", "-m", _SEAL_SUBJECT, "--", *staged], dest)
+    run(
+        ["git", "commit", "-m", "chore: add poetry.lock files from promotion", "--", *staged],
+        cwd=dest,
+        timeout=_GIT_STEP_TIMEOUT,
+    )
     return f"committed {len(staged)}: {', '.join(staged)}"
 
 
-# --------------------------------------------------------------------------------------------
-# The carry (§4.4)
-# --------------------------------------------------------------------------------------------
+# ---- the hard-asset carry -----------------------------------------------------------------------
 
 
-def _git_raw(args: list[str], cwd: Path) -> str:
-    """`git <args>` with `stdin` closed and the 120s bound; its stdout as it is, never stripped."""
-    return _completed(["git", *args], timeout=_GIT_TIMEOUT, cwd=cwd, env=None, shell=False).stdout
+def _carved_name(path: str, native: bool) -> str:
+    """The name a build path has once carved: `modules/<m>/src/delta/` becomes `src/app/`."""
+    if native:
+        return path
+    for m in MODULES:
+        old = f"modules/{m}/src/delta/"
+        if path.startswith(old):
+            return f"modules/{m}/src/app/" + path[len(old) :]
+    return path
 
 
-def _carry_gate(parent: Path) -> None:
-    """The parent's manifest has no finding, and the parent has no uncommitted tracked change."""
-    report = check_assets(parent)
-    if report.has_findings:
-        listed = "; ".join(f"{finding.kind} {finding.subject}" for finding in report.findings)
-        raise RuntimeError(
-            f"the parent {parent.name} has {len(report.findings)} hard-asset finding(s): {listed}"
-        )
-    dirty = _git_raw(["status", "--porcelain", "--untracked-files=no"], parent)
-    if dirty.strip():
-        changed = "; ".join(line for line in dirty.splitlines() if line.strip())
-        raise RuntimeError(f"the parent {parent.name} has uncommitted changes: {changed}")
+def carved_paths(source: Path) -> list[str]:
+    """What the carve will produce from `source`: its tracked files minus run state, carved names."""
+    source = Path(source)
+    native = is_app_native(source)
+    return sorted(
+        {_carved_name(rel, native) for rel in tracked_paths(source) if not is_build_run_state(rel)}
+    )
+
+
+def carved_file(source: Path) -> Callable[[str], Path]:
+    """The inverse of `carved_paths`: where a carved path's bytes are read in `source`."""
+    source = Path(source)
+    native = is_app_native(source)
+
+    def locate(path: str) -> Path:
+        if not native:
+            for m in MODULES:
+                new = f"modules/{m}/src/app/"
+                if path.startswith(new):
+                    return source / f"modules/{m}/src/delta/{path[len(new):]}"
+        return source / path
+
+    return locate
 
 
 def _plan_against_build(parent: Path, source: Path) -> CarryPlan:
-    """The plan against the build as the carve will write it, its bytes read at `src/delta/`."""
     return plan_carry(
         parent,
         load_manifest(parent),
@@ -915,216 +821,227 @@ def _plan_against_build(parent: Path, source: Path) -> CarryPlan:
     )
 
 
-def _refuse_case_collisions(plan: CarryPlan) -> None:
-    if plan.case_collisions:
-        pairs = "; ".join(
-            f"{path} (parent) vs {other} (build)" for path, other in plan.case_collisions
-        )
+def _carry_gate(parent: Path) -> None:
+    """The parent must hold no manifest finding and no uncommitted tracked change."""
+    report = check_assets(parent)
+    if report.findings:
+        listed = "; ".join(f"{f.kind} {f.subject}" for f in report.findings)
+        raise RuntimeError(f"{parent.name} has {len(report.findings)} hard-asset finding(s): {listed}")
+    dirty = run(
+        ["git", "status", "--porcelain", "--untracked-files=no"],
+        cwd=parent,
+        timeout=_GIT_STEP_TIMEOUT,
+    )
+    if dirty:
         raise RuntimeError(
-            f"{len(plan.case_collisions)} case collision(s) between the parent and the build: "
-            f"{pairs}"
+            f"{parent.name} has uncommitted changes to tracked files: "
+            + "; ".join(line.strip() for line in dirty.splitlines())
         )
 
 
-def _nul_split(output: str) -> list[str]:
-    return [item.strip("\n") for item in output.split("\0") if item.strip("\n")]
+def _git_lines_z(cmd: list[str], cwd: Path) -> list[str]:
+    out = _run_raw(cmd, cwd=cwd, timeout=_GIT_STEP_TIMEOUT, text=False).stdout
+    return [name for name in out.decode("utf-8", errors="surrogateescape").split("\0") if name]
 
 
-def _build_edits(source: Path) -> set[str]:
-    """Every carved path a build commit changed after the build's first commit."""
-    roots = _git_raw(["rev-list", "--max-parents=0", "HEAD"], source).split()
+def _build_edits(source: Path, wins: set[str]) -> list[str]:
+    """The parent-wins paths a build commit edited after the build's first commit."""
+    if not wins:
+        return []
+    roots = run(["git", "rev-list", "--max-parents=0", "HEAD"], cwd=source, timeout=_GIT_STEP_TIMEOUT)
     if not roots:
-        return set()
-    log = _git_raw(["log", "-z", "--format=", "--name-only", f"{roots[-1]}..HEAD"], source)
+        return []
+    first = roots.splitlines()[0].strip()
     native = is_app_native(source)
-    return {_carved_name(rel, native) for rel in _nul_split(log)}
+    edited = {
+        _carved_name(name.strip("\n"), native)
+        for name in _git_lines_z(["git", "log", "-z", "--format=", "--name-only", f"{first}..HEAD"], source)
+    }
+    return sorted(edited & wins)
 
 
-def _check_carry(source: Path, parent: Path) -> str:
+def check_carry(source: Path, parent: Path) -> str:
     _carry_gate(parent)
-    rules = load_manifest(parent)
     plan = _plan_against_build(parent, source)
-    _refuse_case_collisions(plan)
-    edited = sorted(_build_edits(source) & set(plan.parent_wins))
-    detail = f"{len(rules)} rule(s); preview against {source.name}: {plan.summary()}"
-    if edited:
+    if plan.case_collisions:
+        pairs = ", ".join(f"{a} / {b}" for a, b in plan.case_collisions)
+        raise RuntimeError(f"{len(plan.case_collisions)} case-only collision(s): {pairs}")
+    detail = (
+        f"{len(load_manifest(parent))} rule(s); preview against {source.name}: {plan.summary()}"
+    )
+    edits = _build_edits(source, set(plan.parent_wins))
+    if edits:
         detail += (
-            f"; the parent's copy replaces {len(edited)} file(s) the build edited after "
-            f"scaffolding: {', '.join(edited)}"
+            f"; the parent's copy replaces {len(edits)} file(s) the build edited after "
+            f"scaffolding: {', '.join(edits)}"
         )
     return detail
 
 
-def _write_from_parent(parent: Path, dest: Path, rel: str) -> bool:
-    """Write the parent's `rel` into `dest`, a link as a link; never through an existing path."""
-    src, target = parent / rel, dest / rel
-    if not os.path.lexists(src):
-        return False
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if os.path.lexists(target):
-        os.unlink(target)
-    if os.path.islink(src):
-        os.symlink(os.readlink(src), target)
+def _literal(path: str) -> str:
+    return f":(literal){path}"
+
+
+def _chunks(items: list[str], size: int = 500) -> Iterable[list[str]]:
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
+def _place(src: Path, dst: Path) -> None:
+    """Copy one tracked entry, unlinking the destination first so nothing is written through a link."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(dst):
+        if dst.is_dir() and not dst.is_symlink():
+            shutil.rmtree(dst)
+        else:
+            os.unlink(dst)
+    if src.is_symlink():
+        os.symlink(os.readlink(src), dst)
     else:
-        shutil.copyfile(src, target, follow_symlinks=False)
-        os.chmod(target, src.stat().st_mode & 0o777)
-    return True
+        shutil.copyfile(src, dst)
+        os.chmod(dst, src.stat().st_mode & 0o777)
 
 
-def _literal(paths: Iterable[str]) -> list[str]:
-    return [f":(literal){path}" for path in paths]
+def _staged_changes(dest: Path) -> list[tuple[str, str]]:
+    out = _run_raw(
+        ["git", "diff", "--cached", "--name-status", "--no-renames", "-z"],
+        cwd=dest,
+        timeout=_GIT_STEP_TIMEOUT,
+        text=False,
+    ).stdout
+    fields = out.decode("utf-8", errors="surrogateescape").split("\0")
+    if fields and fields[-1] == "":
+        fields.pop()
+    return [(fields[i], fields[i + 1]) for i in range(0, len(fields) - 1, 2)]
 
 
-def _staged(dest: Path) -> list[tuple[str, str]]:
-    """The index's entries against HEAD, as `(status, path)`, read with `--no-renames -z`."""
-    fields = _git_raw(["diff", "--cached", "--name-status", "--no-renames", "-z"], dest).split("\0")
-    entries: list[tuple[str, str]] = []
-    for index in range(0, len(fields) - 1, 2):
-        status, path = fields[index].strip("\n"), fields[index + 1]
-        if status and path:
-            entries.append((status[0], path))
-    return entries
-
-
-def _head_promoted(dest: Path, build: str) -> bool:
-    trailers = _git_raw(
-        ["log", "-1", f"--format=%(trailers:key={PROMOTED_BUILD_TRAILER},valueonly)"], dest
-    )
-    return build in [line.strip() for line in trailers.splitlines()]
-
-
-def _carry_message(
-    parent: Path,
-    sha: str,
-    build: str,
-    plan: CarryPlan,
-    staged: list[tuple[str, str]],
-    rules: list,
-    parent_paths: list[str],
-) -> tuple[str, int, int]:
-    added = sum(1 for status, _ in staged if status == "A")
-    overwritten = sorted(path for status, path in staged if status in ("M", "T"))
-    deleted = [path for status, path in staged if status == "D"]
-    first = classify(deleted, rules)
-    deleted_excluded = {
-        path for path in deleted if first[path] is not None and first[path].promote == "exclude"
-    }
-    removed = len(deleted) - len(deleted_excluded)
-    parent_own = set(parent_paths)
-    excluded = len(deleted_excluded | {path for path in plan.exclude if path in parent_own})
-    lines = [
-        _CARRY_SUBJECT.format(parent=parent.name, sha=sha),
-        "",
-        f"Manifest {MANIFEST_FILENAME}: {added} carried, {len(plan.archive)} archived, "
-        f"{len(plan.drop)} dropped, {excluded} excluded, {removed} removed; "
-        f"{len(overwritten)} parent wins, {len(plan.build_kept)} build kept.",
-    ]
-    if overwritten:
-        lines += ["", _PARENT_WINS_HEADING, *(f"- {path}" for path in overwritten)]
-    if plan.build_kept:
-        lines += ["", _BUILD_KEPT_HEADING, *(f"- {path}" for path in plan.build_kept)]
-    lines += ["", f"{PROMOTED_BUILD_TRAILER}: {build}"]
-    return "\n".join(lines), added, len(overwritten)
-
-
-def _copy_assets(source: Path, dest: Path, parent: Path) -> str:
+def copy_assets(source: Path, dest: Path, parent: Path) -> str:
     _carry_gate(parent)
     rules = load_manifest(parent)
     parent_paths = tracked_paths(parent)
     dest_paths = tracked_paths(dest)
     plan = plan_carry(parent, rules, parent_paths, dest, dest_paths)
-    _refuse_case_collisions(plan)
+    if plan.case_collisions:
+        pairs = ", ".join(f"{a} / {b}" for a, b in plan.case_collisions)
+        raise RuntimeError(f"{len(plan.case_collisions)} case-only collision(s): {pairs}")
+
+    held = set(dest_paths)
+    deletions = sorted((set(plan.remove) | set(plan.exclude)) & held)
+    for chunk in _chunks(deletions):
+        run(["git", "rm", "-q", "--", *map(_literal, chunk)], cwd=dest, timeout=_GIT_STEP_TIMEOUT)
+
+    for rel in sorted({*plan.carry, *plan.parent_wins}):
+        _place(parent / rel, dest / rel)
+
+    run(["git", "add", "-u"], cwd=dest, timeout=_GIT_STEP_TIMEOUT)
+    for chunk in _chunks(plan.carry):
+        run(["git", "add", "-f", "--", *map(_literal, chunk)], cwd=dest, timeout=_GIT_STEP_TIMEOUT)
+
+    staged = _staged_changes(dest)
+    added = [path for code, path in staged if code == "A"]
+    wins = sorted(path for code, path in staged if code in ("M", "T"))
+    deleted = sorted(path for code, path in staged if code == "D")
+
     build = source.name
-
-    dest_tracked = set(dest_paths)
-    doomed = sorted(set(plan.remove) | {path for path in plan.exclude if path in dest_tracked})
-    if doomed:
-        _git(["rm", "-q", "--", *_literal(doomed)], dest)
-    for rel in sorted(set(plan.carry) | set(plan.parent_wins)):
-        _write_from_parent(parent, dest, rel)
-    _git(["add", "-u"], dest)
-    if plan.carry:
-        _git(["add", "-f", "--", *_literal(sorted(plan.carry))], dest)
-
-    staged = _staged(dest)
-    if not staged and _head_promoted(dest, build):
-        return f"nothing to carry — {plan.summary()}"
-    sha = _git(["rev-parse", "--short", "HEAD"], parent)
-    message, added, overwritten = _carry_message(
-        parent, sha, build, plan, staged, rules, parent_paths
+    trailers = run(
+        ["git", "log", "-1", f"--format=%(trailers:key={PROMOTED_BUILD_TRAILER},valueonly)"],
+        cwd=dest,
+        timeout=_GIT_STEP_TIMEOUT,
     )
-    _git(["commit", "-q", "--allow-empty", "-m", message], dest)
-    return f"committed from {parent.name}@{sha}: {added} carried, {overwritten} parent wins"
+    if not staged and build in [line.strip() for line in trailers.splitlines()]:
+        return f"nothing to carry — {plan.summary()}"
+
+    verdicts = classify(deleted, rules)
+    staged_excluded = {p for p, rule in verdicts.items() if rule is not None and rule.promote == "exclude"}
+    parent_excluded = {
+        p for p, rule in classify(parent_paths, rules).items() if rule is not None and rule.promote == "exclude"
+    }
+    excluded = len(staged_excluded | parent_excluded)
+    removed = len(deleted) - len(staged_excluded)
+
+    sha = run(["git", "rev-parse", "--short", "HEAD"], cwd=parent, timeout=_GIT_STEP_TIMEOUT)
+    origin = f"{parent.name}@{sha}"
+    paragraphs = [
+        f"chore: carry the hard assets forward from {origin}",
+        f"Manifest hard-assets.toml: {len(added)} carried, {len(plan.archive)} archived, "
+        f"{len(plan.drop)} dropped, {excluded} excluded, {removed} removed; "
+        f"{len(wins)} parent wins, {len(plan.build_kept)} build kept.",
+    ]
+    if wins:
+        paragraphs.append(
+            "\n".join(["Parent wins (overwrote the build's copy):", *(f"- {p}" for p in wins)])
+        )
+    if plan.build_kept:
+        paragraphs.append(
+            "\n".join(
+                [
+                    "Build kept (differs from the parent; the build's copy stays):",
+                    *(f"- {p}" for p in sorted(plan.build_kept)),
+                ]
+            )
+        )
+    paragraphs.append(f"{PROMOTED_BUILD_TRAILER}: {build}")
+    command = ["git", "commit", "--allow-empty"]
+    for paragraph in paragraphs:
+        command += ["-m", paragraph]
+    run(command, cwd=dest, timeout=_GIT_STEP_TIMEOUT)
+    return f"committed from {origin}: {len(added)} carried, {len(wins)} parent wins"
 
 
 def restart_container(dest: Path) -> str:
-    """Restart the `delta` service and check it sees every `.ai/_directives` entry the host holds."""
-    dest = Path(dest)
-    run(
-        ["docker", "compose", "restart", "delta"],
-        cwd=dest,
-        env=_compose_env(dest),
-        timeout=_DOCKER_TIMEOUT,
-    )
-    if not poll_container_up(dest, timeout=_CONTAINER_UP_TIMEOUT):
-        raise RuntimeError(
-            f"the delta container did not come Up within {_CONTAINER_UP_TIMEOUT}s of the restart"
-        )
-    directives = dest / _DIRECTIVES_DIR
-    if not directives.exists():
+    env = _compose_env(dest)
+    run(["docker", "compose", "restart", "delta"], cwd=dest, env=env, timeout=_DOCKER_TIMEOUT)
+    if not poll_container_up(dest):
+        raise RuntimeError("container failed to reach Up status after the restart")
+    directives = Path(dest) / ".ai" / "_directives"
+    if not directives.is_dir():
         return "container restarted"
+    host_count = len(list(directives.iterdir()))
     output = run(
-        ["docker", "compose", "exec", "-T", "delta", "sh", "-c", _DIRECTIVES_COUNT],
+        ["docker", "compose", "exec", "-T", "delta", "sh", "-c", "ls -A /app/.ai/_directives | wc -l"],
         cwd=dest,
-        env=_compose_env(dest),
+        env=env,
         timeout=_POETRY_TIMEOUT,
-    )
-    host = len(list(directives.iterdir()))
+    ).strip()
     try:
-        container = int(output.strip())
+        seen = int(output)
     except ValueError:
         raise RuntimeError(
-            f"the container's count of {_DIRECTIVES_DIR} entries is not an integer: {output!r}"
+            f"could not read the container's .ai/_directives entry count from {output!r}"
         ) from None
-    if container != host:
+    if seen != host_count:
         raise RuntimeError(
-            f"the container sees {container} entries of {_DIRECTIVES_DIR}, the host holds {host}: "
-            "the mount is stale"
+            f"the container sees {seen} entries of .ai/_directives, the host holds {host_count}"
         )
-    return f"container restarted; it sees all {host} entries of {_DIRECTIVES_DIR}"
+    return f"container restarted; it sees all {host_count} entries of .ai/_directives"
 
 
-def _step_check_references(dest: Path) -> str:
-    """Report-only: the dangling-citation summary, or why it could not be checked; never fails."""
-    from delta_console.references import find_dangling
+def check_references(dest: Path) -> str:
+    """Report the dangling citations of the new parent; never fails (it is a report, not a gate)."""
+    from delta_console.references import find_dangling  # inside the step: references imports this module
 
-    pointer = f"details: deltactl promote refs --framework-root {dest}"
+    details = f"deltactl promote refs --framework-root {dest}"
     try:
         report = find_dangling(dest)
     except (OSError, RuntimeError) as exc:
-        return f"references not checked: {exc} — {pointer}"
-    return f"{report.summary()} — {pointer}"
-
-
-# --------------------------------------------------------------------------------------------
-# The step sequence and the entry point
-# --------------------------------------------------------------------------------------------
+        return f"references not checked: {exc} — details: {details}"
+    return f"{report.summary()} — details: {details}"
 
 
 def build_steps(source: Path, dest: Path, parent: Path | None = None) -> list[Step]:
-    """The 18 steps, 11 `carve:`, 6 `wire:`, 1 `seal:`; given a parent, the carry steps too."""
+    """The 18 steps: 11 carve, 6 wire, 1 seal. A `parent` adds `carve:check_carry` and the carry steps."""
     steps = [
         Step("carve:validate_source", lambda: validate_source(source), readonly=True),
-        Step("carve:check_destination", lambda: _check_destination(dest), readonly=True),
-        Step("carve:copy_tree", lambda: _copy_tree(source, dest, parent)),
-        Step("carve:move_packages", lambda: _move_packages(source, dest)),
-        Step("carve:rename_namespace", lambda: _rename_namespace(source, dest)),
-        Step("carve:rewrite_pyproject", lambda: _rewrite_pyproject(source, dest)),
-        Step("carve:rewrite_env", lambda: _rewrite_env(dest)),
-        Step("carve:rewrite_compose", lambda: _rewrite_compose(source, dest)),
-        Step("carve:rewrite_gitignore", lambda: _rewrite_gitignore(dest)),
-        Step("carve:verify_namespace", lambda: _verify_namespace(dest)),
-        Step("carve:git_init", lambda: _git_init(source, dest)),
+        Step("carve:check_destination", lambda: check_destination(dest), readonly=True),
+        Step("carve:copy_tree", lambda: copy_tree(source, dest, parent)),
+        Step("carve:move_packages", lambda: move_packages(source, dest)),
+        Step("carve:rename_namespace", lambda: rename_namespace(source, dest)),
+        Step("carve:rewrite_pyproject", lambda: rewrite_pyproject(source, dest)),
+        Step("carve:rewrite_env", lambda: rewrite_env(dest)),
+        Step("carve:rewrite_compose", lambda: rewrite_compose(source, dest)),
+        Step("carve:rewrite_gitignore", lambda: rewrite_gitignore(dest)),
+        Step("carve:verify_namespace", lambda: verify_carve_namespace(dest)),
+        Step("carve:git_init", lambda: git_init(source, dest)),
         Step("wire:host_poetry_install", lambda: host_poetry_install(dest)),
         Step("wire:docker_rebuild", lambda: docker_rebuild(dest)),
         Step("wire:container_poetry_core", lambda: container_poetry_install(dest, "core")),
@@ -1134,27 +1051,16 @@ def build_steps(source: Path, dest: Path, parent: Path | None = None) -> list[St
         ),
         Step("wire:verify_host_import", lambda: verify_host_import(dest)),
         Step("wire:verify_container_import", lambda: verify_container_import(dest)),
-        Step("seal:commit_lockfiles", lambda: _commit_lockfiles(dest)),
+        Step("seal:commit_lockfiles", lambda: commit_lockfiles(dest)),
     ]
-    if parent is None:
-        return steps
-    steps.insert(
-        2, Step("carve:check_carry", lambda: _check_carry(source, parent), readonly=True)
-    )
-    steps.append(Step("carry:copy_assets", lambda: _copy_assets(source, dest, parent)))
-    steps.append(Step("carry:restart_container", lambda: restart_container(dest)))
-    steps.append(
-        Step("carry:check_references", lambda: _step_check_references(dest), readonly=False)
-    )
+    if parent is not None:
+        steps.insert(2, Step("carve:check_carry", lambda: check_carry(source, parent), readonly=True))
+        steps += [
+            Step("carry:copy_assets", lambda: copy_assets(source, dest, parent)),
+            Step("carry:restart_container", lambda: restart_container(dest)),
+            Step("carry:check_references", lambda: check_references(dest)),
+        ]
     return steps
-
-
-def _destination(dest: str | Path) -> Path:
-    """`~` expanded; a relative destination made absolute LEXICALLY; never `.resolve()`d."""
-    expanded = Path(dest).expanduser()
-    if expanded.is_absolute():
-        return expanded
-    return Path(os.path.abspath(expanded))
 
 
 def promote(
@@ -1167,11 +1073,18 @@ def promote(
     on_step: Callable[[StepResult], None] | None = None,
     parent: str | Path | None = None,
 ) -> RunResult:
-    """Carve, wire and seal `source` into `dest`; given a `parent`, carry its hard assets."""
-    source_path = Path(source).expanduser().resolve()
-    dest_path = _destination(dest)
-    parent_path = None if parent is None else Path(parent).expanduser().resolve()
-    steps = build_steps(source_path, dest_path, parent_path)
+    # A relative destination is made absolute LEXICALLY, once (`os.path.abspath`: `.` and `..`
+    # collapsed); an absolute one is handed over as given, its `..` not collapsed past a symlinked
+    # directory. Neither is ever `.resolve()`d, so a broken-symlink destination reaches
+    # `carve:check_destination` as the link.
+    expanded = os.path.expanduser(str(dest))
+    abs_dest = Path(expanded) if os.path.isabs(expanded) else Path(os.path.abspath(expanded))
+    resolved_source = Path(source).expanduser().resolve()
+    resolved_parent = Path(parent).expanduser().resolve() if parent is not None else None
     return run_steps(
-        steps, dry_run=dry_run, stop_after=stop_after, resume_from=resume_from, on_step=on_step
+        build_steps(resolved_source, abs_dest, resolved_parent),
+        dry_run=dry_run,
+        stop_after=stop_after,
+        resume_from=resume_from,
+        on_step=on_step,
     )

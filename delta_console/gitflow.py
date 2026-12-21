@@ -1,91 +1,64 @@
-"""The target repository's git branch lifecycle (DeltaConsoleCore §4.5).
+"""The git branch lifecycle of a target build, and the source-commit helpers of a multi-directive plan.
 
-Every helper shells the system `git` inside the TARGET repository `data/<project>`: no factory
-Python, no dependency beyond the standard library. Operator work runs on a `delta/…` branch cut
-from a clean `main`; `abort_to_main` pins work, never discards it, and `merge_to_main` never
-leaves `main` mid-merge.
-
-The scaffold commit — this console OWNS it (framework amendment #248 closes the
-ownerless-dependency remediation on both sides).
+Every helper shells the `git` binary inside the TARGET repository `data/<project>`: no factory
+Python, no library, and no change to the host's git configuration.
 """
-
-from __future__ import annotations
 
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
-DELTA_BRANCH_PREFIX = "delta/"
+from delta_console.build_records import satellite_root
+
+DELTA_BRANCH_PREFIX: str = "delta/"
 SCAFFOLD_COMMIT_SUBJECT = "chore: initial project scaffold"
 SEEDED_ENV_EXCLUDE = "/.env"
 
-_GIT_TIMEOUT = 30
-
 
 def _git(project_dir: Path, args: list[str]) -> subprocess.CompletedProcess:
-    """Run `git <args>` in `project_dir`, its output captured as text."""
+    """Run `git <args>` in `project_dir`; the caller inspects `.returncode`."""
     return subprocess.run(
         ["git", *args],
         cwd=project_dir,
         capture_output=True,
         text=True,
-        timeout=_GIT_TIMEOUT,
+        timeout=30,
     )
 
 
 def _reason(result: subprocess.CompletedProcess) -> str:
-    """Git's failure reason: its stderr, else its stdout (a `CONFLICT` or `nothing to commit`)."""
-    return (result.stderr or "").strip() or (result.stdout or "").strip()
-
-
-# --------------------------------------------------------------------------------------------
-# Inspection and guards
-# --------------------------------------------------------------------------------------------
+    """git's reason for a failure: stderr, else stdout (a `CONFLICT` or `nothing to commit` line)."""
+    return result.stderr.strip() or result.stdout.strip()
 
 
 def require_own_repo(project_dir: Path) -> None:
-    """Raise unless `project_dir` is the top level of its own git repository.
-
-    Git walks up from a directory with no `.git`: a `data/<x>` without a repository of its own
-    would otherwise act on the framework root.
-    """
-    project_dir = Path(project_dir)
-    if not project_dir.is_dir():
-        raise RuntimeError(f"{project_dir} is not its own git repository: no such directory")
+    """Refuse a directory git would resolve to an enclosing repository, or to none."""
     result = _git(project_dir, ["rev-parse", "--show-toplevel"])
-    top = result.stdout.strip()
-    if result.returncode != 0 or not top or Path(top).resolve() != project_dir.resolve():
-        found = top if result.returncode == 0 and top else _reason(result) or "no repository"
-        raise RuntimeError(f"{project_dir} is not its own git repository (git found: {found})")
+    if result.returncode == 0 and result.stdout.strip():
+        if Path(result.stdout.strip()).resolve() == Path(project_dir).resolve():
+            return
+        detail = f"git resolves it to {result.stdout.strip()}"
+    else:
+        detail = _reason(result) or "git found no repository there"
+    raise RuntimeError(f"{project_dir} is not its own git repository ({detail})")
 
 
 def current_branch(project_dir: Path) -> str:
-    """The checked-out branch's short name (`HEAD` when detached)."""
     return _git(project_dir, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
 
 
 def is_clean(project_dir: Path) -> bool:
-    """True only when `git status --porcelain` succeeds and reports nothing."""
+    """True only when `git status --porcelain` exits 0 with nothing on stdout."""
     result = _git(project_dir, ["status", "--porcelain"])
-    return result.returncode == 0 and result.stdout == ""
-
-
-def has_commits(project_dir: Path) -> bool:
-    """True when `HEAD` names a commit."""
-    return _git(project_dir, ["rev-parse", "--verify", "HEAD"]).returncode == 0
+    return result.returncode == 0 and not result.stdout.strip()
 
 
 def delta_branch_name(project: str, *, now: datetime | None = None) -> str:
-    """`delta/<%Y%m%d-%H%M%S, UTC>-<project>`."""
-    if now is None:
-        now = datetime.now(timezone.utc)
-    elif now.tzinfo is not None:
-        now = now.astimezone(timezone.utc)
-    return f"{DELTA_BRANCH_PREFIX}{now.strftime('%Y%m%d-%H%M%S')}-{project}"
+    return f"delta/{(now or datetime.now(timezone.utc)):%Y%m%d-%H%M%S}-{project}"
 
 
 def require_delta_branch(project_dir: Path, command: str) -> str:
-    """The checked-out delta branch; ValueError naming any other branch, before any write."""
+    """The current branch, when it is a delta branch; otherwise `ValueError`, before any write."""
     require_own_repo(project_dir)
     branch = current_branch(project_dir)
     if not branch.startswith(DELTA_BRANCH_PREFIX):
@@ -94,71 +67,71 @@ def require_delta_branch(project_dir: Path, command: str) -> str:
 
 
 def ensure_on_main_clean(project_dir: Path) -> None:
-    """THE guard: raise unless the target is its own repository, on `main`, with a clean tree."""
+    """THE guard: a clean `main` of the target's own repository, or `RuntimeError`."""
     require_own_repo(project_dir)
+    name = project_dir.name
     branch = current_branch(project_dir)
     if branch != "main":
         raise RuntimeError(
             f"{project_dir} is on {branch}, not main: finish it or run "
-            f"`deltactl abort --build {Path(project_dir).name}` to return to main"
+            f"`deltactl abort --build {name}` to return to main"
         )
     if not is_clean(project_dir):
         raise RuntimeError(
-            f"{project_dir} has uncommitted changes on main (or git status failed): commit or "
-            f"clean them first; a delta branch's work returns with "
-            f"`deltactl abort --build {Path(project_dir).name}`"
+            f"{project_dir} has uncommitted changes on main (or git status failed): commit or clean "
+            f"them first; a delta branch's work returns with `deltactl abort --build {name}`"
         )
 
 
-# --------------------------------------------------------------------------------------------
-# The scaffold commit
-# --------------------------------------------------------------------------------------------
+# ---- the scaffold commit ----------------------------------------------------------------------
+
+
+def has_commits(project_dir: Path) -> bool:
+    return _git(project_dir, ["rev-parse", "--verify", "HEAD"]).returncode == 0
 
 
 def exclude_seeded_env(project_dir: Path) -> None:
-    """Append `/.env` to the repository's `info/exclude`, once, on a line of its own."""
+    """Add `/.env` to the build's `info/exclude`, so no commit ever stages the seeded `.env`."""
     result = _git(project_dir, ["rev-parse", "--git-path", "info/exclude"])
-    if result.returncode != 0:
+    if result.returncode != 0 or not result.stdout.strip():
         raise RuntimeError(
             f"git rev-parse --git-path info/exclude failed in {project_dir}: {_reason(result)}"
         )
     exclude = Path(project_dir) / result.stdout.strip()
     exclude.parent.mkdir(parents=True, exist_ok=True)
-    text = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
-    if SEEDED_ENV_EXCLUDE in text.splitlines():
+    if not exclude.exists():
+        exclude.write_text(SEEDED_ENV_EXCLUDE + "\n", encoding="utf-8")
         return
-    if text and not text.endswith("\n"):
-        text += "\n"
-    exclude.write_text(text + SEEDED_ENV_EXCLUDE + "\n", encoding="utf-8")
-
-
-def _scaffold_step(project_dir: Path, args: list[str]) -> None:
-    result = _git(project_dir, args)
-    if result.returncode != 0:
-        raise RuntimeError(f"git {' '.join(args)} failed in {project_dir}: {_reason(result)}")
+    existing = exclude.read_text(encoding="utf-8")
+    if SEEDED_ENV_EXCLUDE in (line.strip() for line in existing.splitlines()):
+        return
+    prefix = "\n" if existing and not existing.endswith("\n") else ""
+    with exclude.open("a", encoding="utf-8") as handle:
+        handle.write(prefix + SEEDED_ENV_EXCLUDE + "\n")
 
 
 def scaffold_commit(project_dir: Path) -> bool:
-    """Commit the fresh scaffold on `main`; False when the repository already has a commit."""
+    """Commit a fresh repository's scaffold on `main`; False (and no write) when it has a commit."""
     require_own_repo(project_dir)
     if has_commits(project_dir):
         return False
-    _scaffold_step(project_dir, ["branch", "-M", "main"])
+    result = _git(project_dir, ["branch", "-M", "main"])
+    if result.returncode != 0:
+        raise RuntimeError(f"git branch -M main failed in {project_dir}: {_reason(result)}")
     exclude_seeded_env(project_dir)
-    _scaffold_step(project_dir, ["add", "."])
+    result = _git(project_dir, ["add", "."])
+    if result.returncode != 0:
+        raise RuntimeError(f"git add . failed in {project_dir}: {_reason(result)}")
     result = _git(project_dir, ["commit", "-m", SCAFFOLD_COMMIT_SUBJECT])
     if result.returncode != 0:
         raise RuntimeError(f"git commit failed in {project_dir}: {_reason(result)}")
     return True
 
 
-# --------------------------------------------------------------------------------------------
-# Branch lifecycle
-# --------------------------------------------------------------------------------------------
+# ---- the branch lifecycle ---------------------------------------------------------------------
 
 
 def create_delta_branch(project_dir: Path, project: str, *, now: datetime | None = None) -> str:
-    """Cut and check out a delta branch; RuntimeError when git refuses it."""
     name = delta_branch_name(project, now=now)
     result = _git(project_dir, ["checkout", "-b", name])
     if result.returncode != 0:
@@ -167,19 +140,15 @@ def create_delta_branch(project_dir: Path, project: str, *, now: datetime | None
 
 
 def abort_to_main(project_dir: Path) -> str:
-    """Pin any uncommitted work on the delta branch, then check out `main`; return the branch.
-
-    Non-destructive: never deletes a branch, stashes or discards work.
-    """
+    """Pin any uncommitted work on the delta branch, then return to `main`. Deletes nothing."""
     branch = require_delta_branch(project_dir, "abort")
     if not is_clean(project_dir):
-        for step, args in (
-            ("add", ["add", "-A"]),
-            ("commit", ["commit", "-m", f"WIP: aborted {branch}"]),
-        ):
-            result = _git(project_dir, args)
-            if result.returncode != 0:
-                raise RuntimeError(f"git {step} failed: {_reason(result)}")
+        result = _git(project_dir, ["add", "-A"])
+        if result.returncode != 0:
+            raise RuntimeError(f"git add failed: {_reason(result)}")
+        result = _git(project_dir, ["commit", "-m", f"WIP: aborted {branch}"])
+        if result.returncode != 0:
+            raise RuntimeError(f"git commit failed: {_reason(result)}")
     result = _git(project_dir, ["checkout", "main"])
     if result.returncode != 0:
         raise RuntimeError(f"git checkout main failed: {_reason(result)}")
@@ -187,23 +156,70 @@ def abort_to_main(project_dir: Path) -> str:
 
 
 def merge_to_main(project_dir: Path, branch: str) -> None:
-    """Check out `main` and merge `branch`; a conflicting merge is aborted before the raise."""
+    """Merge `branch` into `main`; a merge that leaves `MERGE_HEAD` is aborted before the raise."""
     require_own_repo(project_dir)
     result = _git(project_dir, ["checkout", "main"])
     if result.returncode != 0:
         raise RuntimeError(f"git checkout main failed: {_reason(result)}")
-    merge = _git(project_dir, ["merge", branch])
-    if merge.returncode == 0:
+    result = _git(project_dir, ["merge", branch])
+    if result.returncode == 0:
         return
-    reason = _reason(merge)
-    if _git(project_dir, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]).returncode == 0:
-        abort = _git(project_dir, ["merge", "--abort"])
-        if abort.returncode != 0:
-            raise RuntimeError(
-                f"git merge failed: {reason}; git merge --abort failed too, so main is "
-                f"mid-merge: {_reason(abort)}"
-            )
+    merge_reason = _reason(result)
+    mid_merge = _git(project_dir, ["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+    if mid_merge.returncode != 0:
+        raise RuntimeError(f"git merge {branch} failed: {merge_reason}")
+    aborted = _git(project_dir, ["merge", "--abort"])
+    if aborted.returncode != 0:
         raise RuntimeError(
-            f"git merge {branch} failed: {reason}; the merge was aborted, and main is unchanged"
+            f"git merge failed: {merge_reason}; git merge --abort failed too, "
+            f"so main is mid-merge: {_reason(aborted)}"
         )
-    raise RuntimeError(f"git merge {branch} failed: {reason}")
+    raise RuntimeError(
+        f"git merge {branch} failed: {merge_reason}; the merge was aborted, and main is unchanged"
+    )
+
+
+# ---- Source-Commit tracking -------------------------------------------------------------------
+
+
+def planned_source(
+    framework_root: Path, project_dir: Path, directive: str
+) -> tuple[Path, list[str]] | None:
+    """The repository holding the directive, and its three files relative to it; else None."""
+    source = satellite_root(project_dir)
+    if source is None:
+        if not (Path(framework_root) / ".git").exists():
+            return None
+        source = Path(framework_root)
+    path = Path(directive)
+    if not path.is_absolute():
+        path = Path(framework_root) / path
+    try:
+        parent = path.resolve().parent.relative_to(Path(source).resolve())
+    except ValueError:
+        return None
+    stem = Path(directive).stem
+    files = [(parent / f"{stem}{suffix}").as_posix() for suffix in (".md", ".contract.md", ".golden.md")]
+    return source, files
+
+
+def source_has_commit(source: Path) -> bool:
+    result = _git(source, ["rev-parse", "--verify", "-q", "HEAD"])
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def source_status(source: Path, files: list[str]) -> subprocess.CompletedProcess:
+    return _git(source, ["status", "--porcelain", "--untracked-files=all", "--ignored", "--", *files])
+
+
+def source_commit(source: Path, files: list[str]) -> str | None:
+    """The source's HEAD, when the directive's files are clean (none ignored) and HEAD holds them."""
+    status = source_status(source, files)
+    if status.returncode != 0 or status.stdout.strip():
+        return None
+    if _git(source, ["cat-file", "-e", f"HEAD:./{files[0]}"]).returncode != 0:
+        return None
+    head = _git(source, ["rev-parse", "HEAD"])
+    if head.returncode != 0 or not head.stdout.strip():
+        return None
+    return head.stdout.strip()

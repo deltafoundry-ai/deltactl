@@ -1,13 +1,12 @@
-"""The same-named test comparator (DeltaConsolePromote §4.6; §7.1 [Same-named tests] 1–6)."""
+"""§4.6 the same-named test report: `delta_console.same_name_tests`."""
 
 import ast
-import os
-import textwrap
+import dataclasses
 from pathlib import Path
 
 import pytest
 
-from delta_console import same_name_tests
+from delta_console import same_name_tests as snt
 from delta_console.same_name_tests import (
     TEST_GLOB,
     SameNameReport,
@@ -18,371 +17,355 @@ from delta_console.same_name_tests import (
     tree_test_files,
 )
 
-_REL = "modules/core/tests/test_a.py"
+REL = "modules/m/tests/test_a.py"
 
 
-def write(root: Path, files: dict[str, str | bytes]) -> Path:
-    for rel, text in files.items():
-        path = root / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if isinstance(text, bytes):
-            path.write_bytes(text)
-        else:
-            path.write_text(textwrap.dedent(text))
-    return root
+def write(root: Path, rel: str, text: str | bytes) -> Path:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(text, bytes):
+        path.write_bytes(text)
+    else:
+        path.write_text(text, encoding="utf-8")
+    return path
 
 
-def trees(tmp_path: Path, parent: dict, build: dict) -> tuple[Path, Path]:
-    return write(tmp_path / "parent", parent), write(tmp_path / "build", build)
+@pytest.fixture
+def trees(tmp_path):
+    parent = tmp_path / "parent"
+    build = tmp_path / "build"
+    parent.mkdir()
+    build.mkdir()
+    return parent, build
 
 
-def compare(tmp_path: Path, parent_src: str, build_src: str, rel: str = _REL) -> SameNameReport:
-    parent, build = trees(tmp_path, {rel: parent_src}, {rel: build_src})
+def compare(trees, parent_src, build_src, rel=REL):
+    parent, build = trees
+    write(parent, rel, parent_src)
+    write(build, rel, build_src)
     return find_same_name_tests(parent, build)
 
 
-def _fn(source: str) -> ast.FunctionDef:
-    return ast.parse(textwrap.dedent(source)).body[0]
+def fn(source: str) -> ast.AST:
+    return ast.parse(source).body[0]
 
 
-# --------------------------------------------------------------------------------------------
-# The constants and records
-# --------------------------------------------------------------------------------------------
+# ---- the data shapes --------------------------------------------------------------------------
 
 
-def test_constants_and_records():
+def test_the_constants_and_dataclass_shapes():
     assert TEST_GLOB == "modules/*/tests/**/test_*.py"
-    assert same_name_tests._TEST_PREFIX == "test"
-    row = SameNameTest("a.py", "test_x", 3, 4)
-    with pytest.raises(AttributeError):
-        row.name = "other"  # frozen
-    one, two = SameNameReport(Path("p"), Path("b")), SameNameReport(Path("p"), Path("b"))
-    one.differing.append(row)
-    one.unparsed.append("x")
-    assert two.differing == [] and two.unparsed == []
+    row = SameNameTest("p.py", "test_x", 1, 2)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        row.path = "q"
+    report = SameNameReport(Path("/p"), Path("/b"))
+    other = SameNameReport(Path("/p"), Path("/b"))
+    report.differing.append(row)
+    report.unparsed.append("x")
+    assert other.differing == [] and other.unparsed == []
+    assert (report.compared, report.shared_files) == (0, 0)
 
 
-def test_summary_text_with_and_without_unparsed():
-    report = SameNameReport(Path("p"), Path("b"), [SameNameTest("a", "t", 1, 2)], 5, 3)
-    assert report.summary() == (
-        "1 same-named test(s) with a different body, of 5 compared in 3 shared test file(s)"
+def test_summary_text_and_the_unparsed_suffix_only_when_present():
+    report = SameNameReport(Path("/p"), Path("/b"), compared=5, shared_files=3)
+    report.differing.append(SameNameTest("p.py", "test_x", 1, 2))
+    assert report.summary() == "1 same-named test(s) with a different body, of 5 compared in 3 shared test file(s)"
+    report.unparsed.extend(["a", "b"])
+    assert report.summary().endswith("of 5 compared in 3 shared test file(s); 2 file(s) not parsed")
+
+
+# ---- tree_test_files --------------------------------------------------------------------------
+
+
+def test_tree_test_files_matches_the_glob_at_any_depth_and_nothing_else(tmp_path):
+    write(tmp_path, "modules/m/tests/test_a.py", "")
+    write(tmp_path, "modules/m/tests/sub/deep/test_b.py", "")
+    write(tmp_path, "modules/m/tests/helper.py", "")
+    write(tmp_path, "modules/m/src/test_c.py", "")
+    write(tmp_path, "tests/test_d.py", "")
+    write(tmp_path, "modules/tests/test_e.py", "")
+    found = tree_test_files(tmp_path)
+    assert sorted(found) == ["modules/m/tests/sub/deep/test_b.py", "modules/m/tests/test_a.py"]
+    assert found["modules/m/tests/test_a.py"] == tmp_path / "modules/m/tests/test_a.py"
+
+
+# ---- normalized -------------------------------------------------------------------------------
+
+
+def test_normalized_ignores_docstrings_comments_formatting_and_lines():
+    a = fn('def test_x():\n    """doc one"""\n    assert 1 == 1\n')
+    b = fn('\n\n\ndef test_x():\n    # a comment\n    assert   1==1\n')
+    assert normalized(a) == normalized(b)
+    c = fn('def test_x():\n    """other"""\n    assert 1 == 2\n')
+    assert normalized(a) != normalized(c)
+
+
+def test_normalized_a_docstring_only_body_equals_pass():
+    assert normalized(fn('def test_x():\n    """only"""\n')) == normalized(fn("def test_x():\n    pass\n"))
+    assert normalized(fn('class T:\n    """only"""\n')) == normalized(fn("class T:\n    pass\n"))
+    assert normalized(fn('async def test_x():\n    """only"""\n')) == normalized(fn("async def test_x():\n    pass\n"))
+
+
+def test_normalized_a_string_after_the_first_statement_is_code():
+    plain = fn("def test_x():\n    assert 1\n")
+    later = fn('def test_x():\n    assert 1\n    "text"\n')
+    assert normalized(plain) != normalized(later)
+    # a string that is the first statement is the docstring even when code follows
+    assert normalized(fn('def test_x():\n    "doc"\n    assert 1\n')) == normalized(plain)
+
+
+def test_normalized_keeps_decorators_and_arguments():
+    base = normalized(fn("def test_x(a):\n    pass\n"))
+    assert normalized(fn("@d\ndef test_x(a):\n    pass\n")) != base
+    assert normalized(fn("def test_x(a, b):\n    pass\n")) != base
+
+
+def test_normalized_does_not_mutate_its_argument():
+    node = fn('def test_x():\n    """doc"""\n    assert 1\n')
+    normalized(node)
+    assert isinstance(node.body[0], ast.Expr) and len(node.body) == 2
+
+
+def test_normalized_removes_a_nested_docstring_too():
+    a = fn('def test_x():\n    def inner():\n        """d"""\n        return 1\n')
+    b = fn("def test_x():\n    def inner():\n        return 1\n")
+    assert normalized(a) == normalized(b)
+
+
+# ---- named_tests ------------------------------------------------------------------------------
+
+
+def test_named_tests_lists_functions_async_functions_and_methods():
+    source = (
+        "def test_a():\n    pass\n\n"
+        "def helper():\n    pass\n\n"
+        "async def test_b():\n    pass\n\n"
+        "class TestK:\n"
+        "    def test_m(self):\n        pass\n"
+        "    def other(self):\n        pass\n\n"
+        "class Plain:\n"
+        "    def test_p(self):\n        pass\n"
+        "    def test_q(self):\n        pass\n"
     )
-    report.unparsed.append("modules/x/tests/test_y.py")
-    assert report.summary().endswith("; 1 file(s) not parsed")
+    assert list(named_tests(source)) == ["test_a", "test_b", "TestK::test_m", "Plain::test_p", "Plain::test_q"]
 
 
-def test_the_module_imports_no_rich():
-    tree = ast.parse(Path(same_name_tests.__file__).read_text())
-    names = [a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names]
-    names += [n.module or "" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
-    assert not any(name.split(".")[0] == "rich" for name in names)
-    assert "importlib" not in {name.split(".")[0] for name in names}
+def test_named_tests_filters_on_the_methods_own_name_not_the_class():
+    tests = named_tests("class TestK:\n    def check(self):\n        pass\n")
+    assert tests == {}
 
 
-# --------------------------------------------------------------------------------------------
-# §7.1 [Same-named tests] 1 — a weaker body is listed; a decorated test's line is its `def`
-# --------------------------------------------------------------------------------------------
+def test_named_tests_ignores_nested_defs_and_nested_classes():
+    source = "def test_a():\n    def test_inner():\n        pass\n\nclass K:\n    class TestIn:\n        def test_z(self):\n            pass\n"
+    assert list(named_tests(source)) == ["test_a"]
 
 
-def test_1_a_weaker_body_is_listed_with_file_name_and_both_lines(tmp_path):
-    parent = """\
-        import pytest
+def test_named_tests_line_is_the_def_line_not_the_decorator():
+    tests = named_tests("import pytest\n\n@pytest.mark.x\n@pytest.mark.y\ndef test_a():\n    pass\n")
+    assert tests["test_a"][0] == 5
 
 
-        @pytest.mark.slow
-        @pytest.mark.parametrize("v", [1])
-        def test_strong(v):
-            assert v == 1
-        """
-    build = """\
-        import pytest
-        # a line that moves the build's def down
+def test_named_tests_the_last_definition_wins():
+    tests = named_tests("def test_a():\n    assert 1\n\ndef test_a():\n    assert 2\n")
+    assert tests["test_a"][0] == 4
+    assert tests["test_a"][1] == normalized(fn("def test_a():\n    assert 2\n"))
 
 
-        @pytest.mark.slow
-        @pytest.mark.parametrize("v", [1])
-        def test_strong(v):
-            assert True
-        """
-    report = compare(tmp_path, parent, build)
-    assert report.differing == [SameNameTest(_REL, "test_strong", 6, 7)]
-    assert report.compared == 1 and report.shared_files == 1
+def test_named_tests_raises_a_syntax_error_for_bad_source():
+    with pytest.raises(SyntaxError):
+        named_tests("def (:\n")
 
 
-def test_1_named_tests_records_the_def_line_not_a_decorators():
-    source = "@dec\n@other\ndef test_x():\n    pass\n"
-    assert named_tests(source)["test_x"][0] == 3
+# ---- find_same_name_tests: same-named tests 1-7 ------------------------------------------------
 
 
-# --------------------------------------------------------------------------------------------
-# §7.1 [Same-named tests] 2 — moved, reformatted, re-documented: silent; a later string is code
-# --------------------------------------------------------------------------------------------
-
-
-def test_2_a_moved_unchanged_test_is_not_listed(tmp_path):
-    parent = "def test_a():\n    assert 1\n\n\ndef test_b():\n    assert 2\n"
-    build = "def test_b():\n    assert 2\n\n\n\n\ndef test_a():\n    assert 1\n"
-    report = compare(tmp_path, parent, build)
-    assert report.differing == [] and report.compared == 2
-
-
-def test_2_docstring_comment_and_formatting_differences_are_not_listed(tmp_path):
-    parent = '''\
-        def test_a(x,
-                   y):
-            """Parent's docstring."""
-            assert x == (y)  # a comment
-
-            class Inner:
-                """Inner docstring."""
-                v = 1
-        '''
-    build = '''\
-        def test_a(x, y):
-            """The build's rewritten docstring."""
-            assert x == y
-
-            class Inner:
-                v = 1
-        '''
-    report = compare(tmp_path, parent, build)
-    assert report.differing == [] and report.compared == 1
-
-
-def test_2_a_docstring_only_body_equals_pass():
-    assert normalized(_fn('def test_a():\n    """Only a docstring."""\n')) == normalized(
-        _fn("def test_a():\n    pass\n")
+def test_same_named_1_a_weaker_body_is_listed_with_file_name_and_both_lines(trees):
+    report = compare(
+        trees,
+        "def test_other():\n    pass\n\ndef test_x():\n    assert compute() == 3\n",
+        "\n\ndef test_x():\n    pass\n",
     )
+    assert report.differing == [SameNameTest(REL, "test_x", 4, 3)]
+    assert (report.compared, report.shared_files, report.unparsed) == (1, 1, [])
 
 
-def test_2_a_string_statement_after_the_first_is_code_and_listed(tmp_path):
-    parent = 'def test_a():\n    x = 1\n    assert x\n'
-    build = 'def test_a():\n    x = 1\n    "a string statement"\n    assert x\n'
-    report = compare(tmp_path, parent, build)
-    assert [row.name for row in report.differing] == ["test_a"]
-
-
-# --------------------------------------------------------------------------------------------
-# §7.1 [Same-named tests] 3 — a method is `Class::test_x`, filtered on the method's own name
-# --------------------------------------------------------------------------------------------
-
-
-def test_3_a_method_is_listed_as_class_and_method(tmp_path):
-    parent = """\
-        class TestThing:
-            def helper(self):
-                return 1
-
-            def test_x(self):
-                assert self.helper() == 1
-        """
-    build = """\
-        class TestThing:
-            def helper(self):
-                return 2
-
-            def test_x(self):
-                assert self.helper()
-        """
-    report = compare(tmp_path, parent, build)
-    assert report.differing == [SameNameTest(_REL, "TestThing::test_x", 5, 5)]
-    assert report.compared == 1  # `helper` is not a test, though its body changed
-
-
-def test_3_the_method_name_is_filtered_never_the_class_name():
-    source = textwrap.dedent(
-        """\
-        class TestA:
-            def check(self):
-                pass
-
-        class Plain:
-            def test_y(self):
-                pass
-
-        class test_named_like_a_test:
-            def other(self):
-                pass
-        """
+def test_same_named_1_a_decorated_tests_line_is_its_def_line(trees):
+    report = compare(
+        trees,
+        "@a\n@b\ndef test_x():\n    assert 1\n",
+        "\n\n@a\n@b\ndef test_x():\n    assert 2\n",
     )
-    assert set(named_tests(source)) == {"Plain::test_y"}
+    assert report.differing == [SameNameTest(REL, "test_x", 3, 5)]
 
 
-def test_3_the_last_definition_of_a_name_wins():
-    source = "def test_a():\n    pass\n\n\ndef test_a():\n    assert 1\n"
-    line, body = named_tests(source)["test_a"]
-    assert line == 5 and "Assert" in body
-
-
-# --------------------------------------------------------------------------------------------
-# §7.1 [Same-named tests] 4 — a changed decorator or argument list is listed
-# --------------------------------------------------------------------------------------------
-
-
-def test_4_a_changed_decorator_is_listed(tmp_path):
-    parent = "import pytest\n\n\n@pytest.mark.parametrize('v', [1, 2])\ndef test_a(v):\n    assert v\n"
-    build = "import pytest\n\n\n@pytest.mark.parametrize('v', [1])\ndef test_a(v):\n    assert v\n"
-    report = compare(tmp_path, parent, build)
-    assert report.differing == [SameNameTest(_REL, "test_a", 5, 5)]
-
-
-def test_4_a_changed_argument_list_is_listed(tmp_path):
-    parent = "def test_a(tmp_path, capsys):\n    assert tmp_path\n"
-    build = "def test_a(tmp_path):\n    assert tmp_path\n"
-    report = compare(tmp_path, parent, build)
-    assert report.differing == [SameNameTest(_REL, "test_a", 1, 1)]
-
-
-# --------------------------------------------------------------------------------------------
-# §7.1 [Same-named tests] 5 — only shared names and files; outside TEST_GLOB is never read
-# --------------------------------------------------------------------------------------------
-
-
-def test_5_only_names_and_files_both_trees_hold_are_compared(tmp_path):
-    parent, build = trees(
-        tmp_path,
-        {
-            _REL: "def test_shared():\n    assert 1\n\n\ndef test_parent_only():\n    assert 1\n",
-            "modules/core/tests/test_parent_file.py": "def test_z():\n    assert 1\n",
-        },
-        {
-            _REL: "def test_shared():\n    assert 1\n\n\ndef test_build_only():\n    assert 0\n",
-            "modules/core/tests/test_build_file.py": "def test_z():\n    assert 0\n",
-        },
+def test_same_named_1_rows_come_in_the_order_of_the_parents_line(trees):
+    report = compare(
+        trees,
+        "def test_z():\n    assert 1\n\ndef test_a():\n    assert 1\n",
+        "def test_a():\n    assert 2\n\ndef test_z():\n    assert 2\n",
     )
+    assert [row.name for row in report.differing] == ["test_z", "test_a"]
+    assert [row.parent_line for row in report.differing] == [1, 4]
+
+
+def test_same_named_2_a_moved_or_reformatted_or_redocumented_test_is_silent(trees):
+    report = compare(
+        trees,
+        'def test_x():\n    """parent doc"""\n    # note\n    assert foo(1,2)==3\n\ndef test_y():\n    pass\n',
+        'def test_y():\n    """now documented"""\n\n\ndef test_x():\n    assert foo( 1, 2 ) == 3\n',
+    )
+    assert report.differing == []
+    assert report.compared == 2
+
+
+def test_same_named_2_a_string_statement_after_the_first_is_code_and_listed(trees):
+    report = compare(
+        trees,
+        "def test_x():\n    assert 1\n",
+        'def test_x():\n    assert 1\n    "extra"\n',
+    )
+    assert [row.name for row in report.differing] == ["test_x"]
+
+
+def test_same_named_3_a_method_of_a_test_class_is_listed_as_class_colon_name(trees):
+    report = compare(
+        trees,
+        "class TestK:\n    def test_m(self):\n        assert 1\n    def helper(self):\n        assert 1\n",
+        "class TestK:\n    def test_m(self):\n        pass\n    def helper(self):\n        pass\n",
+    )
+    assert report.differing == [SameNameTest(REL, "TestK::test_m", 2, 2)]
+    assert report.compared == 1
+
+
+def test_same_named_3_a_class_of_another_name_with_test_methods_is_still_compared(trees):
+    report = compare(
+        trees,
+        "class Checks:\n    def test_m(self):\n        assert 1\n",
+        "class Checks:\n    def test_m(self):\n        assert 2\n",
+    )
+    assert [row.name for row in report.differing] == ["Checks::test_m"]
+
+
+def test_same_named_4_a_changed_decorator_or_argument_list_is_listed(trees):
+    report = compare(
+        trees,
+        "@pytest.mark.parametrize('a', [1])\ndef test_x(a):\n    pass\n\ndef test_y(a):\n    pass\n",
+        "@pytest.mark.parametrize('a', [1, 2])\ndef test_x(a):\n    pass\n\ndef test_y(a, b):\n    pass\n",
+    )
+    assert [row.name for row in report.differing] == ["test_x", "test_y"]
+
+
+def test_same_named_5_only_shared_names_and_files_are_compared(trees):
+    parent, build = trees
+    write(parent, REL, "def test_old():\n    assert 1\n\ndef test_both():\n    pass\n")
+    write(build, REL, "def test_new():\n    assert 2\n\ndef test_both():\n    pass\n")
+    write(parent, "modules/m/tests/test_parent_only.py", "def test_q():\n    assert 1\n")
+    write(build, "modules/m/tests/test_build_only.py", "def test_q():\n    assert 2\n")
     report = find_same_name_tests(parent, build)
-    assert (report.shared_files, report.compared, report.differing) == (1, 1, [])
+    assert report.differing == [] and report.compared == 1 and report.shared_files == 1
 
 
-def test_5_a_file_outside_the_glob_is_not_read(tmp_path, monkeypatch):
-    differing = ("def test_a():\n    assert 1\n", "def test_a():\n    assert 0\n")
-    outside = [
-        "tests/test_root.py",  # not under modules/*/tests
-        "modules/core/test_beside.py",  # not under a tests directory
-        "modules/core/tests/helper_test.py",  # not test_*.py
-    ]
-    inside = "modules/core/tests/deep/er/test_in.py"
-    parent, build = trees(
-        tmp_path,
-        {**{rel: differing[0] for rel in outside}, inside: differing[0]},
-        {**{rel: differing[1] for rel in outside}, inside: differing[1]},
-    )
-    read = []
-    real = Path.read_text
-
-    def spy(self, *args, **kwargs):
-        read.append(self.relative_to(tmp_path).as_posix())
-        return real(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", spy)
+def test_same_named_5_a_file_outside_the_glob_is_not_read(trees, monkeypatch):
+    parent, build = trees
+    write(parent, "tests/test_a.py", "def test_x():\n    assert 1\n")
+    write(build, "tests/test_a.py", "def test_x():\n    assert 2\n")
+    write(parent, "modules/m/src/test_b.py", "def (:\n")
+    write(build, "modules/m/src/test_b.py", "def (:\n")
     report = find_same_name_tests(parent, build)
-    assert [row.path for row in report.differing] == [inside]
-    assert sorted(read) == [f"build/{inside}", f"parent/{inside}"]
-    assert set(tree_test_files(parent)) == {inside}
+    assert (report.differing, report.compared, report.shared_files, report.unparsed) == ([], 0, 0, [])
 
 
-def test_5_rows_follow_file_order_then_the_parents_line_order(tmp_path):
-    def src(order):
-        return "".join(f"def test_{n}():\n    assert {v}\n\n\n" for n, v in order)
-
-    parent, build = trees(
-        tmp_path,
-        {
-            "modules/b/tests/test_m.py": src([("late", 1), ("early", 1)]),
-            "modules/a/tests/test_m.py": src([("one", 1)]),
-        },
-        {
-            "modules/b/tests/test_m.py": src([("early", 0), ("late", 0)]),
-            "modules/a/tests/test_m.py": src([("one", 0)]),
-        },
-    )
+def test_same_named_6_a_file_that_does_not_parse_is_reported_in_either_tree(trees):
+    parent, build = trees
+    write(parent, REL, "def test_x():\n    pass\n")
+    write(build, REL, "def (:\n")
+    write(parent, "modules/m/tests/test_b.py", "def (:\n")
+    write(build, "modules/m/tests/test_b.py", "def test_x():\n    pass\n")
+    write(parent, "modules/m/tests/test_c.py", "def test_x():\n    assert 1\n")
+    write(build, "modules/m/tests/test_c.py", "def test_x():\n    assert 2\n")
     report = find_same_name_tests(parent, build)
-    assert [(row.path, row.name) for row in report.differing] == [
-        ("modules/a/tests/test_m.py", "test_one"),
-        ("modules/b/tests/test_m.py", "test_late"),
-        ("modules/b/tests/test_m.py", "test_early"),
-    ]
+    assert report.unparsed == [REL, "modules/m/tests/test_b.py"]
+    assert report.shared_files == 3 and report.compared == 1
+    assert [row.path for row in report.differing] == ["modules/m/tests/test_c.py"]
 
 
-# --------------------------------------------------------------------------------------------
-# §7.1 [Same-named tests] 6 — unparsed is reported, never raised; a missing build raises
-# --------------------------------------------------------------------------------------------
+def test_same_named_6_an_undecodable_byte_is_compared_never_unparsed(trees):
+    parent, build = trees
+    write(parent, REL, b"def test_x():\n    assert '\xff' == 1\n")
+    write(build, REL, b"def test_x():\n    assert '\xff' == 2\n")
+    report = find_same_name_tests(parent, build)
+    assert report.unparsed == []
+    assert report.compared == 1 and len(report.differing) == 1
 
 
-def _unparsed_case(tmp_path, bad_build: str | bytes) -> SameNameReport:
-    good = "def test_a():\n    assert 1\n"
-    parent, build = trees(
-        tmp_path,
-        {_REL: good, "modules/core/tests/test_z.py": "def test_z():\n    assert 1\n"},
-        {_REL: bad_build, "modules/core/tests/test_z.py": "def test_z():\n    assert 0\n"},
-    )
-    return find_same_name_tests(parent, build)
+def test_same_named_6_a_missing_build_raises(tmp_path):
+    parent = tmp_path / "p"
+    parent.mkdir()
+    with pytest.raises(FileNotFoundError):
+        find_same_name_tests(parent, tmp_path / "absent")
+    afile = tmp_path / "afile"
+    afile.write_text("x")
+    with pytest.raises(FileNotFoundError):
+        find_same_name_tests(parent, afile)
 
 
-def test_6_a_syntax_error_is_reported_not_raised(tmp_path):
-    report = _unparsed_case(tmp_path, "def test_a(:\n")
-    assert report.unparsed == [_REL]
-    assert [row.name for row in report.differing] == ["test_z"]  # the next file is still compared
-    assert (report.shared_files, report.compared) == (2, 1)
-
-
-def test_6_a_source_nested_too_deep_is_a_recursion_error_reported(tmp_path):
-    deep = "def test_a():\n    x = " + "+".join(["1"] * 200000) + "\n"
-    with pytest.raises(RecursionError):
-        named_tests(deep)  # the fixture really raises it
-    report = _unparsed_case(tmp_path, deep)
-    assert report.unparsed == [_REL]
-
-
-def test_6_a_parse_out_of_memory_is_reported(tmp_path, monkeypatch):
+@pytest.mark.parametrize("error", [RecursionError, MemoryError, ValueError])
+def test_same_named_6_a_parse_that_raises_is_unparsed_not_raised(trees, monkeypatch, error):
+    parent, build = trees
+    write(parent, REL, "def test_x():\n    assert 1\n")
+    write(build, REL, "BOOM = 1\n")
+    write(parent, "modules/m/tests/test_b.py", "def test_x():\n    assert 1\n")
+    write(build, "modules/m/tests/test_b.py", "def test_x():\n    assert 2\n")
     real = ast.parse
-    marker = "# parse-runs-out-of-memory"
 
     def parse(source, *args, **kwargs):
-        if marker in source:
-            raise MemoryError()
+        if "BOOM" in source:
+            raise error("simulated")
         return real(source, *args, **kwargs)
 
-    monkeypatch.setattr(same_name_tests.ast, "parse", parse)
-    report = _unparsed_case(tmp_path, f"{marker}\ndef test_a():\n    assert 1\n")
-    assert report.unparsed == [_REL]
+    monkeypatch.setattr(snt.ast, "parse", parse)
+    report = find_same_name_tests(parent, build)
+    assert report.unparsed == [REL]
+    assert [row.path for row in report.differing] == ["modules/m/tests/test_b.py"]
 
 
-def test_6_a_value_error_is_reported(tmp_path, monkeypatch):
-    def boom(source):
-        raise ValueError("a parse-time ValueError")
+def test_same_named_6_a_file_that_cannot_be_read_is_unparsed_not_raised(trees, monkeypatch):
+    parent, build = trees
+    write(parent, REL, "def test_x():\n    assert 1\n")
+    write(build, REL, "def test_x():\n    assert 2\n")
+    write(parent, "modules/m/tests/test_b.py", "def test_x():\n    assert 1\n")
+    write(build, "modules/m/tests/test_b.py", "def test_x():\n    assert 2\n")
+    real = Path.read_bytes
 
-    monkeypatch.setattr(same_name_tests, "named_tests", boom)
-    report = _unparsed_case(tmp_path, "def test_a():\n    assert 1\n")
-    assert report.unparsed == [_REL, "modules/core/tests/test_z.py"]
+    def read_bytes(self):
+        if self == build / REL:
+            raise PermissionError("denied")
+        return real(self)
 
-
-@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads anything")
-def test_6_a_file_that_cannot_be_read_is_reported(tmp_path):
-    parent, build = trees(
-        tmp_path, {_REL: "def test_a():\n    assert 1\n"}, {_REL: "def test_a():\n    assert 0\n"}
-    )
-    unreadable = build / _REL
-    unreadable.chmod(0)
-    try:
-        with pytest.raises(OSError):
-            unreadable.read_text()
-        report = find_same_name_tests(parent, build)
-    finally:
-        unreadable.chmod(0o644)
-    assert report.unparsed == [_REL] and report.differing == []
-    assert report.summary().endswith("; 1 file(s) not parsed")
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    report = find_same_name_tests(parent, build)
+    assert report.unparsed == [REL]
+    assert [row.path for row in report.differing] == ["modules/m/tests/test_b.py"]
 
 
-def test_6_an_undecodable_byte_is_compared_never_unparsed(tmp_path):
-    parent = b"def test_a():\n    assert 1  # caf\xc3\xa9\n"
-    build = b"def test_a():\n    assert 0  # caf\xff\n"
-    report = compare(tmp_path, parent, build)
-    assert report.unparsed == []
-    assert [row.name for row in report.differing] == ["test_a"]
+def test_the_report_roots_are_the_given_roots_and_nothing_is_written(trees):
+    parent, build = trees
+    write(parent, REL, "def test_x():\n    assert 1\n")
+    write(build, REL, "def test_x():\n    assert 2\n")
+    before = sorted(p.relative_to(parent.parent).as_posix() for p in parent.parent.rglob("*"))
+    report = find_same_name_tests(parent, build)
+    after = sorted(p.relative_to(parent.parent).as_posix() for p in parent.parent.rglob("*"))
+    assert before == after
+    assert (report.parent_root, report.build_root) == (parent, build)
 
 
-def test_6_a_missing_build_raises(tmp_path):
-    parent = write(tmp_path / "parent", {_REL: "def test_a():\n    pass\n"})
-    with pytest.raises(FileNotFoundError):
-        find_same_name_tests(parent, tmp_path / "no-such-build")
+def test_a_test_file_is_never_imported(trees):
+    parent, build = trees
+    marker = "IMPORTED_MARKER_xyz"
+    source = f"import builtins\nbuiltins.{marker} = 1\ndef test_x():\n    pass\n"
+    write(parent, REL, source)
+    write(build, REL, source)
+    import builtins
+
+    find_same_name_tests(parent, build)
+    assert not hasattr(builtins, marker)

@@ -1,482 +1,418 @@
-"""Core's commands through `main` (DeltaConsoleCore §4.3 REQUIRED 1–3, 5 and 7).
+"""§4.3 1-7: the `init` / `plan` / `run` registrations and dispatchers, and the NEXT_REPORT hook."""
 
-`main`'s discovery under these tests registers `commands.core` alone, so a later directive's
-command module (Cycle's sets `workflows.NEXT_REPORT` on every parse) never changes what a test set.
-"""
-
-import asyncio
-import subprocess
-import sys
-from pathlib import Path
+import argparse
 
 import pytest
 
-from delta_console import cli, commands, workflows
-from delta_console.cli import main
+from delta_console import cli, workflows
 from delta_console.commands import core
-
-NAME = "b1"
-PROBE_MODULE = "zz_next_hook_probe"
-_REAL_DISCOVER = cli.discover_commands
+from tests.gitrepo import init_repo
 
 
 @pytest.fixture(autouse=True)
-def core_commands_only(monkeypatch):
-    """`main` discovers `delta_console.commands.core` and nothing else."""
-
-    def discover_core(registry, package=None):
-        core.register(registry)
-        return ["core"]
-
-    monkeypatch.setattr(cli, "discover_commands", discover_core)
-
-
-@pytest.fixture(autouse=True)
-def no_live_boundary(monkeypatch):
-    def refuse_run(*args, **kwargs):
-        raise AssertionError(f"subprocess.run reached: {args!r}")
-
-    async def refuse_spawn(*args, **kwargs):
-        raise AssertionError(f"create_subprocess_exec reached: {args!r}")
-
-    monkeypatch.setattr(subprocess, "run", refuse_run)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", refuse_spawn)
-
-
-@pytest.fixture(autouse=True)
-def isolated(tmp_path, monkeypatch):
-    cwd = tmp_path / "operator-cwd"
-    cwd.mkdir()
-    monkeypatch.chdir(cwd)
+def _only_core(monkeypatch, tmp_path):
+    """Discovery sees Core's registration alone; no boundary is reachable."""
+    monkeypatch.setattr(cli, "discover_commands", lambda registry, package=None: core.register(registry))
     monkeypatch.setattr(workflows, "NEXT_REPORT", None)
+    monkeypatch.chdir(tmp_path)
+
+    def unreachable(*args, **kwargs):
+        raise AssertionError("a boundary was reached")
+
+    async def unreachable_async(*args, **kwargs):
+        raise AssertionError("a boundary was reached")
+
+    monkeypatch.setattr(workflows, "preflight", unreachable)
+    monkeypatch.setattr(workflows, "preflight_flag", unreachable)
+    monkeypatch.setattr(workflows, "run_script", unreachable_async)
+    monkeypatch.setattr(workflows, "compose_up", unreachable_async)
+    monkeypatch.setattr(workflows, "host_install", unreachable_async)
+    monkeypatch.setattr(workflows, "venv_install", unreachable_async)
 
 
 @pytest.fixture
 def root(tmp_path):
-    path = tmp_path / "fw-root"
-    (path / "data" / NAME).mkdir(parents=True)
+    path = tmp_path / "fw"
+    init_repo(path / "data" / "b1")
     return path.resolve()
 
 
-class HandlerSpy:
-    """An async stand-in for a `workflows` handler, recording its arguments."""
-
-    def __init__(self, value=0):
-        self.calls: list[tuple[tuple, dict]] = []
-        self.value = value
-
-    async def __call__(self, *args, **kwargs):
-        self.calls.append((args, kwargs))
-        return self.value
-
-
 @pytest.fixture
-def spies(monkeypatch):
-    found = {name: HandlerSpy() for name in ("cmd_init", "cmd_plan", "cmd_run")}
-    for name, spy in found.items():
-        monkeypatch.setattr(core, name, spy)
-    return found
+def seen_run(monkeypatch):
+    seen = []
+
+    async def fake(name, thread, framework_root, **kwargs):
+        seen.append({"name": name, "thread": thread, "root": framework_root, **kwargs})
+        return 0
+
+    monkeypatch.setattr(core, "cmd_run", fake)
+    return seen
 
 
-# --------------------------------------------------------------------------------------------
-# REQUIRED 1 — the model flags reach cmd_run
-# --------------------------------------------------------------------------------------------
+def run_argv(root, *extra):
+    return ["--framework-root", str(root), "run", "--build", "b1", "--thread", "t", *extra]
 
 
-def test_run_dispatch_forwards_all_three_model_flags(spies, root):
-    rc = main(
-        [
-            "run", "--build", NAME, "--framework-root", str(root), "--thread", "t-1",
-            "--phase1-model", "claude-haiku-5-5",
-            "--phase1-model-map", "maps/routing.json",
-            "--model", "claude-opus-5-5",
-        ]
-    )
-    assert rc == 0
-    assert spies["cmd_run"].calls == [
-        (
-            (NAME, "t-1", root),
-            {
-                "phase1_model": "claude-haiku-5-5",
-                "phase1_model_map": "maps/routing.json",
-                "model": "claude-opus-5-5",
-                "effort": None,
-                "phase1_effort": None,
-            },
-        )
-    ]
+# ---- 1 ----------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "flag,key",
-    [
-        ("--phase1-model", "phase1_model"),
-        ("--phase1-model-map", "phase1_model_map"),
-        ("--model", "model"),
-    ],
-)
-def test_run_dispatch_forwards_one_model_flag_and_none_for_the_rest(spies, root, flag, key):
-    main(["run", "--build", NAME, "--framework-root", str(root), flag, "given-value"])
-    (args, kwargs), = spies["cmd_run"].calls
-    assert args == (NAME, None, root)
-    expected = {"phase1_model": None, "phase1_model_map": None, "model": None}
-    expected[key] = "given-value"
-    assert {k: kwargs[k] for k in expected} == expected
+def test_1_the_phase1_and_model_flags_reach_cmd_run(root, seen_run):
+    assert cli.main(run_argv(root, "--phase1-model", "p1", "--phase1-model-map", "/m.json", "--model", "mm")) == 0
+    call = seen_run[0]
+    assert call["phase1_model"] == "p1"
+    assert call["phase1_model_map"] == "/m.json"
+    assert call["model"] == "mm"
+    assert call["name"] == "b1" and call["thread"] == "t" and call["root"] == root
 
 
-# --------------------------------------------------------------------------------------------
-# REQUIRED 2, 3 — the effort flags
-# --------------------------------------------------------------------------------------------
+def test_1_a_flag_not_given_reaches_cmd_run_as_none(root, seen_run):
+    cli.main(run_argv(root))
+    call = seen_run[0]
+    for key in ("phase1_model", "phase1_model_map", "model", "effort", "phase1_effort"):
+        assert call[key] is None
 
 
-def test_run_dispatch_forwards_both_effort_flags(spies, root):
-    main(
-        [
-            "run", "--build", NAME, "--framework-root", str(root),
-            "--effort", "high", "--phase1-effort", "medium",
-        ]
-    )
-    (args, kwargs), = spies["cmd_run"].calls
-    assert kwargs["effort"] == "high"
-    assert kwargs["phase1_effort"] == "medium"
+@pytest.mark.parametrize("flag, key", [
+    ("--phase1-model", "phase1_model"),
+    ("--phase1-model-map", "phase1_model_map"),
+    ("--model", "model"),
+])
+def test_1_each_flag_alone_reaches_only_its_own_parameter(root, seen_run, flag, key):
+    cli.main(run_argv(root, flag, "v"))
+    call = seen_run[0]
+    for other in ("phase1_model", "phase1_model_map", "model"):
+        assert call[other] == ("v" if other == key else None)
+
+
+# ---- 2 ----------------------------------------------------------------------------------------
+
+
+def test_2_both_effort_flags_reach_cmd_run(root, seen_run):
+    cli.main(run_argv(root, "--effort", "high", "--phase1-effort", "medium"))
+    assert seen_run[0]["effort"] == "high" and seen_run[0]["phase1_effort"] == "medium"
+
+
+# ---- 3 ----------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("flag", ["--effort", "--phase1-effort"])
-def test_run_refuses_an_unknown_effort(spies, root, flag):
-    with pytest.raises(SystemExit):
-        main(["run", "--build", NAME, "--framework-root", str(root), flag, "extreme"])
-    assert spies["cmd_run"].calls == []
+def test_3_an_invalid_effort_is_a_parse_error(root, flag):
+    with pytest.raises(SystemExit) as info:
+        cli.parse_arguments(run_argv(root, flag, "extreme"))
+    assert info.value.code == 2
 
 
-# --------------------------------------------------------------------------------------------
-# init and plan dispatch
-# --------------------------------------------------------------------------------------------
-
-
-def test_init_dispatch_forwards_name_root_source_and_template(spies, root):
-    rc = main(
-        ["init", "new-build", "--framework-root", str(root), "--source", "src", "--template", "t"]
-    )
-    assert rc == 0
-    assert spies["cmd_init"].calls == [
-        (("new-build", root), {"source": "src", "template": "t", "scope": None})
-    ]
-
-
-def test_init_dispatch_defaults_source_and_template_to_none(spies, root):
-    main(["init", "new-build", "--framework-root", str(root)])
-    assert spies["cmd_init"].calls == [
-        (("new-build", root), {"source": None, "template": None, "scope": None})
-    ]
-
-
-def test_plan_dispatch_forwards_directive_build_and_root(spies, root):
-    spies["cmd_plan"].value = 6
-    assert main(["plan", "--directive", "d.md", "--build", NAME, "--framework-root", str(root)]) == 6
-    assert spies["cmd_plan"].calls == [((["d.md"], NAME, root), {})]
-
-
-def test_plan_without_build_exits_two_before_dispatch(spies, root, capsys):
-    assert main(["plan", "--directive", "d.md", "--framework-root", str(root)]) == 2
-    assert "--build <name> is required" in capsys.readouterr().err
-    assert spies["cmd_plan"].calls == []
-
-
-def test_plan_without_directive_is_a_usage_error(spies, root):
-    with pytest.raises(SystemExit):
-        main(["plan", "--build", NAME, "--framework-root", str(root)])
-    assert spies["cmd_plan"].calls == []
-
-
-def test_dispatch_root_from_the_environment(spies, root, monkeypatch):
-    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(root))
-    main(["run", "--build", NAME, "--thread", "t-1"])
-    assert spies["cmd_run"].calls[0][0] == (NAME, "t-1", root)
-
-
-# --------------------------------------------------------------------------------------------
-# Errors through main
-# --------------------------------------------------------------------------------------------
-
-
-def test_run_with_no_thread_exits_two_through_main(root, monkeypatch, capsys):
-    def refuse_flag(*args):
-        raise AssertionError("preflight reached")
-
-    monkeypatch.setattr(workflows, "preflight_flag", refuse_flag)
-    assert main(["run", "--build", NAME, "--framework-root", str(root)]) == 2
-    assert capsys.readouterr().err.startswith("error: no thread")
-
-
-def test_run_framework_unavailable_exits_three_through_main(root, monkeypatch, capsys):
-    from delta_console.framework import FrameworkUnavailable
-
-    def unavailable(*args):
-        raise FrameworkUnavailable("factory script not found: foreman.py")
-
-    monkeypatch.setattr(workflows, "preflight_flag", unavailable)
-    assert main(["run", "--build", NAME, "--framework-root", str(root), "--thread", "t"]) == 3
-    assert "error: factory script not found" in capsys.readouterr().err
-
-
-# --------------------------------------------------------------------------------------------
-# REQUIRED 7 — Core's tests see Core's registrations alone
-# --------------------------------------------------------------------------------------------
+# ---- 4 ----------------------------------------------------------------------------------------
 
 
 @pytest.fixture
-def hook_setting_module(tmp_path, monkeypatch):
-    """A command module, present in the commands package, whose `register` sets the hook."""
-    extra = tmp_path / "extra-commands"
-    extra.mkdir()
-    (extra / f"{PROBE_MODULE}.py").write_text(
-        "from delta_console import workflows\n\n\n"
-        "def register(registry):\n"
-        "    workflows.NEXT_REPORT = lambda root, project: ['set-by-a-later-module']\n"
-    )
-    monkeypatch.setattr(commands, "__path__", [*commands.__path__, str(extra)])
-    yield
-    sys.modules.pop(f"delta_console.commands.{PROBE_MODULE}", None)
+def foreman(monkeypatch):
+    captured = {"args": None, "events": []}
 
+    def preflight_flag(root, key):
+        return "--build"
 
-@pytest.fixture
-def plan_stubs(monkeypatch):
-    monkeypatch.setattr(workflows, "preflight_flag", lambda root, key: "--build")
-
-    async def run_script(root, key, script_args, on_line):
-        on_line("Thread: probe-thread")
+    async def run_script(root, key, args, on_line):
+        captured["args"] = list(args)
         return 0
 
+    monkeypatch.setattr(workflows, "preflight_flag", preflight_flag)
     monkeypatch.setattr(workflows, "run_script", run_script)
-    # The target's git (§4.5) is stubbed: this module reaches no subprocess.
-    monkeypatch.setattr(workflows, "ensure_on_main_clean", lambda project_dir: None)
-    monkeypatch.setattr(workflows, "create_delta_branch", lambda project_dir, project: "delta/x")
-    monkeypatch.setattr(workflows, "planned_source", lambda root, project_dir, directive: None)
-    # M9's scope check (tested in `test_scope.py`) finds no seed commit in these builds.
-    monkeypatch.setitem(workflows.cmd_plan.__kwdefaults__, "scope", lambda project_dir, planned: None)
-    monkeypatch.setattr(
-        workflows,
-        "_git",
-        lambda project_dir, args: subprocess.CompletedProcess(args, 0, stdout="", stderr=""),
-    )
+    return captured
 
 
-def test_plan_through_main_prints_the_fixed_next_with_a_hook_module_present(
-    root, hook_setting_module, plan_stubs, capsys
-):
-    assert main(["plan", "--directive", "d.md", "--build", NAME, "--framework-root", str(root)]) == 0
+async def test_4_cmd_run_forwards_both_effort_flags_when_set(foreman, root):
+    await workflows.cmd_run("b1", "t", root, effort="high", phase1_effort="low", model="m")
+    args = foreman["args"]
+    assert args == ["--thread", "t", "--build", "b1", "--model", "m", "--effort", "high", "--phase1-effort", "low"]
+
+
+async def test_4_cmd_run_forwards_neither_effort_flag_when_absent(foreman, root):
+    await workflows.cmd_run("b1", "t", root)
+    assert "--effort" not in foreman["args"] and "--phase1-effort" not in foreman["args"]
+    assert "--model" not in foreman["args"]
+
+
+async def test_4_one_effort_flag_alone(foreman, root):
+    await workflows.cmd_run("b1", "t", root, phase1_effort="max")
+    assert foreman["args"][-2:] == ["--phase1-effort", "max"]
+    assert "--effort" not in foreman["args"]
+
+
+# ---- 5 ----------------------------------------------------------------------------------------
+
+
+async def test_5_framework_unavailable_propagates_before_compose_up_and_foreman(monkeypatch, root):
+    from delta_console.framework import FrameworkUnavailable
+
+    def broken(root, key):
+        raise FrameworkUnavailable("poetry not found on PATH")
+
+    monkeypatch.setattr(workflows, "preflight_flag", broken)
+    (root / "data" / "b1" / "docker-compose.yml").write_text("services: {}\n")
+    # compose_up and run_script are the autouse raisers: reaching either fails with AssertionError.
+    with pytest.raises(FrameworkUnavailable):
+        await workflows.cmd_run("b1", "t", root)
+
+
+def test_5_through_main_it_is_exit_3(monkeypatch, root, capsys):
+    from delta_console.framework import FrameworkUnavailable
+
+    def broken(root, key):
+        raise FrameworkUnavailable("poetry not found on PATH")
+
+    monkeypatch.setattr(workflows, "preflight_flag", broken)
+    assert cli.main(run_argv(root)) == 3
+    assert "poetry not found on PATH" in capsys.readouterr().err
+
+
+# ---- 6 ----------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def stubbed(monkeypatch):
+    state = {"code": 0}
+
+    def preflight_flag(root, key):
+        return "--build"
+
+    async def run_script(root, key, args, on_line):
+        if key == "plan":
+            (root / "data" / "b1" / "planned.txt").write_text("x")
+        return state["code"]
+
+    monkeypatch.setattr(workflows, "preflight_flag", preflight_flag)
+    monkeypatch.setattr(workflows, "run_script", run_script)
+    return state
+
+
+def reporter(monkeypatch):
+    calls = []
+
+    def report(framework_root, project):
+        calls.append((framework_root, project))
+        return ["report line one", "report line two"]
+
+    monkeypatch.setattr(workflows, "NEXT_REPORT", report)
+    return calls
+
+
+def test_6_plan_prints_the_reporters_lines_in_place_of_the_fixed_next_command(monkeypatch, stubbed, root, capsys):
+    calls = reporter(monkeypatch)
+    assert cli.main(["--framework-root", str(root), "plan", "--directive", "d.md", "--build", "b1"]) == 0
     out = capsys.readouterr().out
-    assert out.endswith(f"Next: deltactl run --build {NAME}\n")
-    assert "set-by-a-later-module" not in out
-    assert workflows.NEXT_REPORT is None
+    assert out.splitlines()[-2:] == ["report line one", "report line two"]
+    assert "Next: deltactl run" not in out
+    assert calls == [(root, "b1")]
 
 
-def test_unrestricted_discovery_would_register_the_hook_module(hook_setting_module):
-    """The probe is live: the real discovery registers it and it sets the hook."""
-    parser, registry = cli.build_parser()
-    assert PROBE_MODULE in _REAL_DISCOVER(registry)
-    assert workflows.NEXT_REPORT is not None
-    assert workflows.NEXT_REPORT(Path("/x"), NAME) == ["set-by-a-later-module"]
+def test_6_plan_with_no_reporter_prints_the_fixed_next_command(stubbed, root, capsys):
+    cli.main(["--framework-root", str(root), "plan", "--directive", "d.md", "--build", "b1"])
+    assert capsys.readouterr().out.splitlines()[-1] == "Next: deltactl run --build b1"
 
 
-def test_core_registers_init_plan_and_run(root):
+def test_6_a_failed_plan_prints_no_next_step(monkeypatch, stubbed, root, capsys):
+    stubbed["code"] = 1
+    calls = reporter(monkeypatch)
+    cli.main(["--framework-root", str(root), "plan", "--directive", "d.md", "--build", "b1"])
+    out = capsys.readouterr().out
+    assert "Next:" not in out and "report line" not in out and calls == []
+
+
+@pytest.mark.parametrize("code, printed", [(0, True), (2, True), (1, False)])
+def test_6_run_prints_the_report_after_exit_0_and_2_and_not_1(monkeypatch, stubbed, root, capsys, code, printed):
+    stubbed["code"] = code
+    reporter(monkeypatch)
+    assert cli.main(run_argv(root)) == code
+    out = capsys.readouterr().out
+    assert ("report line one" in out) is printed
+
+
+def test_6_run_with_no_reporter_prints_no_report(stubbed, root, capsys):
+    assert cli.main(run_argv(root)) == 0
+    assert "Next:" not in capsys.readouterr().out
+
+
+def test_6_print_next_is_a_no_op_without_a_reporter(capsys):
+    workflows.print_next(workflows.Path("/x-root"), "b1")
+    assert capsys.readouterr().out == ""
+
+
+# ---- 7 ----------------------------------------------------------------------------------------
+
+
+def test_7_core_registers_its_three_commands_alone():
     parser, registry = cli.build_parser()
     core.register(registry)
     assert {"init", "plan", "run"} <= set(registry.names())
 
 
-# --------------------------------------------------------------------------------------------
-# §4.5 — the revised parsers and the abort/finish dispatch
-# --------------------------------------------------------------------------------------------
+def test_7_a_test_set_hook_survives_parsing(monkeypatch):
+    def mine(framework_root, project):
+        return ["mine"]
+
+    monkeypatch.setattr(workflows, "NEXT_REPORT", mine)
+    cli.parse_arguments(["plan", "--directive", "d.md", "--build", "b1"])
+    assert workflows.NEXT_REPORT is mine
 
 
-def test_core_registers_abort_and_finish(root):
+def test_7_the_real_discovery_registers_core(monkeypatch):
+    monkeypatch.undo()  # the autouse stubbing off: the real discovery
     parser, registry = cli.build_parser()
-    core.register(registry)
-    assert {"abort", "finish"} <= set(registry.names())
+    names = cli.discover_commands(registry)
+    assert "core" in names
+    assert {"init", "plan", "run"} <= set(registry.names())
 
 
-def test_plan_dispatch_forwards_every_directive_in_order(spies, root):
-    main(
-        ["plan", "--directive", "b.md", "a.md", "--build", NAME, "--framework-root", str(root)]
-    )
-    assert spies["cmd_plan"].calls == [((["b.md", "a.md"], NAME, root), {})]
+# ---- registration and dispatch ----------------------------------------------------------------
 
 
-def test_run_with_a_bare_build_flag_is_a_usage_error(spies, root):
-    with pytest.raises(SystemExit):
-        main(["run", "--framework-root", str(root), "--build"])
-    assert spies["cmd_run"].calls == []
+def test_init_dispatch_threads_name_source_and_template(monkeypatch, root):
+    seen = []
+
+    async def fake(name, framework_root, *, source=None, template=None, scope=None):
+        seen.append((name, framework_root, source, template))
+        return 0
+
+    monkeypatch.setattr(core, "cmd_init", fake)
+    assert cli.main(["--framework-root", str(root), "init", "n1", "--source", "/s-x", "--template", "t"]) == 0
+    assert cli.main(["--framework-root", str(root), "init", "n2"]) == 0
+    assert seen == [("n1", root, "/s-x", "t"), ("n2", root, None, None)]
 
 
-def test_run_dispatch_without_build_forwards_none(spies, root):
-    assert main(["run", "--framework-root", str(root)]) == 0
-    assert spies["cmd_run"].calls[0][0] == (None, None, root)
+def test_plan_dispatch_threads_directive_and_build(monkeypatch, root):
+    seen = []
+
+    async def fake(directives, name, framework_root):
+        seen.append((directives, name, framework_root))
+        return 0
+
+    monkeypatch.setattr(core, "cmd_plan", fake)
+    assert cli.main(["--framework-root", str(root), "plan", "--directive", "d.md", "--build", "b1"]) == 0
+    assert cli.main(
+        ["--framework-root", str(root), "plan", "--directive", "d.md", "e.md", "--build", "b1"]
+    ) == 0
+    assert seen == [(["d.md"], "b1", root), (["d.md", "e.md"], "b1", root)]
 
 
-def test_abort_dispatch_prints_the_pinned_branch(root, monkeypatch, capsys):
-    calls = []
-
-    def abort(project_dir):
-        calls.append(project_dir)
-        return "delta/20260101-000000-b1"
-
-    monkeypatch.setattr(core, "abort_to_main", abort)
-    assert main(["abort", "--build", NAME, "--framework-root", str(root)]) == 0
-    assert calls == [root / "data" / NAME]
-    assert "aborted delta/20260101-000000-b1 — WIP pinned (if any); now on main" in (
-        capsys.readouterr().out
-    )
+def test_the_framework_root_flag_is_accepted_after_the_command(monkeypatch, root, seen_run):
+    assert cli.main(["run", "--build", "b1", "--thread", "t", "--framework-root", str(root)]) == 0
+    assert seen_run[0]["root"] == root
 
 
-def test_finish_dispatch_merges_the_checked_branch(root, monkeypatch, capsys):
-    calls = []
+def test_core_py_registers_no_second_framework_root():
+    from pathlib import Path
 
-    def require(project_dir, command):
-        calls.append(("require", project_dir, command))
-        return "delta/20260101-000000-b1"
-
-    def merge(project_dir, branch):
-        calls.append(("merge", project_dir, branch))
-
-    monkeypatch.setattr(core, "require_delta_branch", require)
-    monkeypatch.setattr(core, "merge_to_main", merge)
-    assert main(["finish", "--build", NAME, "--framework-root", str(root)]) == 0
-    target = root / "data" / NAME
-    assert calls == [
-        ("require", target, "finish"),
-        ("merge", target, "delta/20260101-000000-b1"),
-    ]
-    assert "delta/20260101-000000-b1" in capsys.readouterr().out
+    assert "_add_framework_root" not in Path(core.__file__).read_text()
 
 
-# --------------------------------------------------------------------------------------------
-# §4.1 over every Core command — each handler replaced (M7)
-# --------------------------------------------------------------------------------------------
+# ---- §4.1 carried cases over every Core command ------------------------------------------------
 
-# Each leaf's argv with what it needs to parse, and the dispatcher main hands it to.
-CORE_LEAVES = {
-    "init": (["init", "new-build"], "_cmd_init"),
+# (handler attribute, argv words before the build, how the build is given, takes --build)
+_BUILD_COMMANDS = {
     "plan": (["plan", "--directive", "d"], "_cmd_plan"),
     "run": (["run"], "_cmd_run"),
-    "follow": (["follow", NAME], "_cmd_follow"),
     "abort": (["abort"], "_cmd_abort"),
     "finish": (["finish"], "_cmd_finish"),
     "gate run": (["gate", "run"], "_cmd_gate_run"),
     "gate status": (["gate", "status"], "_cmd_gate_status"),
     "gate preflight": (["gate", "preflight"], "_cmd_gate_preflight"),
     "gate cleanup": (["gate", "cleanup"], "_cmd_gate_cleanup"),
-    "reap": (["reap"], "_cmd_reap"),
 }
-BUILD_FLAG_LEAVES = [
-    "plan", "run", "abort", "finish", "gate run", "gate status", "gate preflight", "gate cleanup",
-]
-BUILD_LEAVES = [*BUILD_FLAG_LEAVES, "follow"]
 
 
 @pytest.fixture
-def dispatched(monkeypatch):
-    """Every Core dispatcher replaced by a recorder of the namespace `main` hands it."""
-    calls: dict[str, list] = {}
-    for _, dispatcher in CORE_LEAVES.values():
-        calls[dispatcher] = []
+def recorded(monkeypatch):
+    """Every Core handler replaced by one that records its namespace and returns 0."""
+    seen = []
 
-        def record(args, _name=dispatcher):
-            calls[_name].append(args)
-            return 0
+    def recorder(args):
+        seen.append(args)
+        return 0
 
-        monkeypatch.setattr(core, dispatcher, record)
-    return calls
-
-
-def _with_build(leaf: str, build: str) -> list[str]:
-    argv, _ = CORE_LEAVES[leaf]
-    if leaf == "follow":
-        return ["follow", build]
-    return [*argv, "--build", build]
+    for name in [attr for _, attr in _BUILD_COMMANDS.values()] + ["_cmd_follow", "_cmd_init", "_cmd_reap"]:
+        monkeypatch.setattr(core, name, recorder)
+    return seen
 
 
-def test_the_sweep_names_core_leaves_that_are_registered():
+@pytest.mark.parametrize("command", sorted(_BUILD_COMMANDS))
+def test_carried_build_path_2_the_cwd_relative_form_is_resolved_by_main(root, recorded, monkeypatch, command):
+    monkeypatch.chdir(root)
+    words, _ = _BUILD_COMMANDS[command]
+    assert cli.main(["--framework-root", str(root), *words, "--build", "data/b1"]) == 0
+    assert [a.build for a in recorded] == ["b1"]
+
+
+def test_carried_build_path_2_follows_positional_is_resolved_by_main(root, recorded, monkeypatch):
+    monkeypatch.chdir(root)
+    assert cli.main(["--framework-root", str(root), "follow", "data/b1"]) == 0
+    assert [a.build for a in recorded] == ["b1"]
+
+
+def _leaf_parser(words):
     parser, registry = cli.build_parser()
     core.register(registry)
-    leaves = set(registry.names()) - {"gate"}
-    leaves |= {f"gate {n}" for n in registry.group("gate").names()}
-    assert set(CORE_LEAVES) <= leaves
+    current = parser
+    for word in words:
+        sub = next(a for a in current._actions if isinstance(a, argparse._SubParsersAction))
+        current = sub.choices[word]
+    return current
 
 
-@pytest.mark.parametrize("leaf", sorted(CORE_LEAVES))
-def test_subcommand_flag_top_level_value_survives_on_every_core_leaf(dispatched, leaf):
-    argv, dispatcher = CORE_LEAVES[leaf]
-    extra = ["--build", NAME] if leaf in BUILD_FLAG_LEAVES else []
-    assert main(["--framework-root", "/top-root-value", *argv, *extra]) == 0
-    (args,) = dispatched[dispatcher]
-    assert args.framework_root == "/top-root-value"
+@pytest.mark.parametrize("command", sorted(_BUILD_COMMANDS))
+def test_carried_build_path_5_the_retired_project_flag_is_refused(root, recorded, capsys, command):
+    words, _ = _BUILD_COMMANDS[command]
+    code = cli.main(["--framework-root", str(root), *words, "--project", "b1"])
+    assert code == 2
+    assert "did you mean --build b1?" in capsys.readouterr().err
+    assert recorded == []
+    assert "--project" not in _leaf_parser(command.split()).format_help()
 
 
-@pytest.mark.parametrize("leaf", sorted(CORE_LEAVES))
-def test_subcommand_flag_subcommand_value_wins_on_every_core_leaf(dispatched, leaf):
-    argv, dispatcher = CORE_LEAVES[leaf]
-    extra = ["--build", NAME] if leaf in BUILD_FLAG_LEAVES else []
-    assert main(
-        ["--framework-root", "/top-root-value", *argv, *extra, "--framework-root", "/sub-root-value"]
-    ) == 0
-    (args,) = dispatched[dispatcher]
-    assert args.framework_root == "/sub-root-value"
+def test_carried_build_path_5_covers_a_required_and_an_optional_build_leaf():
+    required = {c for c in _BUILD_COMMANDS if _leaf_parser(c.split()).get_default("build_required")}
+    assert "run" not in required and {"plan", "abort", "finish", "gate run"} <= required
 
 
-@pytest.mark.parametrize("leaf", sorted(CORE_LEAVES))
-def test_subcommand_flag_given_only_after_the_subcommand_is_not_none(dispatched, leaf):
-    argv, dispatcher = CORE_LEAVES[leaf]
-    extra = ["--build", NAME] if leaf in BUILD_FLAG_LEAVES else []
-    assert main([*argv, *extra, "--framework-root", "/sub-root-value"]) == 0
-    (args,) = dispatched[dispatcher]
-    assert args.framework_root == "/sub-root-value"
+_FLAG_LEAVES = {
+    "init": ["init", "n1"],
+    "plan": ["plan", "--directive", "d"],
+    "run": ["run"],
+    "follow": ["follow", "b1"],
+    "abort": ["abort"],
+    "finish": ["finish"],
+    "gate run": ["gate", "run"],
+    "gate status": ["gate", "status"],
+    "gate preflight": ["gate", "preflight"],
+    "gate cleanup": ["gate", "cleanup"],
+    "reap": ["reap"],
+}
 
 
-@pytest.mark.parametrize("leaf", BUILD_LEAVES)
-def test_cwd_relative_build_path_reaches_every_core_handler_as_its_name(
-    dispatched, root, monkeypatch, leaf
-):
-    monkeypatch.chdir(root)
-    _, dispatcher = CORE_LEAVES[leaf]
-    assert main([*_with_build(leaf, f"data/{NAME}"), "--framework-root", str(root)]) == 0
-    (args,) = dispatched[dispatcher]
-    assert args.build == NAME
+@pytest.mark.parametrize("leaf", sorted(_FLAG_LEAVES))
+def test_carried_subcommand_flag_1_top_level_survives_and_subcommand_wins(leaf):
+    words = _FLAG_LEAVES[leaf]
+    # the leaf's own words come first, the flag at any depth after them
+    top = cli.parse_arguments(["--framework-root", "/top-root-x", *words])
+    assert top.framework_root == "/top-root-x"
+    both = cli.parse_arguments(["--framework-root", "/top-root-x", *words, "--framework-root", "/sub-root-y"])
+    assert both.framework_root == "/sub-root-y"
+    only_sub = cli.parse_arguments([*words, "--framework-root", "/sub-root-y"])
+    assert only_sub.framework_root == "/sub-root-y"
 
 
-@pytest.mark.parametrize("leaf", BUILD_FLAG_LEAVES)
-def test_retired_project_on_every_core_build_leaf_exits_two_with_its_correction(
-    dispatched, root, capsys, leaf
-):
-    argv, dispatcher = CORE_LEAVES[leaf]
-    assert main([*argv, "--project", NAME, "--framework-root", str(root)]) == 2
-    assert f"did you mean --build {NAME}?" in capsys.readouterr().err
-    assert dispatched[dispatcher] == []
+def test_carried_subcommand_flag_1_names_every_core_leaf():
+    parser, registry = cli.build_parser()
+    core.register(registry)
+    names = {"init", "plan", "run", "follow", "abort", "finish", "reap"}
+    assert names <= set(registry.names()) and "gate" in registry.names()
+    assert set(registry.group("gate").names()) >= {"run", "status", "preflight", "cleanup"}
 
 
-@pytest.mark.parametrize("leaf", BUILD_FLAG_LEAVES)
-def test_retired_project_absent_from_every_core_build_leaf_help(dispatched, capsys, leaf):
-    argv, _ = CORE_LEAVES[leaf]
-    with pytest.raises(SystemExit):
-        main([*argv, "--help"])
-    out = capsys.readouterr().out
-    assert "--build" in out
-    assert "--project" not in out
+# ---- reap registration -------------------------------------------------------------------------
 
 
-# --------------------------------------------------------------------------------------------
-# Mode 2 port (console-54-1): CO-3w39; the rename's no-thread line
-# --------------------------------------------------------------------------------------------
-
-
-def test_plan_requires_at_least_one_directive(capsys):
-    with pytest.raises(SystemExit) as exc:
-        cli.parse_arguments(["plan", "--directive", "--build", "b1"])
-    assert exc.value.code == 2
-    assert "--directive" in capsys.readouterr().err
-
-
-def test_run_with_no_thread_names_deltactl_plan_by_value(root, monkeypatch, capsys):
-    monkeypatch.setattr(workflows, "preflight_flag", lambda *args: "--build")
-    assert main(["run", "--build", NAME, "--framework-root", str(root)]) == 2
-    assert capsys.readouterr().err == "error: no thread — run `deltactl plan` first or pass --thread\n"
+def test_reap_is_registered_with_a_yes_flag_and_no_second_framework_root():
+    args = cli.parse_arguments(["reap", "--yes"])
+    assert args.yes is True
+    assert cli.parse_arguments(["reap"]).yes is False

@@ -1,14 +1,11 @@
-"""The dangling-citation report (DeltaConsolePromote §4.5).
+"""The dangling-citation report: Markdown citations that point at nothing the tree tracks.
 
-Report-only and `rich`-free. A tree's tracked Markdown is scanned for citations of files the tree
-does not track: a cited path (`path`), a bare file name (`name`) and a Markdown link (`link`), each
-checked against the TRACKED files, never the disk. Memory wikilinks (`memory`) are listed always:
-memory is per-machine and never resolves in a tree. Placeholders and a build's run state, the
-gate's run records included, are never reported. File reads and `tracked_paths` are the only I/O.
+Pure and `rich`-free; report-only (never a gate). File reads and `tracked_paths` are its only I/O.
+A citation is a cited path (`path`), a bare file name (`name`), a Markdown link (`link`) or a
+machine-local memory wikilink (`memory`).
 """
 
-from __future__ import annotations
-
+import bisect
 import posixpath
 import re
 from dataclasses import dataclass, field
@@ -37,6 +34,7 @@ _RUN_STATE_NAME_RE = re.compile(
 _GATE_RUNS_DIR = ".ai/reports/gate_runs/"
 _URL_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 
+_KINDS = frozenset({"path", "name", "link", "memory"})
 _DANGLING_KINDS = ("path", "name", "link")
 
 
@@ -44,14 +42,18 @@ _DANGLING_KINDS = ("path", "name", "link")
 class Reference:
     source_file: str
     lineno: int
-    kind: str  # "path", "name", "link" or "memory"
+    kind: str
     target: str
+
+    def __post_init__(self) -> None:
+        if self.kind not in _KINDS:
+            raise ValueError(f"kind must be one of {sorted(_KINDS)}, got {self.kind!r}")
 
 
 @dataclass
 class ReferenceReport:
     tree_root: Path
-    references: list[Reference] = field(default_factory=list)
+    references: list = field(default_factory=list)
     scanned: int = 0
 
     def of_kind(self, *kinds: str) -> list[Reference]:
@@ -60,93 +62,103 @@ class ReferenceReport:
     def summary(self) -> str:
         dangling = self.of_kind(*_DANGLING_KINDS)
         memory = self.of_kind("memory")
-        targets = len({(ref.kind, ref.target) for ref in dangling})
-        files = len({ref.source_file for ref in dangling})
-        memory_files = len({ref.source_file for ref in memory})
+        targets = {(ref.kind, ref.target) for ref in dangling}
+        files = {ref.source_file for ref in dangling}
+        memory_files = {ref.source_file for ref in memory}
         return (
-            f"{len(dangling)} dangling citation(s) to {targets} target(s) in {files} file(s); "
-            f"{len(memory)} memory link(s) in {memory_files} file(s)"
+            f"{len(dangling)} dangling citation(s) to {len(targets)} target(s) in {len(files)} file(s); "
+            f"{len(memory)} memory link(s) in {len(memory_files)} file(s)"
         )
 
 
-# --------------------------------------------------------------------------------------------
-# Classification
-# --------------------------------------------------------------------------------------------
+# What `scan_text` derives from the tracked set (tails of paths, directory prefixes), computed once per
+# set: a scan calls `scan_text` once per file with the same set.
+_index_cache: dict[str, tuple] = {}
 
 
-def _path_dangles(target: str, tracked: set[str]) -> bool:
-    if _PLACEHOLDER_RE.search(target) or is_build_run_state(target):
-        return False
-    if target.startswith(_GATE_RUNS_DIR):
-        return False
-    if target in tracked:
-        return False
-    tail = "/" + target
-    return not any(path.endswith(tail) for path in tracked)
-
-
-def _name_dangles(target: str, basenames: set[str]) -> bool:
-    if _PLACEHOLDER_RE.search(target) or _RUN_STATE_NAME_RE.fullmatch(target):
-        return False
-    return target not in basenames
-
-
-def _link_dangling_target(source_file: str, raw: str, tracked: set[str]) -> str | None:
-    """The resolved path of a dangling link, or None when the link is skipped or held."""
-    target = raw.split("#", 1)[0]
-    if not target or _URL_SCHEME_RE.match(target):
-        return None
-    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(source_file), target))
-    if resolved == ".":
-        return None
-    if resolved in tracked:
-        return None
-    prefix = resolved + "/"
-    if any(path.startswith(prefix) for path in tracked):
-        return None
-    return resolved
+def _index(tracked: set[str]) -> tuple[set[str], set[str]]:
+    cached = _index_cache.get("entry")
+    if cached is not None:
+        source, size, tails, dirs = cached
+        if source is tracked and size == len(tracked):
+            return tails, dirs
+    tails: set[str] = set()
+    dirs: set[str] = set()
+    for path in tracked:
+        parts = path.split("/")
+        for i in range(1, len(parts)):
+            tails.add("/".join(parts[i:]))
+            dirs.add("/".join(parts[:i]))
+    _index_cache["entry"] = (tracked, len(tracked), tails, dirs)
+    return tails, dirs
 
 
 def scan_text(
     source_file: str, text: str, tracked: set[str], basenames: set[str]
 ) -> list[Reference]:
-    """Every dangling citation and every memory link in `text`, in file order, 1-based lines."""
-    found: list[tuple[int, str, str]] = []
+    """The citations in `text` that dangle against `tracked` (and every memory wikilink), in file order."""
+    tails, dirs = _index(tracked)
+    newlines = [i for i, ch in enumerate(text) if ch == "\n"]
+    found: list[tuple[int, Reference]] = []
+
+    def add(offset: int, kind: str, target: str) -> None:
+        lineno = bisect.bisect_left(newlines, offset) + 1
+        found.append((offset, Reference(source_file, lineno, kind, target)))
+
     for match in _PATH_RE.finditer(text):
-        target = match.group(1)
-        if _path_dangles(target, tracked):
-            found.append((match.start(1), "path", target))
+        path = match.group(1)
+        if path in tracked or path in tails:
+            continue
+        if _PLACEHOLDER_RE.search(path):
+            continue
+        if is_build_run_state(path) or path.startswith(_GATE_RUNS_DIR):
+            continue
+        add(match.start(1), "path", path)
+
     for match in _NAME_RE.finditer(text):
-        target = match.group(1)
-        if _name_dangles(target, basenames):
-            found.append((match.start(1), "name", target))
+        name = match.group(1)
+        if name in basenames:
+            continue
+        if _PLACEHOLDER_RE.search(name) or _RUN_STATE_NAME_RE.fullmatch(name):
+            continue
+        add(match.start(1), "name", name)
+
+    source_dir = posixpath.dirname(source_file)
     for match in _LINK_RE.finditer(text):
-        resolved = _link_dangling_target(source_file, match.group(1), tracked)
-        if resolved is not None:
-            found.append((match.start(1), "link", resolved))
+        raw = match.group(1)
+        if _URL_SCHEME_RE.match(raw):
+            continue
+        target = raw.split("#", 1)[0]
+        if not target:
+            continue
+        resolved = posixpath.normpath(posixpath.join(source_dir, target))
+        if resolved == ".":
+            continue
+        if resolved in tracked or resolved in dirs:
+            continue
+        add(match.start(1), "link", resolved)
+
     for match in _WIKILINK_RE.finditer(text):
-        found.append((match.start(1), "memory", match.group(1)))
+        add(match.start(), "memory", match.group(1))
+
     found.sort(key=lambda item: item[0])
-    return [
-        Reference(source_file, text.count("\n", 0, offset) + 1, kind, target)
-        for offset, kind, target in found
-    ]
+    return [ref for _, ref in found]
 
 
 def find_dangling(tree_root: Path) -> ReferenceReport:
-    """Scan every tracked `.md` of `tree_root` present on disk against its tracked files."""
+    """Scan every tracked `.md` file on disk. Raises what `tracked_paths` raises (no `.git`, a git failure)."""
     root = Path(tree_root)
     paths = tracked_paths(root)
     tracked = set(paths)
     basenames = {posixpath.basename(path) for path in paths}
-    report = ReferenceReport(root)
+    report = ReferenceReport(tree_root=root)
     for rel in paths:
         if not rel.endswith(_SCANNED_SUFFIX):
             continue
         file = root / rel
         if not file.is_file():
             continue
-        text = file.read_text(encoding="utf-8", errors="replace")
+        text = file.read_bytes().decode("utf-8", errors="replace")
         report.scanned += 1
         report.references.extend(scan_text(rel, text, tracked, basenames))
     return report

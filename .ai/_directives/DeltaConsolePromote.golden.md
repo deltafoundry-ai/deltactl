@@ -74,7 +74,7 @@ functional gate, intentionally mapped to no milestone.)
    *Carry:* §7.1 [Verdict] 1; §7.1 [Tier 1 extraction] 1–2; §7.1 [Tier 1b extraction] 1–4
    *Carry:* §7.1 [Tier 1b through] 1; §7.1 [Tier 2] 1; §7.1 [Prose] 1–3
    *Carry:* §7.1 [Detector] 1–5; §7.1 [Commands] 1–4; §7.1 [The build's prose root] 1–2
-   *Carry:* §7.1 [Flat layout] 1–4; §7.1 [Literal rendering] 1
+   *Carry:* §7.1 [Flat layout] 1–4; §7.1 [Literal rendering] 1, 7
    *Carry:* §8.2 1
    `@produces: DeltaConsole/promotion.detector` `@produces: DeltaConsole/promotion.tier1_constants` `@produces: DeltaConsole/promotion.tier1b_comparisons` `@produces: DeltaConsole/promotion.tier2_symbols` `@produces: DeltaConsole/promotion.suppression` `@produces: DeltaConsole/commands.promote_gaps` `@produces: DeltaConsole/commands.promote_check`
 
@@ -176,7 +176,7 @@ functional gate, intentionally mapped to no milestone.)
    parent's manifest), 8's with-parent shape, 10 (d) and (f), and 14's restart case (c) and carry case (e);
    this milestone builds every other case, 8's without-parent half included. Property 2 is a
    control.
-   *Carry:* §7.1 [Executor] 1–18
+   *Carry:* §7.1 [Executor] 1–20
    *Carry:* §7.1 [Literal rendering] 6
    *Carry:* §8.2 1
    `@produces: DeltaConsole/steps.runner` `@produces: DeltaConsole/promote_build.run_state` `@produces: DeltaConsole/promote_build.profile` `@produces: DeltaConsole/promote_build.subprocess` `@produces: DeltaConsole/promote_build.namespace_rename` `@produces: DeltaConsole/promote_build.namespace_verify` `@produces: DeltaConsole/promote_build.carve` `@produces: DeltaConsole/promote_build.wire` `@produces: DeltaConsole/promote_build.seal` `@produces: DeltaConsole/commands.promote_build`
@@ -206,11 +206,12 @@ functional gate, intentionally mapped to no milestone.)
 
    `load_manifest` accepts a `[satellite]` table and leaves it unread (DeltaConsoleRelease reads
    it); every other unknown top-level key still raises. `publish` is `true`, `false` or the string
-   `"plan"` (`PUBLISH_PLAN`), NEVER any other string.
+   `"plan"` (`PUBLISH_PLAN`), NEVER any other string; `docs` is a boolean, `true` ONLY on a
+   `source = "parent"`, `publish = true` rule.
 
    Tests (one test per case, every fixture by value), each named by the builder: every item
    below.
-   *Carry:* §7.1 [Manifest] 1–10
+   *Carry:* §7.1 [Manifest] 1–12
    *Carry:* §7.1 [Literal rendering] 2
    *Carry:* §8.2 1
    `@produces: DeltaConsole/assets.manifest` `@produces: DeltaConsole/assets.matcher` `@produces: DeltaConsole/assets.default_deny` `@produces: DeltaConsole/commands.promote_assets`

@@ -1,14 +1,10 @@
-"""`deltactl follow`: a $0, read-only live view of a build (DeltaConsoleCore §4.4).
+"""`deltactl follow`: a $0, read-only live view of a build's `.claude/` event logs.
 
-It merges the two files the factory already writes to a build's `.claude/`: the foreman's
-lifecycle log `{thread}.jsonl` (`MILESTONE_START` / `MILESTONE_END`, payload flat beside
-`event_type`) and the cumulative `claude_code_events.jsonl` (`tool_use`, `tool_result`,
-`user_prompt_submit`, `stop`). A CLI event carries no milestone: it is attributed to the FIRST
-milestone window whose `[start, end]` contains its timestamp. Nothing here writes to disk, spawns a
-process or reaches the network.
+It merges the foreman lifecycle log `{thread}.jsonl` (flat `event_type` / `milestone_index` /
+`status` / `duration_seconds` records) with the cumulative `claude_code_events.jsonl` (`type`
+records that carry no milestone field). A CLI event belongs to a milestone only by the timestamp
+window it falls in. Nothing here writes to disk, imports factory code or asks a question.
 """
-
-from __future__ import annotations
 
 import asyncio
 import json
@@ -19,17 +15,8 @@ from pathlib import Path
 
 from rich.console import Console
 from rich.markup import escape
-from rich.table import Table
 
-CLI_EVENTS_NAME = "claude_code_events.jsonl"
-_START = "MILESTONE_START"
-_END = "MILESTONE_END"
-_PHASE_NAMES = {1: "Implement", 2: "Finalize", 3: "Architecture"}
-
-
-# --------------------------------------------------------------------------------------------
-# Data models
-# --------------------------------------------------------------------------------------------
+_CLI_EVENTS = "claude_code_events.jsonl"
 
 
 @dataclass
@@ -38,7 +25,7 @@ class MilestoneWindow:
     start: datetime
     end: datetime | None
     status: str
-    duration_s: float | None
+    duration_s: float | None = None
 
 
 @dataclass
@@ -61,42 +48,37 @@ class MilestoneRollup:
     phases: int
 
 
-# --------------------------------------------------------------------------------------------
-# Ingestion
-# --------------------------------------------------------------------------------------------
+# ---- sources and parsing -----------------------------------------------------------------------
 
 
 def resolve_event_sources(project_dir: Path, thread: str | None = None) -> tuple[Path, Path]:
-    """`(cli_events_path, lifecycle_path)` under `project_dir/.claude`."""
+    """`(cli_events_path, lifecycle_path)`; FileNotFoundError when `.claude/` or the log is absent."""
     claude_dir = Path(project_dir) / ".claude"
     if not claude_dir.is_dir():
         raise FileNotFoundError(f"no .claude/ directory under {project_dir}")
-    cli_events_path = claude_dir / CLI_EVENTS_NAME
+    cli_events = claude_dir / _CLI_EVENTS
     if thread is not None:
-        lifecycle_path = claude_dir / f"{thread}.jsonl"
-        if not lifecycle_path.is_file():
+        lifecycle = claude_dir / f"{thread}.jsonl"
+        if not lifecycle.is_file():
             raise FileNotFoundError(f"no lifecycle log {thread}.jsonl under {claude_dir}")
-        return cli_events_path, lifecycle_path
-    candidates = [
-        path
-        for path in claude_dir.glob("*.jsonl")
-        if path.name != CLI_EVENTS_NAME and path.is_file()
-    ]
+        return cli_events, lifecycle
+    candidates = [p for p in claude_dir.glob("*.jsonl") if p.name != _CLI_EVENTS and p.is_file()]
     if not candidates:
-        raise FileNotFoundError(f"no lifecycle log (*.jsonl) under {claude_dir}")
-    lifecycle_path = max(candidates, key=lambda path: (path.stat().st_mtime, path.name))
-    return cli_events_path, lifecycle_path
+        raise FileNotFoundError(f"no lifecycle log (*.jsonl besides {_CLI_EVENTS}) under {claude_dir}")
+    newest = max(candidates, key=lambda p: (p.stat().st_mtime, p.name))
+    return cli_events, newest
 
 
 def _read_jsonl(path: Path) -> list[dict]:
-    """Every JSON-object line of `path`; blank, malformed or partial lines are skipped."""
+    """Every well-formed JSON object line of `path`; blank and malformed lines are skipped."""
     try:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
+    except OSError:
         return []
     records: list[dict] = []
     for line in text.splitlines():
-        if not line.strip():
+        line = line.strip()
+        if not line:
             continue
         try:
             record = json.loads(line)
@@ -107,163 +89,179 @@ def _read_jsonl(path: Path) -> list[dict]:
     return records
 
 
-def _timestamp(record: dict) -> datetime | None:
-    """The record's `timestamp` as an aware datetime (naive read as UTC), else None."""
-    raw = record.get("timestamp")
-    if not isinstance(raw, str) or not raw:
+def _parse_ts(value) -> datetime | None:
+    """An aware datetime from a record's `timestamp`; None when absent or unreadable."""
+    if isinstance(value, bool) or value is None:
         return None
     try:
-        ts = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
+        if isinstance(value, (int, float)):
+            return datetime.fromtimestamp(value, tz=timezone.utc)
+        parsed = datetime.fromisoformat(str(value).strip())
+    except (ValueError, OverflowError, OSError):
         return None
-    return ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
-def _milestone_index(record: dict) -> int | None:
+def _index_of(record: dict) -> int | None:
+    """The flat `milestone_index` of a lifecycle record; a nested `payload` is never read."""
     value = record.get("milestone_index")
     if isinstance(value, bool) or not isinstance(value, int):
         return None
     return value
 
 
-def _duration(record: dict) -> float | None:
+def _duration_of(record: dict) -> float | None:
     value = record.get("duration_seconds")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value)
 
 
-# --------------------------------------------------------------------------------------------
-# Windows and attribution
-# --------------------------------------------------------------------------------------------
+def _lifecycle_records(lifecycle: list[dict]) -> list[tuple[datetime, dict]]:
+    """Timestamped START/END records with a flat index, in ascending timestamp order."""
+    found = []
+    for record in lifecycle:
+        if record.get("event_type") not in ("MILESTONE_START", "MILESTONE_END"):
+            continue
+        ts = _parse_ts(record.get("timestamp"))
+        if ts is None or _index_of(record) is None:
+            continue
+        found.append((ts, record))
+    found.sort(key=lambda pair: pair[0])
+    return found
+
+
+def _cli_records(cli_events: list[dict]) -> list[tuple[datetime, dict]]:
+    found = []
+    for record in cli_events:
+        ts = _parse_ts(record.get("timestamp"))
+        if ts is None:
+            continue
+        found.append((ts, record))
+    found.sort(key=lambda pair: pair[0])
+    return found
+
+
+# ---- windows and attribution -------------------------------------------------------------------
 
 
 def milestone_windows(lifecycle: list[dict]) -> list[MilestoneWindow]:
-    """One window per `MILESTONE_END` over its index's latest START, plus the final open one."""
-    windows: list[MilestoneWindow] = []
-    open_by_index: dict[int, MilestoneWindow] = {}
     last_start: dict[int, datetime] = {}
-    final_start: MilestoneWindow | None = None
-    for record in lifecycle:
-        ts = _timestamp(record)
-        index = _milestone_index(record)
-        if ts is None or index is None:
-            continue
-        event_type = record.get("event_type")
-        if event_type == _START:
-            window = MilestoneWindow(index=index, start=ts, end=None, status="", duration_s=None)
-            windows.append(window)
-            open_by_index[index] = window
+    still_open: set[int] = set()
+    windows: list[MilestoneWindow] = []
+    for ts, record in _lifecycle_records(lifecycle):
+        index = _index_of(record)
+        if record["event_type"] == "MILESTONE_START":
             last_start[index] = ts
-            final_start = window
-        elif event_type == _END:
-            if index not in last_start:
-                continue
-            window = open_by_index.pop(index, None)
-            if window is None:
-                window = MilestoneWindow(
-                    index=index, start=last_start[index], end=None, status="", duration_s=None
-                )
-                windows.append(window)
-            window.end = ts
-            window.status = str(record.get("status") or "")
-            window.duration_s = _duration(record)
-    # Only the final milestone may stay open; a START superseded without an END has no window.
-    return [w for w in windows if w.end is not None or w is final_start]
+            still_open.add(index)
+            continue
+        if index not in last_start:
+            continue
+        status = record.get("status")
+        windows.append(
+            MilestoneWindow(
+                index=index,
+                start=last_start[index],
+                end=ts,
+                status=status if isinstance(status, str) else "",
+                duration_s=_duration_of(record),
+            )
+        )
+        still_open.discard(index)
+    for index in still_open:
+        windows.append(MilestoneWindow(index=index, start=last_start[index], end=None, status=""))
+    windows.sort(key=lambda w: (w.start, w.end is None, w.end or w.start))
+    return windows
 
 
 def _window_position(ts: datetime, windows: list[MilestoneWindow]) -> int | None:
     for position, window in enumerate(windows):
-        if window.start <= ts and (window.end is None or ts <= window.end):
+        if ts >= window.start and (window.end is None or ts <= window.end):
             return position
     return None
 
 
 def attribute_milestone(ts: datetime, windows: list[MilestoneWindow]) -> int | None:
-    """The index of the FIRST window whose `[start, end]` contains `ts`, else None."""
     position = _window_position(ts, windows)
     return None if position is None else windows[position].index
 
 
-# --------------------------------------------------------------------------------------------
-# Feed and rollup
-# --------------------------------------------------------------------------------------------
+def _classify_cli(
+    cli_events: list[dict], windows: list[MilestoneWindow]
+) -> list[tuple[datetime, dict, int | None, int | None]]:
+    """`(ts, record, window position, phase)` per timestamped CLI record, in timestamp order."""
+    prompts_seen: Counter[int] = Counter()
+    rows = []
+    for ts, record in _cli_records(cli_events):
+        position = _window_position(ts, windows)
+        phase = None
+        if record.get("type") == "user_prompt_submit" and position is not None:
+            prompts_seen[position] += 1
+            phase = min(prompts_seen[position], 3)
+        rows.append((ts, record, position, phase))
+    return rows
 
 
-def _timed(records: list[dict]) -> list[tuple[datetime, dict]]:
-    timed = [(ts, record) for record in records if (ts := _timestamp(record)) is not None]
-    timed.sort(key=lambda pair: pair[0])
-    return timed
+# ---- feed and rollup ---------------------------------------------------------------------------
 
 
 def build_feed(
     lifecycle: list[dict], cli_events: list[dict], *, from_start: bool = False
 ) -> list[FollowEvent]:
-    """Both logs merged into one feed, sorted by timestamp."""
     windows = milestone_windows(lifecycle)
+    records = _lifecycle_records(lifecycle)
     events: list[FollowEvent] = []
-    first_start: datetime | None = None
-
-    for ts, record in _timed(lifecycle):
-        event_type = record.get("event_type")
-        index = _milestone_index(record)
-        if event_type == _START:
-            if index is None:
-                continue
-            events.append(FollowEvent(kind="milestone_start", milestone=index, label="", ts=ts))
-            if first_start is None or ts < first_start:
-                first_start = ts
-        elif event_type == _END:
-            if index is None:
-                continue
-            label = str(record.get("status") or "")
-            events.append(FollowEvent(kind="milestone_end", milestone=index, label=label, ts=ts))
-
-    prompts_seen: Counter[int] = Counter()
-    for ts, record in _timed(cli_events):
-        kind = record.get("type")
-        position = _window_position(ts, windows)
+    for ts, record in records:
+        kind = "milestone_start" if record["event_type"] == "MILESTONE_START" else "milestone_end"
+        status = record.get("status")
+        events.append(
+            FollowEvent(
+                kind=kind,
+                milestone=_index_of(record),
+                label=status if isinstance(status, str) else "",
+                ts=ts,
+            )
+        )
+    for ts, record, position, phase in _classify_cli(cli_events, windows):
         milestone = None if position is None else windows[position].index
-        tool_name = str(record.get("tool_name") or "")
+        kind = record.get("type")
+        name = record.get("tool_name")
+        name = name if isinstance(name, str) else ""
         if kind == "tool_use":
-            events.append(FollowEvent(kind="tool", milestone=milestone, label=tool_name, ts=ts))
+            events.append(FollowEvent(kind="tool", milestone=milestone, label=name, ts=ts))
         elif kind == "tool_result":
             if record.get("is_error") is True:
                 events.append(
                     FollowEvent(
-                        kind="tool", milestone=milestone, label=tool_name, ts=ts, is_error=True
+                        kind="tool", milestone=milestone, label=name or "tool_result", ts=ts, is_error=True
                     )
                 )
         elif kind == "user_prompt_submit":
-            phase = None
-            if position is not None:
-                prompts_seen[position] += 1
-                phase = min(prompts_seen[position], 3)
-            events.append(
-                FollowEvent(kind="prompt", milestone=milestone, label="", ts=ts, phase=phase)
-            )
+            events.append(FollowEvent(kind="prompt", milestone=milestone, label="", ts=ts, phase=phase))
         elif kind == "stop":
             events.append(FollowEvent(kind="stop", milestone=milestone, label="", ts=ts))
-
-    if not from_start and first_start is not None:
-        events = [event for event in events if event.ts >= first_start]
     events.sort(key=lambda event: event.ts)
+    if not from_start:
+        starts = [ts for ts, record in records if record["event_type"] == "MILESTONE_START"]
+        if starts:
+            first = min(starts)
+            events = [event for event in events if event.ts >= first]
     return events
 
 
 def build_rollup(lifecycle: list[dict], cli_events: list[dict]) -> list[MilestoneRollup]:
-    """One row per window: its tool calls, errors and prompts, attributed by timestamp."""
     windows = milestone_windows(lifecycle)
-    tool_calls: Counter[int] = Counter()
-    errors: Counter[int] = Counter()
-    phases: Counter[int] = Counter()
-    for ts, record in _timed(cli_events):
-        position = _window_position(ts, windows)
+    tools = Counter()
+    errors = Counter()
+    phases = Counter()
+    for _ts, record, position, _phase in _classify_cli(cli_events, windows):
         if position is None:
             continue
         kind = record.get("type")
         if kind == "tool_use":
-            tool_calls[position] += 1
+            tools[position] += 1
         elif kind == "tool_result" and record.get("is_error") is True:
             errors[position] += 1
         elif kind == "user_prompt_submit":
@@ -273,7 +271,7 @@ def build_rollup(lifecycle: list[dict], cli_events: list[dict]) -> list[Mileston
             index=window.index,
             status=window.status,
             duration_s=window.duration_s,
-            tool_calls=tool_calls[position],
+            tool_calls=tools[position],
             errors=errors[position],
             phases=phases[position],
         )
@@ -281,65 +279,51 @@ def build_rollup(lifecycle: list[dict], cli_events: list[dict]) -> list[Mileston
     ]
 
 
-# --------------------------------------------------------------------------------------------
-# Rendering
-# --------------------------------------------------------------------------------------------
+# ---- rendering ---------------------------------------------------------------------------------
 
 
-def _feed_line(event: FollowEvent) -> str:
-    clock = event.ts.strftime("%H:%M:%S")
-    where = "M-" if event.milestone is None else f"M{event.milestone}"
-    label = escape(event.label)
-    if event.kind == "milestone_start":
-        body = "[bold cyan]▶ milestone start[/]"
-    elif event.kind == "milestone_end":
-        body = f"[bold cyan]■ milestone end[/] {label}"
-    elif event.kind == "tool" and event.is_error:
-        body = f"[bold red]✗ {label} error[/]"
-    elif event.kind == "tool":
-        body = f"· {label}"
-    elif event.kind == "prompt":
-        if event.phase is None:
-            body = "[yellow]› prompt[/]"
-        else:
-            body = f"[yellow]› prompt: phase {event.phase} ({_PHASE_NAMES[event.phase]})[/]"
-    elif event.kind == "stop":
-        body = "[dim]◼ stop[/]"
-    else:
-        body = f"{escape(event.kind)} {label}"
-    return f"[dim]{clock}[/] {where:>4} {body}"
+def _clock(ts: datetime) -> str:
+    return ts.astimezone().strftime("%H:%M:%S")
 
 
 def render_feed(events: list[FollowEvent], console) -> None:
     for event in events:
-        console.print(_feed_line(event), highlight=False)
+        milestone = "M-" if event.milestone is None else f"M{event.milestone}"
+        label = escape(event.label)
+        head = f"{_clock(event.ts)} {milestone}"
+        if event.kind == "milestone_start":
+            line = f"{head} [bold]start[/bold] {label}"
+        elif event.kind == "milestone_end":
+            line = f"{head} [bold]end[/bold] {label}"
+        elif event.kind == "tool":
+            line = f"{head} [red]error[/red] {label}" if event.is_error else f"{head} tool {label}"
+        elif event.kind == "prompt":
+            phase = "-" if event.phase is None else str(event.phase)
+            line = f"{head} prompt phase {phase}"
+        elif event.kind == "stop":
+            line = f"{head} stop"
+        else:
+            line = f"{head} {escape(event.kind)} {label}"
+        console.print(line.rstrip())
 
 
 def render_rollup(rollups: list[MilestoneRollup], console) -> None:
-    table = Table(title="milestone rollup")
-    for column in ("index", "status", "duration_s", "tool_calls", "errors", "phases"):
-        table.add_column(column)
+    console.print("[bold]rollup[/bold]")
     for row in rollups:
-        duration = "-" if row.duration_s is None else f"{row.duration_s:.1f}"
-        table.add_row(
-            str(row.index),
-            escape(row.status),
-            duration,
-            str(row.tool_calls),
-            str(row.errors),
-            str(row.phases),
+        status = escape(row.status) if row.status else "open"
+        duration = "-" if row.duration_s is None else f"{row.duration_s:g}s"
+        console.print(
+            f"M{row.index} {status} {duration} tools {row.tool_calls} "
+            f"errors {row.errors} phases {row.phases}"
         )
-    console.print(table)
 
 
-# --------------------------------------------------------------------------------------------
-# The view
-# --------------------------------------------------------------------------------------------
+# ---- the loop ----------------------------------------------------------------------------------
 
 
 def _event_key(event: FollowEvent) -> tuple:
-    """An event's identity across polls; attribution may change as windows close, so not it."""
-    return (event.kind, event.label, event.ts, event.is_error)
+    """Identity of a feed event that survives a later record moving it to another window."""
+    return (event.kind, event.ts, event.label, event.is_error)
 
 
 async def follow(
@@ -352,36 +336,39 @@ async def follow(
     console=None,
     sleep=asyncio.sleep,
 ) -> int:
-    """Render the build's feed and rollup once, or tail both logs until interrupted."""
-    cli_events_path, lifecycle_path = resolve_event_sources(Path(project_dir), thread)
+    cli_path, lifecycle_path = resolve_event_sources(project_dir, thread)
     if console is None:
-        console = Console()
+        console = Console(emoji=False, highlight=False)
 
+    def read() -> tuple[list[dict], list[dict]]:
+        return _read_jsonl(lifecycle_path), _read_jsonl(cli_path)
+
+    lifecycle, cli_events = read()
+    feed = build_feed(lifecycle, cli_events, from_start=from_start)
+    render_feed(feed, console)
     if once:
-        lifecycle = _read_jsonl(lifecycle_path)
-        cli_events = _read_jsonl(cli_events_path)
-        render_feed(build_feed(lifecycle, cli_events, from_start=from_start), console)
         render_rollup(build_rollup(lifecycle, cli_events), console)
         return 0
 
-    rendered: Counter[tuple] = Counter()
+    printed = Counter(_event_key(event) for event in feed)
     try:
         while True:
-            lifecycle = _read_jsonl(lifecycle_path)
-            cli_events = _read_jsonl(cli_events_path)
-            seen: Counter[tuple] = Counter()
-            fresh: list[FollowEvent] = []
+            await sleep(poll_s)
+            # Yield once so a cancellation raised by SIGINT lands even when `sleep` never suspends.
+            await asyncio.sleep(0)
+            lifecycle, cli_events = read()
+            seen: Counter = Counter()
+            fresh = []
             for event in build_feed(lifecycle, cli_events, from_start=from_start):
                 key = _event_key(event)
                 seen[key] += 1
-                if seen[key] > rendered[key]:
-                    rendered[key] += 1
+                if seen[key] > printed[key]:
                     fresh.append(event)
+            for event in fresh:
+                printed[_event_key(event)] += 1
             render_feed(fresh, console)
-            await sleep(poll_s)
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
-    lifecycle = _read_jsonl(lifecycle_path)
-    cli_events = _read_jsonl(cli_events_path)
+    lifecycle, cli_events = read()
     render_rollup(build_rollup(lifecycle, cli_events), console)
     return 0

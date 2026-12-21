@@ -1,761 +1,663 @@
-"""`promote framework`: a closed factory build promoted in place into its framework (DeltaConsoleRelease §4.5).
+"""`promote framework` (§4.5): the plan, the carry, the wire in the root and the one commit.
 
-Every case runs on a real git framework repository under `tmp_path`: a satellite manifest, `data/`
-and `.env` ignored, a `.env` of its own, and a closed factory build in its `data/`. Promote's
-`promote_build.run` is replaced for every command but `git`, and `promote_build.poll_container_up`
-answers Up: no poetry, docker or container runs, and `PATH` holds `git` alone.
+Every test runs on a real git framework repository under `tmp_path`, holding a `.env` of its own and a
+closed build in its `data/`. Promote's `run` is replaced for every command but `git`, and its
+`poll_container_up` always: no test reaches Docker, Poetry or a suite.
 """
 
-from __future__ import annotations
-
-import re
-import shutil
-import subprocess
-from dataclasses import dataclass, field
+import ast
 from pathlib import Path
 
 import pytest
 
-from delta_console import inplace
-from delta_console import promote_build
-from delta_console.inplace import LOCKFILES, framework_steps, plan_framework_promotion, promote_framework
-from delta_console.promote_build import MODULES, verify_namespace
+from delta_console import inplace, promote_build
+from delta_console.inplace import (
+    LOCKFILES,
+    framework_steps,
+    plan_framework_promotion,
+    promote_framework,
+    write_license,
+)
 from delta_console.satellite import apply_release, plan_release
-from delta_console.steps import FAIL, PASS
 from tests.gitrepo import git, head, snapshot, status
-from tests.test_satellite import THRESHOLD, blob, commit_all, trailer, trailer_message, tree_of, write
+from tests.test_satellite import Link, World, init_dir, merged, put
 
-GIT_BIN = shutil.which("git")
-BUILD = "dl-1"
-ROOT_ENV = "ROOT_ENV=the root's own\n"
-ALPHA = ".ai/_directives/Alpha.md"
-FAKE_SHA = "ab" * 20
-WIRE_STEPS = [
-    "wire:host_poetry_install",
-    "wire:docker_rebuild",
-    *(f"wire:container_poetry_{m}" for m in MODULES),
-    "wire:verify_host_import",
-    "wire:verify_container_import",
-]
-STEP_NAMES = ["carve:write", "carve:verify_namespace", *WIRE_STEPS, "seal:commit"]
+CORE = "modules/core"
+ORCH = "modules/orchestrator"
 
 
-# --------------------------------------------------------------------------------------------
-# Isolation
-# --------------------------------------------------------------------------------------------
-
-
-@pytest.fixture(autouse=True)
-def only_git_on_path(tmp_path_factory, monkeypatch):
-    """`PATH` holds `git` alone: a stray `docker`, `claude` or `poetry` call cannot start."""
-    bin_dir = tmp_path_factory.mktemp("only-git-bin")
-    (bin_dir / "git").symlink_to(GIT_BIN)
-    monkeypatch.setenv("PATH", str(bin_dir))
-
-
-@pytest.fixture(autouse=True)
-def git_identity(monkeypatch):
-    for key in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
-        monkeypatch.setenv(key, "inplace test")
-    for key in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
-        monkeypatch.setenv(key, "inplace@test.invalid")
+# ---- the wire's fake ----------------------------------------------------------------------------
 
 
 class Wire:
-    """Promote's `run` for every command but `git`: records it, writes the lockfiles, or fails."""
-
-    def __init__(self, real) -> None:
-        self.real = real
-        self.calls: list[tuple[list[str], Path | None]] = []
-        self.fail: str | None = None
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Path]] = []
+        self.fail_on: str | None = None
         self.lockfiles = True
 
-    def __call__(self, cmd, *, timeout, cwd=None, env=None, shell=False):
-        if isinstance(cmd, list) and cmd and cmd[0] == "git":
-            return self.real(cmd, timeout=timeout, cwd=cwd, env=env, shell=shell)
-        self.calls.append((list(cmd), Path(cwd) if cwd is not None else None))
-        text = " ".join(cmd)
-        if self.fail is not None and self.fail in text:
-            raise RuntimeError(f"`{text}` exited 1: the stub fails it")
-        if self.lockfiles and cwd is not None:
-            if list(cmd[:2]) == ["poetry", "install"]:
-                write(Path(cwd), "poetry.lock", "the root's lock\n")
-            match = re.search(r"cd /app/modules/(\w+) && poetry install", text)
-            if match:
-                write(Path(cwd), f"modules/{match.group(1)}/poetry.lock", f"{match.group(1)} lock\n")
+    def run(self, cmd, *, timeout, cwd=None, env=None, shell=False):
+        line = " ".join(cmd)
+        self.calls.append((line, Path(cwd)))
+        if self.fail_on is not None and self.fail_on in line:
+            raise RuntimeError(f"`{line}` exited 1: boom")
+        if self.lockfiles:
+            if line.startswith("poetry install"):
+                (Path(cwd) / "poetry.lock").write_text("root lock\n")
+            if "cd /app/modules/core && poetry install" in line:
+                (Path(cwd) / CORE / "poetry.lock").write_text("core lock\n")
         return "OK"
 
 
-def stub_wire(monkeypatch) -> Wire:
-    """Replace `promote_build.run` (git passes through) and `promote_build.poll_container_up`."""
-    wire = Wire(promote_build.run)
-    monkeypatch.setattr(promote_build, "run", wire)
-    monkeypatch.setattr(promote_build, "poll_container_up", lambda root, timeout=0: True)
-    return wire
-
-
 @pytest.fixture(autouse=True)
-def wire(monkeypatch) -> Wire:
-    return stub_wire(monkeypatch)
+def wire(monkeypatch):
+    fake = Wire()
+    real = promote_build.run
+
+    def run(cmd, **kwargs):
+        if cmd[0] == "git":
+            return real(cmd, **kwargs)
+        return fake.run(cmd, **kwargs)
+
+    monkeypatch.setattr(promote_build, "run", run)
+    monkeypatch.setattr(promote_build, "poll_container_up", lambda root, timeout=0: True)
+    return fake
 
 
-# --------------------------------------------------------------------------------------------
-# The framework repository and its build
-# --------------------------------------------------------------------------------------------
-
-REPO_OWNED = ["README.md", "hard-assets.toml", ".gitignore", ".ai/**", "docs/**"]
-BUILD_OWNED = ["modules/**", "scripts/**", "pyproject.toml", "poetry.lock", "docker-compose.yml", "CLAUDE.md"]
+# ---- the world ----------------------------------------------------------------------------------
 
 
-def framework_manifest(*, name: str | None = None, plan_rule: bool = False) -> str:
-    def listed(paths: list[str]) -> str:
-        return "[" + ", ".join(f'"{p}"' for p in paths) + "]"
-
-    def rule(paths: list[str], promote: str, source: str, publish: str) -> str:
-        return (
-            f"\n[[rule]]\npaths = {listed(paths)}\npromote = \"{promote}\"\nsource = \"{source}\"\n"
-            f"publish = {publish}\nreason = \"r\"\n"
-        )
-
-    text = f'[satellite]\nthreshold = "{THRESHOLD}"\n'
-    if name is not None:
-        text += f'name = "{name}"\n'
-    if plan_rule:
-        text += rule([".ai/_directives/**"], "carry", "parent", '"plan"')
-    text += rule(REPO_OWNED, "carry", "parent", "false")
-    text += rule(BUILD_OWNED, "drop", "build", "true")
-    return text
+def _rule(paths: str, *, owner: str, publish: str) -> str:
+    action = 'promote = "drop"\nsource = "build"' if owner == "build" else 'promote = "carry"\nsource = "parent"'
+    return f'[[rule]]\npaths = {paths}\n{action}\npublish = {publish}\nreason = "r"\n\n'
 
 
-def compose(project: str, mount: Path, image: str) -> str:
+REPO_PUBLISHED = _rule('["README.md", ".gitignore", "hard-assets.toml"]', owner="repo", publish="true")
+REPO_PRIVATE = _rule('[".ai/**", "docs/**"]', owner="repo", publish="false")
+BUILD_OWNED = _rule(
+    '["pyproject.toml", "poetry.lock", "docker-compose.yml", "modules/**", "scripts/**"]',
+    owner="build",
+    publish="true",
+)
+
+
+def fw_manifest(*, header: str = "", first: str = "") -> str:
+    return f'[satellite]\nthreshold = "v1"\n{header}\n{first}{REPO_PUBLISHED}{REPO_PRIVATE}{BUILD_OWNED}'
+
+
+MANIFEST = fw_manifest()
+
+ROOT_FILES = {
+    ".gitignore": "data/\n.env\n.venv/\n",
+    "README.md": "root readme\n",
+    ".ai/_directives/Alpha.md": "alpha as planned\n",
+    "pyproject.toml": '[tool.poetry]\nname = "old"\n',
+    "docker-compose.yml": "name: old\n",
+    f"{CORE}/pyproject.toml": '[tool.poetry]\nname = "core-old"\n',
+    f"{CORE}/src/app/x.py": "X = 'old'\n",
+    f"{CORE}/src/app/repo_only.py": "GONE = 1\n",
+    f"{ORCH}/pyproject.toml": '[tool.poetry]\nname = "orchestrator"\n',
+    f"{ORCH}/src/app/y.py": "Y = 1\n",
+}
+
+
+def compose_text(build_dir: Path) -> str:
     return (
-        f'name: "{project}"\n'
-        "services:\n"
-        "  delta:\n"
-        f"    image: {image}\n"
-        "    volumes:\n"
-        f"      - {mount}:/app\n"
-        f"      - {mount}/data:/app/data\n"
+        "name: b1\nservices:\n  delta:\n    volumes:\n"
+        f"      - {build_dir}:/app\n      - {build_dir}/data:/app/data\n"
         "      - /var/run/docker.sock:/var/run/docker.sock\n"
     )
 
 
-def pyproject(name: str, version: str) -> str:
-    return f'[tool.poetry]\nname = "{name}"\nversion = "{version}"\n'
+BUILD_PYPROJECT = '[tool.poetry]\nname = "b1"\npackages = [{include = "app", from = "src"}]\n'
 
 
-def module_pyproject(m: str, namespace: str) -> str:
-    return f'[tool.poetry]\nname = "{m}"\npackages = [{{include = "{namespace}", from = "src"}}]\n'
-
-
-def root_files(root: Path) -> dict[str, str]:
-    files = {
-        "README.md": "framework readme\n",
-        ".gitignore": "data/\n.env\n__pycache__/\n",
-        ALPHA: "alpha v1\n",
-        "docs/guide.md": "guide\n",
-        "CLAUDE.md": "claude\n",
-        "pyproject.toml": pyproject(root.name, "0.1.0"),
-        "docker-compose.yml": compose(root.name, root, "old"),
-        "modules/core/src/app/engine.py": "from app.core import util\nold = 1\n",
-        "modules/core/src/app/util.py": "VALUE = 1\n",
-        "modules/core/src/app/root_only.py": "gone = 1\n",
-        "scripts/run.py": "from app.core import engine\n",
-    }
-    for m in MODULES:
-        files[f"modules/{m}/pyproject.toml"] = module_pyproject(m, "app")
-        files[f"modules/{m}/src/app/__init__.py"] = ""
-    return files
-
-
-def build_files(build_dir: Path, *, native: bool) -> dict[str, str]:
-    ns = "app" if native else "delta"
-    files = {
+def build_files(build_dir: Path, *, delta: bool = False) -> dict:
+    package = "delta" if delta else "app"
+    return {
+        ".gitignore": "poetry.lock\n__pycache__/\n",
         "README.md": "build readme\n",
-        ".gitignore": "poetry.lock\n.env\n",
-        ALPHA: "the build's alpha\n",
-        "docs/guide.md": "the build's guide\n",
-        "CLAUDE.md": "claude\n",
-        "pyproject.toml": pyproject(BUILD, "0.2.0"),
-        "docker-compose.yml": compose(BUILD, build_dir, "new"),
-        f"modules/core/src/{ns}/engine.py": f"from {ns}.core import util\nnew = 2\n",
-        f"modules/core/src/{ns}/util.py": "VALUE = 1\n",
-        f"modules/core/src/{ns}/added.py": "added = 1\n",
-        "scripts/run.py": f"from {ns}.core import engine\n",
-        "scripts/tool.py": f"import {ns}.orchestrator\n",
-        ".ai/RETROSPECTIVE.md": "run state\n",
-        ".ai/milestones/MILESTONE_1.md": "run state\n",
+        ".ai/_directives/Alpha.md": "alpha as the build holds it\n",
+        ".ai/RETROSPECTIVE.md": "retro\n",
+        ".ai/milestones/MILESTONE_1.md": "one\n",
         ".ai/foreman_state.json": "{}\n",
+        ".claude/run.jsonl": "{}\n",
+        "pyproject.toml": BUILD_PYPROJECT.replace('"app"', f'"{package}"'),
+        "docker-compose.yml": compose_text(build_dir),
+        f"{CORE}/pyproject.toml": '[tool.poetry]\nname = "core"\n',
+        f"{CORE}/src/{package}/x.py": f"from {package}.orchestrator import y\n\nX = 'new'\n",
+        f"{CORE}/src/{package}/new.py": "NEW = 1\n",
+        f"{ORCH}/pyproject.toml": '[tool.poetry]\nname = "orchestrator"\n',
+        f"{ORCH}/src/{package}/y.py": "Y = 1\n",
     }
-    for m in MODULES:
-        files[f"modules/{m}/pyproject.toml"] = module_pyproject(m, ns)
-        files[f"modules/{m}/src/{ns}/__init__.py"] = ""
-    return files
 
 
-@dataclass
-class Framework:
-    root: Path
-    build_dir: Path
-    build: str
-    source: str
-    close: str | None
-    untracked: dict[str, str] = field(default_factory=dict)
-
-    def plan(self):
-        return plan_framework_promotion(self.root, self.build)
-
-
-def make_framework(
+def fw_world(
     tmp_path: Path,
     *,
-    native: bool = False,
-    name: str | None = None,
+    manifest: str = MANIFEST,
     root_extra: dict | None = None,
     build_extra: dict | None = None,
-    build_drop: tuple[str, ...] = (),
-    untracked: dict | None = None,
+    delta: bool = False,
+    plans: tuple = ("Alpha",),
     close: bool = True,
-    root_name: str = "fw",
-) -> Framework:
-    """A framework repository at `<tmp>/<root_name>` and its closed build `data/<BUILD>`.
-
-    The build's one plan commit `plan: Alpha` records the root's base commit; the close packet
-    commits the build's PASS gate report.
-    """
-    root = tmp_path / root_name
-    root.mkdir(parents=True)
-    git(root, "init", "-q", "-b", "main")
-    write(root, "hard-assets.toml", framework_manifest(name=name))
-    for rel, content in {**root_files(root), **(root_extra or {})}.items():
-        write(root, rel, content)
-    source = commit_all(root, "base")
-    write(root, ".env", ROOT_ENV)
-
-    build_dir = root / "data" / BUILD
-    build_dir.mkdir(parents=True)
-    git(build_dir, "init", "-q", "-b", "main")
-    write(build_dir, "hard-assets.toml", framework_manifest(name=name))
-    files = {**build_files(build_dir, native=native), **(build_extra or {})}
-    for rel in build_drop:
-        files.pop(rel)
-    for rel, content in files.items():
-        write(build_dir, rel, content)
-    commit_all(build_dir, "seed")
-    commit_all(build_dir, trailer_message("plan: Alpha", Source_Commit=source), allow_empty=True)
-
-    close_sha = None
+) -> World:
+    w = World()
+    w.build = "b1"
+    w.root = init_dir(tmp_path / "fw")
+    w.build_dir = w.root / "data" / w.build
+    tree = merged(ROOT_FILES, root_extra)
+    tree["hard-assets.toml"] = manifest
+    put(w.root, tree)
+    git(w.root, "add", "-A")
+    git(w.root, "commit", "-m", "initial")
+    w.base = head(w.root)
+    (w.root / ".env").write_bytes(b"HOST_PROJECT_ROOT=the-roots-own\n")
+    init_dir(w.build_dir)
+    put(w.build_dir, merged(build_files(w.build_dir, delta=delta), build_extra))
+    git(w.build_dir, "add", "-A")
+    git(w.build_dir, "commit", "-m", "build")
+    for stem in plans:
+        git(w.build_dir, "commit", "--allow-empty", "-m", f"plan: {stem}", "-m", f"Source-Commit: {w.base}")
     if close:
-        write(root, f".ai/reports/GATE_Alpha_{BUILD}.md", "# Gate\n\n**Overall Result:** PASS\n")
-        close_sha = commit_all(root, trailer_message(f"close: {BUILD}", Close_Packet=BUILD))
-    untracked = {"docs/scratch.txt": "scratch\n"} if untracked is None else untracked
-    for rel, content in untracked.items():
-        write(root, rel, content)
-    return Framework(root=root, build_dir=build_dir, build=BUILD, source=source, close=close_sha, untracked=untracked)
+        git(w.root, "commit", "--allow-empty", "-m", "close b1", "-m", "Close-Packet: b1")
+    w.close = head(w.root)
+    w.build_head = head(w.build_dir)
+    return w
 
 
-def commit_only(root: Path, text: str, *paths: str) -> str:
-    """Commit exactly `paths`: the root's untracked files stay untracked."""
-    git(root, "add", "--", *paths)
-    git(root, "commit", "-q", "-m", text)
-    return head(root)
+def go(w: World, plan=None, **kw):
+    return promote_framework(w.root, w.build, plan, **kw)
 
 
-def message(root: Path, rev: str = "HEAD") -> str:
-    return git(root, "log", "-1", "--format=%B", rev).stdout
-
-
-def parent(root: Path, rev: str = "HEAD") -> str:
-    return git(root, "rev-parse", f"{rev}^").stdout.strip()
-
-
-def commit_files(root: Path, rev: str = "HEAD") -> list[str]:
-    return git(root, "diff-tree", "--no-commit-id", "--name-only", "-r", rev).stdout.split()
-
-
-def tracked(root: Path) -> list[str]:
-    return git(root, "ls-files").stdout.split()
-
-
-def carried_line(text: str) -> str:
-    return next(line for line in text.splitlines() if line.startswith("Carried: "))
-
-
-def counts(added: int, replaced: int, deleted: int, unchanged: int) -> str:
-    return f"Carried: {added} added, {replaced} replaced, {deleted} deleted, {unchanged} unchanged."
-
-
-def wired_steps(wire: Wire) -> list[str]:
-    return [" ".join(cmd) for cmd, _ in wire.calls]
-
-
-def statuses(result) -> dict[str, str]:
-    return {step.name: step.status for step in result.steps}
-
-
-# --------------------------------------------------------------------------------------------
-# Constants and the step list
-# --------------------------------------------------------------------------------------------
-
-
-def test_lockfiles_are_the_root_then_one_per_module():
-    assert LOCKFILES == ("poetry.lock", "modules/core/poetry.lock", "modules/orchestrator/poetry.lock")
-
-
-def test_framework_steps_names_in_order(tmp_path):
-    assert [step.name for step in framework_steps(tmp_path, BUILD, None)] == STEP_NAMES
-
-
-def test_the_engine_never_imports_rich():
-    source = Path(inplace.__file__).read_text(encoding="utf-8")
-    assert not re.search(r"^\s*(import rich|from rich)", source, re.M)
-
-
-# --------------------------------------------------------------------------------------------
-# Property 20: the promotion
-# --------------------------------------------------------------------------------------------
-
-
-def test_20_the_promotion_carries_the_build_and_commits_once(tmp_path, wire):
-    fw = make_framework(tmp_path)
-    plan = fw.plan()
-    assert plan.untracked == ["docs/scratch.txt"]
-    assert "modules/core/src/app/added.py" in plan.added
-    assert "modules/core/src/app/engine.py" in plan.replaced
-    assert plan.deleted == ["modules/core/src/app/root_only.py"]
-
-    result = promote_framework(fw.root, fw.build, plan)
+def passed(result):
     assert result.success, result.errors
-    assert [step.status for step in result.steps] == [PASS] * len(STEP_NAMES)
-
-    # One commit, its parent the close packet, ending with the trailer.
-    assert parent(fw.root) == fw.close
-    text = message(fw.root)
-    assert text.rstrip("\n").splitlines()[-1] == f"Promoted-Build: {BUILD}"
-    assert f"Close packet: {fw.close}." in text
-    assert f"Gates: GATE_Alpha_{BUILD}.md PASS." in text
-    assert carried_line(text) == counts(
-        len(plan.added) + len(LOCKFILES), len(plan.replaced), len(plan.deleted), len(plan.unchanged)
-    )
-
-    files = tree_of(fw.root)
-    # modules/ replaced, added, and the repository-only file deleted.
-    assert blob(fw.root, "HEAD", "modules/core/src/app/engine.py") == "from app.core import util\nnew = 2\n"
-    assert blob(fw.root, "HEAD", "modules/core/src/app/added.py") == "added = 1\n"
-    assert "modules/core/src/app/root_only.py" not in files
-    assert not (fw.root / "modules/core/src/app/root_only.py").exists()
-    # The repository's copy of each repository-owned path the build also holds.
-    assert blob(fw.root, "HEAD", "README.md") == "framework readme\n"
-    assert blob(fw.root, "HEAD", ALPHA) == "alpha v1\n"
-    assert blob(fw.root, "HEAD", ".gitignore") == "data/\n.env\n__pycache__/\n"
-    assert blob(fw.root, "HEAD", "docs/guide.md") == "guide\n"
-    # The build's run state stays behind; the .env is the root's.
-    assert not any(path.startswith((".ai/milestones/", ".ai/RETROSPECTIVE", ".ai/foreman")) for path in files)
-    assert (fw.root / ".env").read_text() == ROOT_ENV
-    assert ".env" not in tracked(fw.root)
-    # pyproject.toml and docker-compose.yml as rewritten for the root.
-    assert blob(fw.root, "HEAD", "pyproject.toml") == pyproject("fw", "0.2.0")
-    assert blob(fw.root, "HEAD", "docker-compose.yml") == compose("fw", fw.root, "new")
-    # The wire ran in the root, and the lockfiles it wrote are in the commit.
-    assert wire.calls and all(cwd == fw.root for _, cwd in wire.calls)
-    for lockfile in LOCKFILES:
-        assert lockfile in commit_files(fw.root)
-    # The untracked file is still untracked, and nothing else is left.
-    assert git(fw.root, "status", "--porcelain", "--untracked-files=all").stdout == "?? docs/scratch.txt\n"
-    assert verify_namespace(fw.root, files) == []
+    return result
 
 
-def test_20_the_wire_runs_each_step_once_in_order(tmp_path, wire):
-    fw = make_framework(tmp_path)
-    assert promote_framework(fw.root, fw.build, fw.plan()).success
-    assert wired_steps(wire) == [
-        "poetry install --no-interaction",
-        "docker compose down",
-        "docker compose up -d --build",
-        *(
-            f"docker compose exec -T delta bash -c cd /app/modules/{m} && poetry install --no-interaction"
-            for m in MODULES
-        ),
-        "poetry run python3 -c import app.core; import app.orchestrator; print('OK')",
-        "docker compose exec -T delta python3 -c import app.core; import app.orchestrator; print('OK')",
+def failure(result, step: str) -> str:
+    assert result.status_of(step) == "FAIL", [(s.name, s.status, s.detail) for s in result.steps]
+    return next(s.detail for s in result.steps if s.name == step)
+
+
+def committed(w: World) -> dict[str, str]:
+    """`path -> status` of the tip commit against its parent."""
+    out = git(w.root, "diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", "-z", "HEAD").stdout
+    fields = [f for f in out.split("\0") if f]
+    return dict(zip(fields[1::2], fields[0::2]))
+
+
+def message(w: World) -> str:
+    return git(w.root, "log", "-1", "--format=%B").stdout.rstrip("\n") + "\n"
+
+
+def tracked(w: World) -> list[str]:
+    return git(w.root, "ls-files").stdout.splitlines()
+
+
+def parent_of_head(w: World) -> str:
+    return git(w.root, "rev-parse", "HEAD^").stdout.strip()
+
+
+def untracked(w: World) -> list[str]:
+    return git(w.root, "status", "--porcelain", "--untracked-files=all").stdout.splitlines()
+
+
+def gate_report(result: str, extra: str = "") -> str:
+    return f"# Gate\n\n**Overall Result:** {result}\n{extra}"
+
+
+# ---- 20: the lifecycle --------------------------------------------------------------------------
+
+
+def test_20_the_promotion_carries_wires_and_commits_once(tmp_path, wire):
+    w = fw_world(tmp_path, build_extra={".ai/reports/GATE_Alpha_OPERATOR_PASS.md": gate_report("PASS")})
+    put(w.root, {"docs/local.md": "mine\n"})
+    result = passed(go(w))
+
+    assert [s.name for s in result.steps] == [
+        "carve:write",
+        "carve:verify_namespace",
+        "wire:host_poetry_install",
+        "wire:docker_rebuild",
+        "wire:container_poetry_core",
+        "wire:container_poetry_orchestrator",
+        "wire:verify_host_import",
+        "wire:verify_container_import",
+        "seal:commit",
     ]
-
-
-def test_20_a_build_tracked_env_is_never_planned_or_staged(tmp_path):
-    fw = make_framework(tmp_path)
-    write(fw.build_dir, ".env", "BUILD_ENV=the build's\n")
-    git(fw.build_dir, "add", "-f", ".env")
-    commit_all(fw.build_dir, "track a .env")
-    plan = fw.plan()
-    for listed in (plan.added, plan.replaced, plan.deleted, plan.unchanged):
-        assert ".env" not in listed
-    assert ".env" not in [carry.path for carry in plan.carry_files]
-    result = promote_framework(fw.root, fw.build, plan)
-    assert result.success, result.errors
-    assert (fw.root / ".env").read_text() == ROOT_ENV
-    assert ".env" not in tracked(fw.root)
-    assert ".env" not in tree_of(fw.root)
-
-
-def test_20_a_moved_file_counts_one_added_and_one_deleted(tmp_path, wire):
-    wire.lockfiles = False
-    fw = make_framework(
-        tmp_path,
-        root_extra={"modules/core/src/app/moved_from.py": "same = 1\n"},
-        build_extra={"modules/core/src/delta/moved_to.py": "same = 1\n"},
+    assert wire.calls and {cwd for _, cwd in wire.calls} == {w.root}
+    assert parent_of_head(w) == w.close
+    changes = committed(w)
+    assert changes[f"{CORE}/src/app/x.py"] == "M"
+    assert changes[f"{CORE}/src/app/new.py"] == "A"
+    assert changes[f"{CORE}/src/app/repo_only.py"] == "D"
+    assert changes["poetry.lock"] == "A" and changes[f"{CORE}/poetry.lock"] == "A"
+    assert f"{ORCH}/src/app/y.py" not in changes
+    assert (w.root / "README.md").read_text() == "root readme\n"
+    assert (w.root / ".ai/_directives/Alpha.md").read_text() == "alpha as planned\n"
+    assert (w.root / ".gitignore").read_text() == ROOT_FILES[".gitignore"]
+    for left_out in (".ai/RETROSPECTIVE.md", ".ai/milestones", ".ai/foreman_state.json", ".claude"):
+        assert not (w.root / left_out).exists()
+    assert (w.root / ".env").read_bytes() == b"HOST_PROJECT_ROOT=the-roots-own\n"
+    assert (w.root / "pyproject.toml").read_text() == BUILD_PYPROJECT.replace('name = "b1"', 'name = "fw"')
+    assert (w.root / "docker-compose.yml").read_text() == (
+        'name: "fw"\nservices:\n  delta:\n    volumes:\n'
+        f"      - {w.root}:/app\n      - {w.root}/data:/app/data\n"
+        "      - /var/run/docker.sock:/var/run/docker.sock\n"
     )
-    plan = fw.plan()
-    assert "modules/core/src/app/moved_to.py" in plan.added
-    assert "modules/core/src/app/moved_from.py" in plan.deleted
-    assert promote_framework(fw.root, fw.build, plan).success
-    assert carried_line(message(fw.root)) == f"Carried: {plan.summary()}."
+    assert untracked(w) == ["?? docs/local.md"]
+    assert promote_build.verify_namespace(w.root, tracked(w)) == []
+    text = message(w)
+    assert f"Close packet: {w.close}." in text
+    assert "Gates: GATE_Alpha_OPERATOR_PASS.md PASS." in text
+    # added: new.py and both lockfiles; replaced: pyproject, compose, core pyproject, x.py
+    assert "Carried: 3 added, 4 replaced, 1 deleted, 2 unchanged." in text
+    assert text.endswith(f"Plan-Source: {w.base}\nPromoted-Build: b1\n")
 
 
-def test_20_without_a_manifest_name_both_files_read_the_roots_directory_name(tmp_path):
-    fw = make_framework(tmp_path, root_name="my-framework")
-    assert promote_framework(fw.root, fw.build, fw.plan()).success
-    assert blob(fw.root, "HEAD", "pyproject.toml") == pyproject("my-framework", "0.2.0")
-    assert blob(fw.root, "HEAD", "docker-compose.yml").splitlines()[0] == 'name: "my-framework"'
+def test_20_a_tracked_env_of_the_build_is_never_planned_or_staged(tmp_path):
+    w = fw_world(tmp_path)
+    (w.build_dir / ".env").write_text("BUILD=1\n")
+    git(w.build_dir, "add", "-f", ".env")
+    git(w.build_dir, "commit", "-m", "track env")
+    plan = plan_framework_promotion(w.root, w.build)
+    named = [f.path for f in (*plan.added, *plan.replaced)] + [*plan.deleted, *plan.unchanged]
+    assert ".env" not in named
+    passed(go(w, plan))
+    assert (w.root / ".env").read_bytes() == b"HOST_PROJECT_ROOT=the-roots-own\n"
+    assert ".env" not in tracked(w)
 
 
-# --------------------------------------------------------------------------------------------
-# Property 21: the namespace rename
-# --------------------------------------------------------------------------------------------
+def test_20_a_tracked_env_of_the_root_is_never_deleted(tmp_path):
+    w = fw_world(tmp_path, manifest=fw_manifest(first=_rule('[".env"]', owner="build", publish="false")))
+    git(w.root, "add", "-f", ".env")
+    git(w.root, "commit", "-m", "the root tracks its env")
+    git(w.root, "commit", "--allow-empty", "-m", "close again", "-m", "Close-Packet: b1")
+    plan = plan_framework_promotion(w.root, w.build)
+    assert ".env" not in plan.deleted
+    passed(go(w, plan))
+    assert (w.root / ".env").read_bytes() == b"HOST_PROJECT_ROOT=the-roots-own\n"
+    assert ".env" in tracked(w)
+
+
+def test_20_a_moved_file_counts_as_one_added_and_one_deleted(tmp_path, wire):
+    wire.lockfiles = False
+    body = "MOVED = 'the same bytes, long enough for git to call it a rename'\n" * 4
+    w = fw_world(
+        tmp_path,
+        root_extra={f"{CORE}/src/app/moved_from.py": body},
+        build_extra={f"{CORE}/src/app/moved_to.py": body},
+    )
+    plan = plan_framework_promotion(w.root, w.build)
+    passed(go(w, plan))
+    assert f"Carried: {plan.summary()}." in message(w)
+    changes = committed(w)
+    assert changes[f"{CORE}/src/app/moved_from.py"] == "D"
+    assert changes[f"{CORE}/src/app/moved_to.py"] == "A"
+
+
+def test_a_build_link_is_carried_as_a_link(tmp_path):
+    w = fw_world(tmp_path, build_extra={"scripts/alias.py": Link("../modules/core/src/app/x.py")})
+    passed(go(w))
+    assert (w.root / "scripts/alias.py").is_symlink()
+    assert (w.root / "scripts/alias.py").readlink().as_posix() == "../modules/core/src/app/x.py"
+
+
+def test_a_dry_run_plans_every_step_and_writes_nothing(tmp_path, wire):
+    w = fw_world(tmp_path)
+    before = (head(w.root), snapshot(w.root), (w.root / "pyproject.toml").read_text())
+    result = go(w, dry_run=True)
+    assert {s.status for s in result.steps} == {"PLANNED"} and len(result.steps) == 9
+    assert (head(w.root), snapshot(w.root), (w.root / "pyproject.toml").read_text()) == before
+    assert wire.calls == []
+
+
+# ---- 21, 22: the namespace ----------------------------------------------------------------------
 
 
 def test_21_a_delta_build_lands_at_src_app_with_its_imports_renamed(tmp_path):
-    fw = make_framework(tmp_path)
-    assert promote_framework(fw.root, fw.build, fw.plan()).success
-    assert blob(fw.root, "HEAD", "modules/core/src/app/engine.py").startswith("from app.core import util\n")
-    assert blob(fw.root, "HEAD", "scripts/tool.py") == "import app.orchestrator\n"
-    assert blob(fw.root, "HEAD", "modules/core/pyproject.toml") == module_pyproject("core", "app")
-    assert not [path for path in tracked(fw.root) if "src/delta" in path]
-
-
-# --------------------------------------------------------------------------------------------
-# Property 22: the namespace verification
-# --------------------------------------------------------------------------------------------
-
-
-def test_22_a_surviving_delta_import_in_a_native_build_fails_before_the_wire(tmp_path, wire):
-    fw = make_framework(
-        tmp_path, native=True, build_extra={"modules/core/src/app/bad.py": "import delta.core\n"}
+    script = "from delta.core import x\nfrom pathlib import Path\n\nP = Path('modules') / 'delta'\n"
+    w = fw_world(tmp_path, delta=True, build_extra={"scripts/run.py": script})
+    passed(go(w))
+    assert (w.root / f"{CORE}/src/app/x.py").read_text() == "from app.orchestrator import y\n\nX = 'new'\n"
+    assert (w.root / "scripts/run.py").read_text() == script.replace("delta.core", "app.core").replace(
+        "'delta'", "'app'"
     )
-    result = promote_framework(fw.root, fw.build, fw.plan())
-    assert not result.success
-    assert result.status_of("carve:verify_namespace") == FAIL
-    assert "modules/core/src/app/bad.py" in result.errors[0]
-    assert head(fw.root) == fw.close
-    assert wire.calls == []
-    assert all(statuses(result)[name] == "SKIP" for name in [*WIRE_STEPS, "seal:commit"])
+    assert '{include = "app"' in (w.root / "pyproject.toml").read_text()
+    assert not [path for path in tracked(w) if "src/delta" in path]
 
 
-def test_22_the_sweep_reads_only_the_trees_own_files(tmp_path, wire):
-    fw = make_framework(tmp_path, native=True)
-    # An ignored file under modules/ is never swept: the sweep asks git, never walks the tree.
-    write(fw.root, ".gitignore", "data/\n.env\n__pycache__/\nmodules/core/src/app/ignored.py\n")
-    commit_only(fw.root, "ignore a file", ".gitignore")
-    write(fw.root, "modules/core/src/app/ignored.py", "import delta.core\n")
-    result = promote_framework(fw.root, fw.build, fw.plan())
-    assert result.success, result.errors
-
-
-# --------------------------------------------------------------------------------------------
-# Property 23: the steps and resume
-# --------------------------------------------------------------------------------------------
-
-
-def test_23_a_failed_wire_step_commits_nothing_and_resume_from_wire_commits_once(tmp_path, wire):
-    fw = make_framework(tmp_path)
-    wire.fail = "docker compose down"
-    failed = promote_framework(fw.root, fw.build, fw.plan())
-    assert not failed.success
-    assert failed.status_of("wire:docker_rebuild") == FAIL
-    assert head(fw.root) == fw.close
-
-    wire.fail = None
-    build_head = head(fw.build_dir)
-    result = promote_framework(fw.root, fw.build, None, resume_from="wire")
-    assert result.success, result.errors
-    assert result.status_of("carve:write") == "SKIP"
-    assert parent(fw.root) == fw.close
-    lines = message(fw.root).rstrip("\n").splitlines()
-    assert f"Build: {BUILD}, HEAD {build_head}." in lines
-    assert f"Planned from: Alpha {fw.source}." in lines
-    assert f"Gates: GATE_Alpha_{BUILD}.md PASS." in lines
-    assert f"Close packet: {fw.close}." in lines
-    assert f"Threshold: {THRESHOLD}." in lines
-    assert f"Plan-Source: {fw.source}" in lines
-    assert lines[-1] == f"Promoted-Build: {BUILD}"
-    assert trailer(fw.root, "HEAD", "Plan-Source") == fw.source
-
-
-def test_23_the_resumed_message_matches_a_planned_ones(tmp_path, wire):
-    planned = make_framework(tmp_path / "a")
-    plan = planned.plan()
-    assert promote_framework(planned.root, planned.build, plan).success
-
-    resumed = make_framework(tmp_path / "b")
-    wire.fail = "docker compose down"
-    assert not promote_framework(resumed.root, resumed.build, resumed.plan()).success
-    wire.fail = None
-    assert promote_framework(resumed.root, resumed.build, None, resume_from="wire").success
-
-    def shape(fw: Framework) -> list[str]:
-        text = message(fw.root)
-        for value in (fw.close, fw.source, head(fw.build_dir)):
-            text = text.replace(value, "<sha>")
-        return text.splitlines()
-
-    assert shape(resumed) == shape(planned)
-
-
-def test_23_a_window_reaching_carve_write_with_no_plan_fails_naming_the_plan(tmp_path, wire):
-    fw = make_framework(tmp_path)
-    before = snapshot(fw.root)
-    result = promote_framework(fw.root, fw.build, None, resume_from="carve")
-    assert result.status_of("carve:write") == FAIL
-    assert "needs the plan" in result.errors[0]
-    assert snapshot(fw.root) == before
+def test_22_a_surviving_delta_import_in_an_app_native_build_fails_the_sweep(tmp_path, wire):
+    w = fw_world(tmp_path, build_extra={f"{CORE}/src/app/new.py": "from delta.core import x\n"})
+    result = go(w)
+    detail = failure(result, "carve:verify_namespace")
+    assert f"{CORE}/src/app/new.py:1: import from the delta package (delta.core)" in detail
+    assert head(w.root) == w.close
     assert wire.calls == []
 
 
-def test_23_resume_from_reads_no_refusal(tmp_path, monkeypatch):
-    fw = make_framework(tmp_path)
-    plan = fw.plan()
-
-    def refuse(*args, **kwargs):
-        raise AssertionError("resuming never plans")
-
-    monkeypatch.setattr(inplace, "plan_framework_promotion", refuse)
-    assert promote_framework(fw.root, fw.build, plan, stop_after="carve").success
-    assert promote_framework(fw.root, fw.build, None, resume_from="carve:verify_namespace").success
-    assert parent(fw.root) == fw.close
+def test_the_sweep_reads_the_trees_own_files_never_an_ignored_one(tmp_path):
+    w = fw_world(tmp_path)
+    put(w.root, {f"{CORE}/.venv/lib.py": "import delta\n"})
+    passed(go(w))
 
 
-def test_23_a_path_staged_by_hand_before_resume_from_seal_fails_naming_it(tmp_path):
-    fw = make_framework(tmp_path)
-    stopped = promote_framework(fw.root, fw.build, fw.plan(), stop_after="wire:verify_container_import")
-    assert stopped.success
-    assert stopped.status_of("seal:commit") == "SKIP"
-    assert head(fw.root) == fw.close
-    write(fw.root, "docs/foreign.txt", "foreign\n")
-    git(fw.root, "add", "docs/foreign.txt")
-    result = promote_framework(fw.root, fw.build, None, resume_from="seal:commit")
-    assert result.status_of("seal:commit") == FAIL
-    assert "docs/foreign.txt" in result.errors[0]
-    assert head(fw.root) == fw.close
+def test_the_sweep_names_the_first_eight_findings(tmp_path):
+    body = "".join(f"import delta.m{n}\n" for n in range(10))
+    w = fw_world(tmp_path, build_extra={f"{CORE}/src/app/new.py": body})
+    detail = failure(go(w), "carve:verify_namespace")
+    assert "(delta.m7)" in detail and "(delta.m8)" not in detail
+    assert "(and 2 more)" in detail
 
 
-def test_23_no_commit_before_seal(tmp_path):
-    fw = make_framework(tmp_path)
-    result = promote_framework(fw.root, fw.build, fw.plan(), stop_after="wire")
-    assert result.success
-    assert head(fw.root) == fw.close
-    assert git(fw.root, "diff", "--cached", "--name-only").stdout == ""
+# ---- 23: a failed step, the resume and a foreign staged path ------------------------------------
 
 
-def test_23_the_dry_run_records_every_step_planned_and_writes_nothing(tmp_path, wire):
-    fw = make_framework(tmp_path)
-    before = snapshot(fw.root)
-    result = promote_framework(fw.root, fw.build, fw.plan(), dry_run=True)
-    assert [step.status for step in result.steps] == ["PLANNED"] * len(STEP_NAMES)
-    assert snapshot(fw.root) == before
-    assert wire.calls == []
+def test_23_a_failed_wire_commits_nothing_and_a_resume_with_no_plan_commits_once(tmp_path, wire):
+    w = fw_world(tmp_path, build_extra={".ai/reports/GATE_Alpha_OPERATOR_PASS.md": gate_report("PASS")})
+    wire.fail_on = "compose up"
+    result = go(w)
+    assert "boom" in failure(result, "wire:docker_rebuild")
+    assert result.status_of("seal:commit") == "SKIP"
+    assert head(w.root) == w.close
+
+    wire.fail_on = None
+    passed(go(w, resume_from="wire"))
+    assert parent_of_head(w) == w.close
+    text = message(w)
+    assert f"Build: b1, HEAD {w.build_head}." in text
+    assert f"Planned from: Alpha {w.base}." in text
+    assert f"Close packet: {w.close}." in text
+    assert "Gates: GATE_Alpha_OPERATOR_PASS.md PASS." in text
+    assert "Threshold: v1." in text
+    assert text.endswith(f"Plan-Source: {w.base}\nPromoted-Build: b1\n")
+    assert committed(w)[f"{CORE}/src/app/repo_only.py"] == "D"
 
 
-# --------------------------------------------------------------------------------------------
-# Property 24: the refusals, each its own case
-# --------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("selector", ["carve", "carve:write"])
+def test_23_a_window_reaching_carve_write_with_no_plan_fails_naming_the_plan(tmp_path, selector):
+    w = fw_world(tmp_path)
+    result = go(w, resume_from=selector)
+    assert "carve:write needs the plan" in failure(result, "carve:write")
+    assert head(w.root) == w.close and status(w.root) == ""
 
 
-def refused(fw: Framework, wire: Wire, error: type[Exception], match: str) -> str:
-    """`promote_framework` with no plan refuses with `match`; HEAD and status unchanged, no wire."""
-    before = (head(fw.root), status(fw.root), snapshot(fw.root))
-    with pytest.raises(error) as caught:
-        promote_framework(fw.root, fw.build, None)
-    assert match in str(caught.value)
-    assert (head(fw.root), status(fw.root), snapshot(fw.root)) == before
+def test_23_framework_steps_with_no_plan_refuses_to_write(tmp_path):
+    steps = framework_steps(tmp_path, "b1", None)
+    with pytest.raises(ValueError, match="needs the plan"):
+        steps[0].run()
+
+
+def _stopped_before_the_seal(tmp_path) -> World:
+    w = fw_world(tmp_path)
+    passed(go(w, stop_after="wire:verify_container_import"))
+    assert head(w.root) == w.close
+    return w
+
+
+def _stage(w: World, *paths: str) -> None:
+    for path in paths:
+        put(w.root, {path: "foreign\n"})
+        git(w.root, "add", path)
+
+
+def test_23_a_path_staged_by_hand_is_named_and_never_committed(tmp_path):
+    w = _stopped_before_the_seal(tmp_path)
+    _stage(w, "docs/foreign.txt")
+    detail = failure(go(w, resume_from="seal:commit"), "seal:commit")
+    assert "docs/foreign.txt" in detail
+    assert head(w.root) == w.close
+
+
+def test_23_several_foreign_paths_are_named_sorted(tmp_path):
+    w = _stopped_before_the_seal(tmp_path)
+    _stage(w, "docs/zz.txt")
+    _stage(w, "docs/aa.txt")
+    detail = failure(go(w, resume_from="seal:commit"), "seal:commit")
+    assert "docs/aa.txt, docs/zz.txt" in detail
+    assert head(w.root) == w.close
+
+
+def test_23_a_hand_rename_cannot_hide_the_path_it_removed(tmp_path):
+    w = _stopped_before_the_seal(tmp_path)
+    git(w.root, "mv", ".ai/_directives/Alpha.md", "modules/moved.md")
+    detail = failure(go(w, resume_from="seal:commit"), "seal:commit")
+    assert ".ai/_directives/Alpha.md" in detail
+    assert head(w.root) == w.close
+
+
+def test_23_a_resume_over_a_carry_already_staged_commits_it(tmp_path):
+    w = _stopped_before_the_seal(tmp_path)
+    git(w.root, "add", "-A", "modules")
+    passed(go(w, resume_from="seal:commit"))
+    assert committed(w)[f"{CORE}/src/app/repo_only.py"] == "D"
+    assert status(w.root) == ""
+
+
+# ---- 24, 69: the refusals -----------------------------------------------------------------------
+
+
+def refused(w: World, wire: Wire, text: str) -> str:
+    before = (head(w.root), status(w.root))
+    with pytest.raises((ValueError, FileNotFoundError)) as caught:
+        go(w)
+    assert text in str(caught.value)
+    assert (head(w.root), status(w.root)) == before
     assert wire.calls == []
     return str(caught.value)
 
 
-def test_24_refuses_a_build_that_does_not_exist(tmp_path, wire):
-    fw = make_framework(tmp_path)
-    fw.build = "no-such-build"
-    refused(fw, wire, ValueError, "no build no-such-build")
+def test_24_a_satellite_build_is_refused(tmp_path, wire):
+    w = fw_world(tmp_path)
+    put(w.build_dir, {".ai/source_root": str(w.root)})
+    refused(w, wire, "is a satellite build")
 
 
-def test_24_refuses_a_satellite_build(tmp_path, wire):
-    fw = make_framework(tmp_path)
-    write(fw.build_dir, ".ai/source_root", "/somewhere/else\n")
-    commit_all(fw.build_dir, "record a source root")
-    refused(fw, wire, ValueError, "is a satellite build")
+def test_24_a_modified_tracked_file_is_refused(tmp_path, wire):
+    w = fw_world(tmp_path)
+    (w.root / "README.md").write_text("edited\n")
+    refused(w, wire, "is not clean")
 
 
-def test_24_refuses_a_root_that_is_not_a_git_repository(tmp_path, wire):
-    fw = make_framework(tmp_path)
-    shutil.rmtree(fw.root / ".git")
+def test_24_another_branch_is_refused(tmp_path, wire):
+    w = fw_world(tmp_path)
+    git(w.root, "checkout", "-b", "feature")
+    refused(w, wire, "not its working branch main")
+
+
+def test_24_no_close_packet_is_refused(tmp_path, wire):
+    w = fw_world(tmp_path, close=False)
+    refused(w, wire, "no Close-Packet: b1 commit")
+
+
+def test_24_an_unclassified_build_path_is_refused(tmp_path, wire):
+    w = fw_world(tmp_path, build_extra={"stray.txt": "x\n"})
+    refused(w, wire, "stray.txt (build)")
+
+
+def test_24_a_build_with_no_compose_file_is_refused(tmp_path, wire):
+    w = fw_world(tmp_path, build_extra={"docker-compose.yml": None})
+    refused(w, wire, "source is missing docker-compose.yml")
+
+
+def test_24_a_hand_edit_recording_a_commit_the_root_does_not_hold_is_refused(tmp_path, wire):
+    w = fw_world(tmp_path)
+    missing = "1" * 40
+    git(w.build_dir, "commit", "--allow-empty", "-m", "plan: edit the rows", "-m", f"Source-Commit: {missing}")
+    refused(
+        w,
+        wire,
+        f"the plan commit {head(w.build_dir)[:12]} records Source-Commit: {missing}, "
+        f"which is not an ancestor of {w.root}'s HEAD",
+    )
+
+
+def test_a_missing_build_is_refused_first(tmp_path, wire):
+    w = fw_world(tmp_path)
+    w.build = "ghost"
+    refused(w, wire, f"no build ghost under {w.root}/data/")
+
+
+@pytest.mark.parametrize(
+    "manifest, text",
+    [(None, "no hard-assets.toml"), (BUILD_OWNED, "no [satellite] table")],
+)
+def test_a_root_without_a_satellite_manifest_is_refused(tmp_path, wire, manifest, text):
+    w = fw_world(tmp_path)
+    if manifest is None:
+        (w.root / "hard-assets.toml").unlink()
+    else:
+        (w.root / "hard-assets.toml").write_text(manifest)
+    refused(w, wire, text)
+
+
+def test_69_the_first_refusals_come_in_their_order(tmp_path, wire):
+    root = tmp_path / "fw"
+    build_dir = root / "data" / "b1"
+    put(build_dir, {".ai/source_root": "/elsewhere-root-x"})
+    with pytest.raises(ValueError, match="is a satellite build"):
+        promote_framework(root, "b1", None)
+    (build_dir / ".ai" / "source_root").unlink()
     with pytest.raises(ValueError, match="not a git repository"):
-        promote_framework(fw.root, fw.build, None)
+        promote_framework(root, "b1", None)
     assert wire.calls == []
 
 
-def test_24_refuses_a_build_with_no_docker_compose(tmp_path, wire):
-    fw = make_framework(tmp_path, build_drop=("docker-compose.yml",))
-    refused(fw, wire, FileNotFoundError, "has no docker-compose.yml")
+# ---- 30: the plan source ------------------------------------------------------------------------
 
 
-def test_24_refuses_a_root_manifest_with_no_satellite_table(tmp_path, wire):
-    fw = make_framework(tmp_path)
-    text = framework_manifest().replace(f'[satellite]\nthreshold = "{THRESHOLD}"\n', "")
-    write(fw.root, "hard-assets.toml", text)
-    refused(fw, wire, ValueError, "[satellite]")
-
-
-def test_24_refuses_a_modified_tracked_file(tmp_path, wire):
-    fw = make_framework(tmp_path)
-    write(fw.root, "README.md", "edited\n")
-    refused(fw, wire, ValueError, "is not clean")
-
-
-def test_24_refuses_another_branch(tmp_path, wire):
-    fw = make_framework(tmp_path)
-    git(fw.root, "checkout", "-q", "-b", "other")
-    refused(fw, wire, ValueError, "is on other, not its working branch main")
-
-
-def test_24_refuses_no_close_packet(tmp_path, wire):
-    fw = make_framework(tmp_path, close=False)
-    refused(fw, wire, ValueError, f"no Close-Packet: {BUILD} commit")
-
-
-def test_24_refuses_an_unclassified_build_path(tmp_path, wire):
-    fw = make_framework(tmp_path, build_extra={"weird/thing.txt": "?\n"})
-    refused(fw, wire, ValueError, "weird/thing.txt (build)")
-
-
-def test_24_refuses_a_hand_edit_recording_a_commit_the_root_does_not_hold(tmp_path, wire):
-    fw = make_framework(tmp_path)
-    edit = commit_all(
-        fw.build_dir,
-        trailer_message("plan: hand edit Alpha", Source_Commit=FAKE_SHA),
-        allow_empty=True,
+def test_30_the_release_publishes_an_amended_directive_as_planned(tmp_path):
+    w = fw_world(tmp_path)
+    passed(go(w))
+    assert git(w.root, "log", "-1", "--format=%(trailers:key=Plan-Source,valueonly)").stdout.strip() == w.base
+    plan_rule = _rule('[".ai/_directives/**"]', owner="repo", publish='"plan"')
+    put(
+        w.root,
+        {"hard-assets.toml": fw_manifest(first=plan_rule), ".ai/_directives/Alpha.md": "alpha amended\n"},
     )
-    text = refused(fw, wire, ValueError, "is not an ancestor")
-    assert text == (
-        f"the plan commit {edit[:12]} records Source-Commit: {FAKE_SHA}, "
-        f"which is not an ancestor of {fw.root}'s HEAD"
-    )
+    git(w.root, "commit", "-am", "amend")
+    apply_release(plan_release(w.root, "v1"))
+    assert git(w.root, "show", "release:.ai/_directives/Alpha.md").stdout == "alpha as planned\n"
 
 
-def test_24_the_satellite_refusal_comes_before_the_root_refusals(tmp_path, wire):
-    fw = make_framework(tmp_path, close=False)
-    write(fw.build_dir, ".ai/source_root", "/somewhere/else\n")
-    commit_all(fw.build_dir, "record a source root")
-    git(fw.root, "checkout", "-q", "-b", "other")
-    refused(fw, wire, ValueError, "is a satellite build")
+# ---- 43, 44, 48 ---------------------------------------------------------------------------------
 
 
-def test_24_the_source_refusal_comes_before_the_carry_refusals(tmp_path, wire):
-    fw = make_framework(tmp_path, build_drop=("docker-compose.yml",), close=False)
-    write(fw.root, "README.md", "edited\n")
-    refused(fw, wire, FileNotFoundError, "has no docker-compose.yml")
+def test_43_an_untracked_repository_owned_file_the_build_tracks_stays_untracked(tmp_path):
+    w = fw_world(tmp_path, build_extra={"docs/notes.md": "the build's notes\n"})
+    put(w.root, {"docs/notes.md": "the root's notes\n"})
+    plan = plan_framework_promotion(w.root, w.build)
+    assert "docs/notes.md" in plan.untracked
+    passed(go(w, plan))
+    assert "docs/notes.md" not in committed(w)
+    assert untracked(w) == ["?? docs/notes.md"]
+    assert (w.root / "docs/notes.md").read_text() == "the root's notes\n"
 
 
-# --------------------------------------------------------------------------------------------
-# Property 43: staging isolation
-# --------------------------------------------------------------------------------------------
+def test_44b_a_plan_made_beforehand_is_the_plan_that_runs(tmp_path, monkeypatch):
+    w = fw_world(tmp_path)
+    plan = plan_framework_promotion(w.root, w.build)
+
+    def never(*args):
+        raise AssertionError("planned again")
+
+    monkeypatch.setattr(inplace, "plan_framework_promotion", never)
+    passed(go(w, plan))
+    assert parent_of_head(w) == w.close
 
 
-def test_43_seal_stages_only_build_owned_paths(tmp_path):
-    fw = make_framework(
+def test_48_the_manifests_name_reaches_the_pyproject_and_the_compose_file(tmp_path):
+    w = fw_world(tmp_path, manifest=fw_manifest(header='name = "directive-loop"'))
+    passed(go(w))
+    assert 'name = "directive-loop"\n' in (w.root / "pyproject.toml").read_text()
+    compose = (w.root / "docker-compose.yml").read_text().splitlines()
+    assert compose[0] == 'name: "directive-loop"'
+    assert compose[4] == f"      - {w.root}:/app"
+
+
+# ---- 76: the gates ------------------------------------------------------------------------------
+
+
+def test_76_the_gates_are_the_builds_operator_passes(tmp_path):
+    w = fw_world(
         tmp_path,
-        build_extra={"docs/notes.md": "the build's notes\n"},
-        untracked={"docs/notes.md": "the root's notes\n"},
+        root_extra={".ai/reports/GATE_Alpha_b1.md": gate_report("PASS")},
+        build_extra={
+            ".ai/reports/GATE_SD03a_OPERATOR_PASS.md": gate_report(
+                "FAIL", "**Accepted by the Operator:** fixed at promotion\n"
+            ),
+            ".ai/reports/GATE_SD01_OPERATOR_PASS.md": gate_report("PASS"),
+            ".ai/reports/GATE_SD02_NOTES.md": gate_report("FAIL"),
+        },
     )
-    plan = fw.plan()
-    assert plan.untracked == ["docs/notes.md"]
-    assert promote_framework(fw.root, fw.build, plan).success
-    assert "docs/notes.md" not in commit_files(fw.root)
-    assert "docs/notes.md" not in tree_of(fw.root)
-    assert git(fw.root, "status", "--porcelain", "--untracked-files=all").stdout == "?? docs/notes.md\n"
-    assert (fw.root / "docs/notes.md").read_text() == "the root's notes\n"
+    assert list(plan_framework_promotion(w.root, w.build).gates) == [
+        ("GATE_SD01_OPERATOR_PASS.md", "PASS"),
+        ("GATE_SD03a_OPERATOR_PASS.md", "FAIL (accepted by the Operator: fixed at promotion)"),
+    ]
 
 
-def test_43_a_resumed_seal_with_no_plan_stages_only_build_owned_paths(tmp_path, wire):
-    fw = make_framework(
-        tmp_path,
-        build_extra={"docs/notes.md": "the build's notes\n"},
-        untracked={"docs/notes.md": "the root's notes\n"},
+# ---- 78: the licence ----------------------------------------------------------------------------
+
+PROJECT = '[project]\nname = "b1"\nversion = "0.2.0"\n\n[tool.poetry]\npackages = []\n'
+LICENSED = fw_manifest(header='license = "Apache-2.0"')
+
+
+def test_78a_the_licence_is_inserted_into_the_root_pyproject_alone(tmp_path):
+    w = fw_world(tmp_path, manifest=LICENSED, build_extra={"pyproject.toml": PROJECT})
+    passed(go(w))
+    assert (w.root / "pyproject.toml").read_text() == (
+        '[project]\nlicense = "Apache-2.0"\nname = "fw"\nversion = "0.2.0"\n\n[tool.poetry]\npackages = []\n'
     )
-    wire.fail = "docker compose down"
-    assert not promote_framework(fw.root, fw.build, fw.plan()).success
-    wire.fail = None
-    assert promote_framework(fw.root, fw.build, None, resume_from="wire").success
-    assert "docs/notes.md" not in commit_files(fw.root)
-    assert git(fw.root, "status", "--porcelain", "--untracked-files=all").stdout == "?? docs/notes.md\n"
-    assert (fw.root / "docs/notes.md").read_text() == "the root's notes\n"
+    for module in (CORE, ORCH):
+        assert "license" not in (w.root / module / "pyproject.toml").read_text()
 
 
-# --------------------------------------------------------------------------------------------
-# Property 44 (b): the plan given is the plan that runs
-# --------------------------------------------------------------------------------------------
+def test_78b_a_licence_line_is_replaced_in_place(tmp_path):
+    body = PROJECT.replace('version = "0.2.0"\n', 'version = "0.2.0"\nlicense = "MIT"\n')
+    w = fw_world(tmp_path, manifest=LICENSED, build_extra={"pyproject.toml": body})
+    passed(go(w))
+    assert (w.root / "pyproject.toml").read_text() == body.replace('"MIT"', '"Apache-2.0"').replace(
+        'name = "b1"', 'name = "fw"'
+    )
 
 
-def test_44b_a_plan_made_beforehand_runs_without_replanning(tmp_path, monkeypatch):
-    fw = make_framework(tmp_path)
-    plan = fw.plan()
-
-    def refuse(*args, **kwargs):
-        raise AssertionError("the given plan is never re-planned")
-
-    monkeypatch.setattr(inplace, "plan_framework_promotion", refuse)
-    result = promote_framework(fw.root, fw.build, plan)
-    assert result.success, result.errors
-    assert parent(fw.root) == fw.close
+def test_78c_with_no_key_only_the_name_is_rewritten(tmp_path):
+    w = fw_world(tmp_path, build_extra={"pyproject.toml": PROJECT})
+    passed(go(w))
+    assert (w.root / "pyproject.toml").read_text() == PROJECT.replace('name = "b1"', 'name = "fw"')
 
 
-# --------------------------------------------------------------------------------------------
-# Property 48: the root's name
-# --------------------------------------------------------------------------------------------
+def test_78d_a_file_with_no_project_table_refuses_the_plan(tmp_path):
+    w = fw_world(tmp_path, manifest=LICENSED)
+    before = (head(w.root), status(w.root))
+    with pytest.raises(ValueError, match=r"has no \[project\] table"):
+        plan_framework_promotion(w.root, w.build)
+    assert (head(w.root), status(w.root)) == before
 
 
-def test_48_the_manifest_name_names_pyproject_and_compose(tmp_path):
-    fw = make_framework(tmp_path, name="directive-loop")
-    assert promote_framework(fw.root, fw.build, fw.plan()).success
-    assert 'name = "directive-loop"' in blob(fw.root, "HEAD", "pyproject.toml").splitlines()
-    text = blob(fw.root, "HEAD", "docker-compose.yml")
-    assert text.splitlines()[0] == 'name: "directive-loop"'
-    assert f"      - {fw.root}:/app\n" in text
-    assert f"      - {fw.root}/data:/app/data\n" in text
-    assert str(fw.build_dir) not in text
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        (
+            '[tool.a]\nlicense = "keep"\n[project]\nname = "n"\n[tool.b]\nlicense = "keep"\n',
+            '[tool.a]\nlicense = "keep"\n[project]\nlicense = "X"\nname = "n"\n[tool.b]\nlicense = "keep"\n',
+        ),
+        ("[project]", '[project]\nlicense = "X"'),
+    ],
+)
+def test_write_license_touches_the_project_table_alone(text, expected):
+    assert write_license(text, "X") == expected
 
 
-def test_48_without_a_name_both_read_the_roots_directory_name(tmp_path):
-    fw = make_framework(tmp_path)
-    assert promote_framework(fw.root, fw.build, fw.plan()).success
-    assert 'name = "fw"' in blob(fw.root, "HEAD", "pyproject.toml").splitlines()
-    assert blob(fw.root, "HEAD", "docker-compose.yml").splitlines()[0] == 'name: "fw"'
+# ---- the module ---------------------------------------------------------------------------------
 
 
-# --------------------------------------------------------------------------------------------
-# Property 30: Plan-Source, and a release from the promoted root
-# --------------------------------------------------------------------------------------------
+def test_the_lockfiles_are_the_roots_then_one_per_module():
+    assert LOCKFILES == ("poetry.lock", *(f"modules/{m}/poetry.lock" for m in promote_build.MODULES))
 
 
-def test_30_the_promotion_carries_plan_source_and_a_release_publishes_the_planned_directive(tmp_path):
-    fw = make_framework(tmp_path)
-    plan = fw.plan()
-    assert plan.plan_source == fw.source
-    assert promote_framework(fw.root, fw.build, plan).success
-    promotion = head(fw.root)
-    assert trailer(fw.root, promotion, "Plan-Source") == fw.source
-
-    write(fw.root, "hard-assets.toml", framework_manifest(plan_rule=True))
-    write(fw.root, ALPHA, "alpha v3, amended after the plan\n")
-    commit_only(fw.root, "the plan rule and an amended directive", "hard-assets.toml", ALPHA)
-
-    release = apply_release(plan_release(fw.root, "v1"))
-    assert blob(fw.root, release, ALPHA) == "alpha v1\n"
-    assert trailer(fw.root, release, "Plan-Source") == fw.source
+def test_the_module_imports_no_rich():
+    tree = ast.parse(Path(inplace.__file__).read_text(encoding="utf-8"))
+    imported = [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names]
+    imported += [node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)]
+    assert imported and not [name for name in imported if name.split(".")[0] == "rich"]

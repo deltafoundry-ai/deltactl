@@ -66,9 +66,9 @@ act on:
 
 ```
 context:
-  console:        /home/you/deltactl (git 1a2b3c4)
-  framework root: /home/you/directive-loop  (from $DELTA_FRAMEWORK_ROOT)
-  target project: my-app (<thread id>)  [session: .delta/session.json]
+  console: /home/you/deltactl (git 1a2b3c4)
+  framework root: /home/you/directive-loop (from $DELTA_FRAMEWORK_ROOT)
+  target project: my-app (thread <id>)  [session: .delta/session.json]
 ```
 
 The target project is the last build `deltactl plan` recorded in `.delta/session.json`, **in your
@@ -199,9 +199,10 @@ the operator runs (`gate`, below).
 | `deltactl promote tests --build <build>` | $0 | Report-only: tests the build redefines under the same name with a different body |
 | `deltactl promote build --from <build> --to <path>` | $0 | Turn a finished framework build into a new framework checkout at `<path>`, then carry over the current root's assets. Runs in steps: `--dry-run`, `--stop-after`, `--resume-from` |
 | `deltactl promote framework --build <build>` | $0 | The same, in place: promote a finished framework build into the framework repository as one commit; `--dry-run`, `-y`, `--stop-after`, `--resume-from` |
-| `deltactl promote satellite --build <build>` | $0 | Promote a finished satellite build into its repository as one commit, after listing the files it deletes or replaces; `--dry-run`, `-y` |
-| `deltactl promote release --tag <tag>` | $0 | Release a promoted tree's published paths on its release branch (`release` by default), with an annotated tag. It lists the README's references to unpublished paths, unreleased tags and the home directory. It never pushes |
-| `deltactl promote publish --tag <tag> --remote <name>` | $0 | Push exactly the release branch and that tag to a named remote, atomically and never forced; `--dry-run` reads the remote and pushes nothing |
+| `deltactl promote satellite --build <build>` | $0 | Promote a finished satellite build into its repository as one commit, with the build's milestones and retrospective under `.ai/reports/builds/<build>/`, after listing the files it deletes or replaces; `--dry-run`, `-y` |
+| `deltactl promote records --build <build>` | $0 | Commit a closed build's milestones and retrospective alone, under `.ai/reports/builds/<build>/`: for a build that is never promoted, or one promoted before promotion carried them; `--dry-run` |
+| `deltactl promote release --tag <tag>` | $0 | Release a promoted tree's published paths on its release branch (`release` by default), with an annotated tag. It lists the README's references to unpublished paths, unreleased tags and the home directory. `--docs` in place of `--tag` releases only the paths the manifest marks `docs = true`, with no tag. It never pushes |
+| `deltactl promote publish --remote <name> [--tag <tag>]` | $0 | Push exactly the release branch, and with `--tag` that tag, to a named remote, atomically and never forced. When the manifest sets `release_remote`, any other remote is refused. `--dry-run` reads the remote and pushes nothing |
 
 ## Layout
 

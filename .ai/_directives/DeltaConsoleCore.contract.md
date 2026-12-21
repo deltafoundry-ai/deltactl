@@ -111,7 +111,9 @@ handlers, are `delta_console/commands/core.py`'s.
 - **The command registry, REQUIRED tests, by property:**
   (1) over a temporary package holding command modules `b` and `a`, `discover_commands` calls `a`'s
       `register` before `b`'s and returns `["a", "b"]`;
-  (2) a module in that package with no `register` raises the `TypeError` naming the module;
+  (2) a module in that package with no `register` raises the `TypeError` naming the module, and so
+      does one whose `register` is not callable: `register = 5` in module `m` of package
+      `cmdpkg_noncall` raises exactly `cmdpkg_noncall.m has no register()`;
   (3) a leaf added by `command` and one added by `group(...).command` each reach their own handler
       through `main`, with the parsed arguments, and its return value is `main`'s; each leaf declares
       `--framework-root` with `default=argparse.SUPPRESS`;
@@ -205,7 +207,8 @@ parsing and before dispatch, runs in order:
 (`Path(raw).expanduser().resolve()`); a directory directly under `<root>/data/` becomes that
 build's name, and any other path is a `ValueError` whose message holds `directly under
 <root>/data` (exit `2`). A bare `.` or
-`..` is a path too, refused the same way: `<root>/data/..` is the framework root, its own git top
+`..` is a path too, refused the same way and before it is resolved, so a `.` given from inside
+`<root>/data/<b>`, where it resolves to that build, is refused too: `<root>/data/..` is the framework root, its own git top
 level, so a handler given it would act on every build (`gate cleanup --build ..` would plan the
 removal of every build's containers). Any other plain name is taken as given.
 `did_you_mean_build(framework_root, value) -> str`, defined in `cli.py`, is ` — did you mean
@@ -229,7 +232,9 @@ removal of every build's containers). Any other plain name is taken as given.
       retired flag is absent from the leaf's help;
   (6) a required `--build` that is absent exits `2` naming `--build <name> is required`;
   (7) `did_you_mean_build` names `--build <b>` for a build that is no directory from the cwd, and is
-      empty for a name with no build and for an existing directory.
+      empty for a name with no build and for an existing directory;
+  (8) from the cwd `<root>/data/<b>`, where `.` resolves to that build, a bare `.` and a bare `..`
+      each exit `2` naming `directly under <root>/data` with no handler run.
 
 **`--framework-root` on a subcommand.** The top-level parser declares `--framework-root` with
 `default=None`. Every leaf declares it through `_add_framework_root(parser)`, which the registry
@@ -252,7 +257,9 @@ every `gate` subcommand and `reap`, so no command that resolves a root rejects t
 **Session.** `session.py` persists operator context to a JSON file at `<cwd>/.delta/session.json`:
 fields `project: str | None`, `thread: str | None`, `directive: str | None`. Functions:
 `load_session() -> dict` (missing/unreadable file, or valid JSON that is not an object → all-None
-dict, never raises; an object's keys, unknown ones included, are returned as stored),
+dict, never raises; an object's keys, unknown ones included, are returned over the all-None
+defaults, `{"project": None, "thread": None, "directive": None, **stored}`, so a partial object
+still holds all three fields),
 `save_session(data: dict) -> None` (creates `.delta/` if absent), `update_session(**fields) ->
 dict` (merge + save + return). Session lets `run` reuse the `thread` a prior `plan` produced.
 `session.py` holds these three functions only; the role constants and helpers are
@@ -292,11 +299,12 @@ The single seam that shells into the factory. No factory Python is imported.
   resolve their root from that variable before their cwd, so the root the console resolved (§4.1,
   `--framework-root` included) reaches them; the shell's exported value never does.
 - `resolve_script(root: Path, key: str) -> Path` maps `key` → `root / SCRIPTS[key]`; raises
-  `FrameworkUnavailable` if the file does not exist.
+  `FrameworkUnavailable` if the file does not exist, its message exactly `framework script not
+  found: <root / SCRIPTS[key]>`.
 - `preflight(root: Path, key: str) -> Path` runs `["poetry", "run", "python", str(script),
   "--help"]` with `cwd=root`, `env=_factory_env(root)`, `timeout=120`, capturing output. Raises
   `FrameworkUnavailable` with a clear message on: `FileNotFoundError` ("poetry not found on PATH"),
-  `subprocess.TimeoutExpired` ("factory env unresponsive — try `poetry install`"), or non-zero
+  `subprocess.TimeoutExpired` (exactly "framework environment unresponsive — try `poetry install`"), or non-zero
   return code (include a tail of stderr; suggest `poetry install`). The output is captured as bytes
   (no `text=True`) and the tail decoded with `errors="replace"`, so a stderr byte that is not UTF-8
   is still the exit-3 `FrameworkUnavailable`, never a codec error. Returns the script path.
@@ -424,7 +432,8 @@ REQUIRED tests, each specified by the property it asserts (names are not prescri
 2. `planned_stems` is the plan overlays' stems, sorted; a `MILESTONE_PLAN_<stem>.md` at the build
    root is not one, and a build with no `.ai/milestones` has none.
 3. `gate_result` reads the word after `**Overall Result:**`, and `UNREADABLE` from a report
-   without the line.
+   without the line; the bold is part of the line, by value: `Overall Result: PASS` without it
+   reads `UNREADABLE`.
 4. `accepted_fail` returns the stripped reason, and None with no line, or with a reason that is
    empty, `-` or `—`.
 
@@ -459,7 +468,10 @@ dispatcher, and never resolve the root themselves. Streamed factory lines are ec
     framework root, so a relative path would name the wrong tree). The base is the operator's
     current directory, never the framework root: `Path(source).resolve()` and `--template <t>`, each only
     when given; without either the argv is unchanged. `init.py --source` takes the build's template
-    and its `blueprints/` and `scaffold/` from that root. With a source, the template is
+    and its `blueprints/` and `scaffold/` from that root. A source that resolves to the framework
+    root is refused first, before `source_template`, `preflight` and the script (`<root> is the
+    framework root: a framework build takes no --source; omit it`): `init.py` would record the root
+    as a satellite in `.ai/source_root`, and every role of the build would then be routed to it. With a source, the template is
     `source_template(source, template) -> str`, checked before `preflight` and the script:
     `template` when `<source>/scaffold/<template>/` is a directory, else `ValueError` (`<source>/scaffold/<t>
     does not exist: init.py would make a bare project (templates in <source>/scaffold: <names or
@@ -541,7 +553,8 @@ dispatcher, and never resolve the root themselves. Streamed factory lines are ec
        `compose_up` nor the foreman is called.
     6. With `NEXT_REPORT` set to a reporter, `plan` ends with its lines in place of the fixed
        next command, and `run` prints them after a foreman exit 0 and 2 and nothing after 1;
-       with `NEXT_REPORT` None, `plan` prints the fixed next command and `run` no report.
+       with `NEXT_REPORT` None, `plan` ends with the fixed next command, the line `Next:
+       deltactl run --build <name>`, and `run` prints no report.
     7. Core's command tests see Core's registrations alone, whatever command modules the tree
        holds: `main`'s discovery under them registers `commands.core` only, so a later
        directive's `register` (Cycle's sets `NEXT_REPORT` on every parse) never changes the hook a
@@ -551,7 +564,8 @@ dispatcher, and never resolve the root themselves. Streamed factory lines are ec
     None` is the hook DeltaConsoleCycle §4.4's `register` sets to `deltactl next`'s report.
     `print_next(framework_root, project)` prints each line `NEXT_REPORT(framework_root,
     project)` returns, and is a no-op when it is None. `plan`, after its last directive, prints
-    it in place of the fixed next command when it is set; `run` calls it after a foreman exit 0
+    it in place of the fixed next command (`Next: deltactl run --build <name>`) when it is set;
+    `run` calls it after a foreman exit 0
     (a finished build) or 2 (a pause). After exit 1, a failed milestone whose next step is its
     diagnosis, `run` prints none. No Core module imports `cycle`: the hook is the one way in.
 
@@ -612,7 +626,8 @@ rollup alike: a retry window that shares its start with the first owns only what
 END.
 `attribute_milestone(ts, windows) -> int | None` returns the
 index of the FIRST window whose `[start, end]` contains `ts` (`end=None` ⇒ open-ended), else `None`.
-Phase within a window is inferred from `user_prompt_submit` ordinal: the k-th prompt in a window maps
+Phase within a window is inferred from `user_prompt_submit` ordinal: the k-th prompt in a window, the
+prompts counted in timestamp order whatever order the records come in, maps
 to phase `min(k, 3)` (1 Implement / 2 Finalize / 3 Architecture) — best-effort, not asserted against
 a fixed count (recovery may repeat Phase 1). The count is per window, never per milestone index: a
 recovery retry's window starts again at Phase 1. A prompt in no window has `phase=None`.
@@ -638,7 +653,11 @@ recovery retry's window starts again at Phase 1. A prompt in no window has `phas
 phase: int | None = None, is_error: bool = False)`.
 
 **Render + loop.** `render_feed(events, console)` and `render_rollup(rollups, console)` draw with
-`rich` (milestone banners + per-tool ticks; a status/duration/tool-count rollup table). `async def
+`rich` (milestone banners + per-tool ticks; a status/duration/tool-count rollup table). Each feed
+line opens with the event's time in the host's local zone, `event.ts.astimezone()` as `%H:%M:%S`,
+never the UTC the logs record: the Operator compares it with their own clock. Each label
+and status reaches `rich` as literal text, through `rich.markup.escape`, never as markup: a tool
+named `[bold]x[/bold]` prints as written, and one holding `[/` cannot raise a `MarkupError`. `async def
 follow(project_dir: Path, *, thread: str | None = None, poll_s: float = 1.0, once: bool = False,
 from_start: bool = False, console=None, sleep=asyncio.sleep) -> int` is the entry: resolve sources,
 then — if `once`, read + `build_feed` + `render_feed` + `render_rollup` a single snapshot and return
@@ -738,7 +757,10 @@ runtime deps**. These commands are `$0`.
   (8) on a tree holding a `.env` and a `.gitignore` that does not list it, the scaffold commit
       tracks no `.env` and leaves the repo clean, and a later `add -A` commit (`abort_to_main`'s pin)
       tracks none either; a `.git/info/exclude` that already holds lines keeps each of them, in
-      order, with `/.env` after them on a line of its own.
+      order, with `/.env` after them on a line of its own; with no `.git/info/exclude` at all,
+      `exclude_seeded_env` creates it holding exactly `/.env\n`;
+  (9) `exclude_seeded_env` on a directory that is no git repository raises `RuntimeError` starting
+      `git rev-parse --git-path info/exclude failed in `, and writes nothing there.
 - `create_delta_branch(project_dir, project, *, now=None) -> str` — compute the name via
   `delta_branch_name`, `git checkout -b <name>`, return the name; a non-zero checkout raises
   `RuntimeError(f"git checkout -b <name> failed: <reason>")`, so `plan` never commits on `main`.
@@ -753,12 +775,12 @@ runtime deps**. These commands are `$0`.
   It NEVER deletes a branch and NEVER discards work.
 - `merge_to_main(project_dir, branch) -> None` — `git checkout main` then `git merge <branch>`; raise
   `RuntimeError` surfacing git's reason on a non-zero checkout (`git checkout main failed: …`, and
-  no merge is attempted) or a non-zero merge (`git merge failed: …`, a conflict's `CONFLICT` lines
-  included). A merge that stopped mid-way (`git rev-parse -q --verify MERGE_HEAD` succeeds) is
+  no merge is attempted) or a non-zero merge (`git merge <branch> failed: …`, a conflict's
+  `CONFLICT` lines included). A merge that stopped mid-way (`git rev-parse -q --verify MERGE_HEAD` succeeds) is
   aborted with `git merge --abort` before the raise, whose message then ends `; the merge was
   aborted, and main is unchanged`: `main` is left at its commit, clean, with no `MERGE_HEAD`, and
   the branch is unchanged, so the next `plan` is not refused far from its cause. An abort that
-  fails raises `git merge failed: <reason>; git merge --abort failed too, so main is mid-merge:
+  fails raises, naming no branch, `git merge failed: <reason>; git merge --abort failed too, so main is mid-merge:
   <reason>`. The caller prints the operator reminder.
 
 **§4.3 `plan` revision — multi-directive + branch lifecycle.** `plan`'s `--directive` becomes
@@ -775,10 +797,10 @@ with §4.3's argv, the directive as given (never resolved to an absolute path), 
 returns that code at once, with no `plan:` commit and no later directive; on exit 0 commit that
 plan onto the delta branch with `_git(project_dir, ["add", "-A"])` + `_git(project_dir, ["commit",
 "-m", f"plan: {Path(directive).stem}"])`, a directive with a source adding `"-m", f"Source-Commit:
-{sha}"` (below), either one exiting non-zero raising `RuntimeError(f"git
-<add|commit> failed: <reason>")`. The whole span lands on the one branch. Finish by printing the
+{sha}"` (below), either one exiting non-zero raising `RuntimeError(f"git <step> failed in
+<project_dir>: <reason>")`, `<step>` being `add -A` or `commit`. The whole span lands on the one branch. Finish by printing the
 milestone directory, then `print_next(root, <build>)` when `workflows.NEXT_REPORT` is set (§4.3),
-else the fixed next command (`deltactl run`).
+else the fixed next command, the line `Next: deltactl run --build <name>` (§4.3).
 
 **The carry check.** At (1c), `cmd_plan` runs the factory's carry check once per directive that
 has a golden sidecar, in order: `run_script(root, "check_carry", ["--directive", directive],
@@ -921,6 +943,11 @@ prescribed):
 (24) with a session file naming a build `b1` in the cwd and `<root>/data/b1` present, `deltactl plan
     --directive d`, `deltactl abort` and `deltactl finish`, each given no `--build`, exit 2 naming
     `--build <name> is required`, and no handler runs: only `run` takes its build from the session.
+(25) `planned_source(<root>, <root>/data/b, "d.md")` with `<root>/.git` a FILE (`gitdir: elsewhere`,
+    as a worktree's or a submodule's is) returns `(<root>, ["d.md", "d.contract.md",
+    "d.golden.md"])`: a `.git` that exists, file or directory, makes the root the source.
+(26) `source_commit(<a directory that is no git repository>, ["d.md"])`, where `git status`
+    exits non-zero with nothing on stdout, is `None`, never `""`.
 
 `@produces: DeltaConsole/gitflow.helpers`
 `@produces: DeltaConsole/gitflow.lifecycle`
@@ -1129,8 +1156,8 @@ gate step itself.
   failed: <stderr>)`), and so does one that times out (`git status timed out after 30 s`) or cannot
   start (`git status failed: <error>`): never a traceback, and the record is still written and
   committed (KC7-11's class), then the
-  summary `=== cleanup: <n> removed, <m> failed`, with ` — not clean` appended unless it returns
-  0. It then records the run: `write_cleanup_record(build_dir, lines, rc, run, now)` appends to
+  summary `=== cleanup: <n> removed, <m> failed`, with ` — not clean` appended unless it
+  returns 0. It then records the run: `write_cleanup_record(build_dir, lines, rc, run, now)` appends to
   `<build>/.ai/reports/gate_runs/CLEANUP.md` (created with a `# Gate cleanups` header) a section
   `## <YYYY-MM-DD HH:MM:SS> UTC — exit <rc>` with one `- ` line each for the summary (first,
   without its `=== cleanup: `), every
@@ -1213,8 +1240,12 @@ REQUIRED tests, each specified by the property it asserts (names are not prescri
    `<project>-delta-1` mounting its `modules/`, a venv directory, free networks, no stubs) prints
    nine PASS lines and returns 0, and no probe network remains.
 12. `.env`: a missing file, a missing `HOST_PROJECT_ROOT`, an empty `GOOGLE_API_KEY` and another tree's
-   root each STOP; quoted values pass; a decoy key value appears in no check's detail or remedy, on
-   any path.
+   root each STOP; quoted values pass, each pairing its own case: a double-quoted
+   `GOOGLE_API_KEY` with a single-quoted `HOST_PROJECT_ROOT`, and a single-quoted
+   `GOOGLE_API_KEY` with a double-quoted `HOST_PROJECT_ROOT`; a decoy key value appears in no
+   check's detail or remedy, on any path, and neither does another tree's `HOST_PROJECT_ROOT`
+   value: with `HOST_PROJECT_ROOT=/another-tree-root`, `/another-tree-root` is nowhere in the
+   output.
 13. `shell` passes with `HOST_PROJECT_ROOT` unset or equal to the build's root and FAILs when it names
    another tree or is exported empty.
 14. A missing tool STOPs naming it; without `docker` the daemon checks become one STOP and no
@@ -1257,10 +1288,16 @@ REQUIRED tests, each specified by the property it asserts (names are not prescri
    leaves every stub and staged input in place.
 27. A run removes in plan order (container, then each project's network and image), returns 0 and
    reports `git status: clean`; the subjects, the archive, `threads.db`, the runtime and another
-   build's resources remain.
+   build's resources remain. A run whose plan is empty, not a dry run, prints `nothing to remove`
+   and returns 0.
 28. A failed container removal prints its `[FAILED]` line and `subject containers remain`; a dirty
    tree alone returns 1 with no `[FAILED]` line; a failed image removal alone, on a clean tree,
-   returns 1.
+   returns 1. `apply_cleanup` on, in order, a container whose `rm -f` exits 1 (`no such
+   container`), a container that is removed, a stub file, a stub directory holding a
+   subdirectory, and a stub path that does not exist returns exactly two failures, the first
+   container's with docker's stderr and the missing stub's, in that order; the stub file and
+   the whole stub directory are gone, and every removal argv ran with `timeout=60` and
+   `stdin=DEVNULL`.
 29. `main(["gate", "cleanup", "--dry-run", ...])` dispatches with `dry_run=True`, and exits 2 naming a
    missing build.
 30. A gate run's log, and its output, begin with the stripped-names line: `none` with no calling
@@ -1328,7 +1365,9 @@ REQUIRED tests, each specified by the property it asserts (names are not prescri
     `RUNS.md` and the lock unchanged; (b) through `main`, exit 2 naming it; (c) a lock holding a dead
     pid, no digits, or nothing is taken over (`alive` consulted only for a pid), the run proceeds and
     records its row, and no lock is left; (d) while a script runs the lock holds the run's pid, and
-    it is gone after; (e) a run that raises removes its lock; (f) the lock comes before the layout
+    it is gone after; (e) a run that raises removes its lock, and with it the `RUNS_DIR` directory
+    it made for the lock, now empty: with a subject `subj-a-delta-1` still running, the run raises
+    naming it, runs no script, and leaves no `gate_runs/`; (f) the lock comes before the layout
     and carried checks: that case is written where each check exists, §4.8 REQUIRED 15 (M8) and
     §4.9 REQUIRED 17 (M9), never here, since this milestone's `cmd_gate_run` has neither keyword.
 42. A failing script does not stop the run: of two scripts, the first exiting 1, the second still
@@ -1339,6 +1378,20 @@ REQUIRED tests, each specified by the property it asserts (names are not prescri
     absolute path.
 44. With `CLAUDECODE` and `CLAUDE_PID` in the environment, the first line, to `out` and to the log,
     is exactly `[deltactl gate] calling-session variables stripped: CLAUDECODE, CLAUDE_PID`.
+45. The printed commands and headings, each by value, for build `b1`, each lettered item a case of
+    its own:
+    (a) `cmd_gate_run` prints the heading `=== deltactl gate run: b1`;
+    (b) `cmd_gate_status`'s first line is `=== deltactl gate status: b1`;
+    (c) `cmd_gate_preflight`'s first line is `=== deltactl gate preflight: b1`;
+    (d) `cmd_gate_cleanup --dry-run`'s first line is `=== deltactl gate cleanup: b1 (dry run)`;
+    (e) a running subject `subj2-delta-1` refuses the archive with exactly
+        `subject container subj2-delta-1 is running: nothing archived (stop it, or run deltactl gate cleanup)`;
+    (f) an interrupted script writes this line, a newline before it and after it, to `out`:
+        `[deltactl gate] interrupted: <script name> did not finish`;
+    (g) the foreign-subjects remedy reads
+        `the operator cleans them up from their own build (deltactl gate cleanup --build <that build>)`;
+    (h) the networks check's remedy, when too few probe networks are created, is
+        `the operator runs deltactl reap, then deltactl reap --yes`.
 
 `@produces: DeltaConsole/gate.discovery`
 `@produces: DeltaConsole/gate.subject_archive`
@@ -1354,7 +1407,8 @@ Every factory tree that ran `docker compose up` leaves a framework stack on the 
 lists them and, with `--yes`, removes those of finished trees. It never deletes a tree on disk.
 
 - `@dataclass(frozen=True) Stack(project, root, containers, running, networks, image)`.
-- `framework_stacks(run=subprocess.run) -> list[Stack]`, sorted by project: the containers of
+- `framework_stacks(run=subprocess.run) -> list[Stack]`, sorted by project, `[]` for a daemon with
+  no container (never an error: nothing to reap is no failure): the containers of
   `gate.docker_container_mounts(run)` grouped by `project`, skipping a container with no project,
   with a `modules_source` not ending in `/modules`, or matching the gate-subject pattern
   `/data/[^/]+/data/[^/]+/modules$`. A stack's `root: str` is the `modules_source`, without
@@ -1366,7 +1420,9 @@ lists them and, with `--yes`, removes those of finished trees. It never deletes 
   Every `docker` listing `reap` runs, these two and the closing network count included, goes
   through §4.6's `_docker_lines` (`stdin=DEVNULL`, `timeout=30`), and one exiting non-zero raises
   `RuntimeError` naming it.
-- `keep_reason(stack, framework_root) -> str | None`: `"the current framework root"` when
+- `keep_reason(stack, framework_root) -> str | None`, the first of these that holds, in this order
+  (a running stack at the current root reads the root's reason, never the running one):
+  `"the current framework root"` when
   `Path(root).resolve() == framework_root.resolve()`; `"a build of the current framework root"` when
   `framework_root.resolve() / "data"` is among `Path(root).resolve().parents`; `"a container is
   running"` when `running`; otherwise None (reapable). Containment is by path, never by string
@@ -1393,11 +1449,15 @@ daemon:
 1. Stacks group by project with their root, containers, networks and image; a gate subject, a
    container without a `/app/modules` mount and one without a compose project are in no stack; an
    absent image is None; a stack whose containers mount different trees takes its root from the
-   container the daemon lists first, whose name does not sort first.
+   container the daemon lists first, whose name does not sort first. A daemon with no container
+   gives `[]`.
 2. The current root's stack, a build of it, and a stack with a running container are kept with
    their reasons; a sibling tree whose path has the current root's as a string prefix is reapable.
    A stopped stack whose root is the current root, or a build of it, spelled through a symlink is
-   kept with the same reason.
+   kept with the same reason. The reasons come in their order: a running stack at the current root reads `the current
+   framework root`, and a running build of it `a build of the current framework root`. A stopped
+   tree under the current root but not under its `data/` (`<root>/elsewhere/b1`) is no build of
+   it, and is reapable.
 3. Without `--yes` every stack is listed with its verdict and no removal command runs.
 4. With `--yes` each reapable stack loses its container, then its network, then its image (no
    `-f`), and the kept stacks, gate subjects and other containers remain.
@@ -1408,7 +1468,10 @@ daemon:
 6. `reap` is a top-level subcommand; `main(["reap", ...])` dispatches with the framework root and
    `yes` False, and True under `--yes`.
 7. A `run` whose `docker ps -aq` exits non-zero makes `reap` raise `RuntimeError` before it lists
-   any stack: a daemon that does not answer is an error, never `0 stack(s)`.
+   any stack: a daemon that does not answer is an error, never `0 stack(s)`. So does a stack's
+   `network ls` listing, and its `image ls -q` listing, exiting non-zero with `daemon down`, each
+   its own case: `framework_stacks` raises naming `daemon down`, never a stack with no network or
+   no image.
 8. Every `docker` call a `--yes` reap makes, each listing included, carries `stdin=DEVNULL` and a
    timeout, by value: 30 s for `docker ps -aq` and each `network ls`/`image ls` listing, 60 s for
    `docker inspect` and each removal; a closing `docker network ls -q` that exits non-zero raises
@@ -1549,7 +1612,9 @@ module that reaches no tracked file as a violation.
    contract with no §8.1 heading returns `None`; a §8.1 heading with no fenced block raises the
    message naming `§8.1`.
 2. Only the first block under the heading whose id is `8.1` is read: a fenced block under `## 8.`
-   before it, and one under `### 8.2` after it, are not.
+   before it, and one under `### 8.2` after it, are not. A deeper heading does not end the
+   section: under `### 8.1 Owned`, a `#### detail` heading and then a fenced block holding `kept`
+   give `fenced_block(text, "8.1") == ["kept"]`.
 3. `consumed_names` turns `from delta_console.framework import run_script, preflight  #
    DeltaConsoleCore DeltaConsole/framework.run_script` into two entries, `import
    delta_console.cli` into `("delta_console.cli", None)`, and an empty block into `[]`; a line
@@ -1559,21 +1624,35 @@ module that reaches no tracked file as a violation.
    is still read.
 5. Coverage, on a git repository the test makes: a tracked `delta_console/x.py` no contract owns is
    reported; the same file untracked is not; a tracked `README.md` is not; a file under an owned
-   directory path is owned.
+   directory path is owned. The violations are sorted by path, never in the order given: over
+   `["delta_console/z.py", "delta_console/b.py", "tests/t.py"]`, with `tests/t.py` and a missing
+   `delta_console/gone.py` owned, they are exactly `delta_console/b.py: no directive's §8.1 owns
+   it` then `delta_console/z.py: …`; an owned path that is absent is no violation.
 6. The boundary, on files A and B own: B's `from delta_console.a import f` is reported when B's
    §8.2 lacks it and clean when it lists it; `import delta_console.a` needs `import
    delta_console.a`; the same import inside a function body is checked; B's import of its own
    module is free; B's `from .a import f` in `delta_console/b.py` is checked as `delta_console.a`.
+   An aliased module import is judged without its alias: B's `import delta_console.a as mod`,
+   then `mod.f()` and `mod.anything`, is clean when B's §8.2 lists `import delta_console.a`.
+   A `from ..a import f` in Core's `delta_console/sub/deep.py` strips one more component and is
+   checked as `delta_console.a`: exactly `delta_console/sub/deep.py:1: from delta_console.a
+   import f reaches A; Core's §8.2 does not list it`.
 7. B's `from delta_console import a`, with `delta_console/a.py` A's and `delta_console/__init__.py`
    Core's, is checked against A as `("delta_console", "a")`, and is clean when B's §8.2 lists `from
    delta_console import a`; `tests/test_b.py`'s `from tests.gitrepo import init_repo` reaches
    `tests/gitrepo.py`; its `from gitrepo import init_repo` is the violation saying `import it as
-   tests.gitrepo`; `import json` is not checked.
+   tests.gitrepo`; `import json` is not checked. A file beside the importer that no contract owns
+   is no violation: `tests/test_b.py`'s `import helper`, with `tests/helper.py` tracked and
+   unowned, gives `[]`.
 8. A tracked owned `.py` file that does not parse is one violation naming it, never a traceback.
 9. On a satellite build whose newest `plan: ` commit carries `Source-Commit: <s>`, `check_layout`
    reads the contracts at `<s>`: a contract the satellite's working tree changed after `<s>` is not
    read, and the result's `source` names `<s>`'s first twelve characters; with no such commit it
-   reads the working tree and says so.
+   reads the working tree and says so. `plan_source_commit` on a directory outside any repository
+   raises `RuntimeError` naming git's stderr (`not a git repository`). A reader's error reaches
+   `check_layout`'s caller: `read_contracts(<repo>, <forty zeros>)` raises `RuntimeError`, and
+   `check_layout` over contracts `X` owning `delta_console/x.py` and `Y` owning `delta_console/`
+   raises the `ValueError` naming `is owned by both X and Y`, never an empty layout.
 10. Through `cmd_gate_run` with an injected `layout`: one violation prints the violation line and
     `[deltactl gate] FAILED layout check: 1 violation(s); no gate script run`, returns 1, runs no
     script, moves no subject and writes no `RUNS.md`; a clean result prints its `clean` line before
@@ -1598,6 +1677,13 @@ module that reaches no tracked file as a violation.
 15. The run lock comes before the layout check (§4.6 REQUIRED 41(f)): with a lock holding a live pid
     and an injected `layout` reporting a violation, `cmd_gate_run` raises `RuntimeError` naming the
     pid, `layout` is never called, no `layout` line is printed, and the lock is unchanged.
+16. Through `cmd_gate_run` with an injected `layout` naming no directive but holding a violation
+    (`LayoutResult(source="S", directives=[], owned=0, violations=["x: stray"])`): no directive
+    outranks the violations, so it prints `[deltactl gate] layout: no directive in S declares §8.1
+    owned files; nothing checked`, prints no violation line, runs the scripts and returns `0`.
+17. No flag skips the check: `cmd_gate_run`'s `layout` parameter defaults to `check_layout`
+    itself, and `deltactl gate run --help` names `--build` and holds neither `layout` nor `skip`,
+    case ignored.
 
 `@produces: DeltaConsole/layout.declarations`
 `@produces: DeltaConsole/layout.check`
@@ -1683,6 +1769,13 @@ Without a scope, `init` is unchanged.
   does.
 - **The routing rule, replayed.** `routed_text(contract_text: str, golden_text: str) -> str`
   replays the planning engine's slicer (§9.2):
+  - the golden's code is masked first, as the engine masks it (SD-03a §4.3.4.1): `mask_code(text:
+    str) -> str`, defined in `scope.py`, returns `text` with code replaced by spaces, every length,
+    offset and newline kept. A line matching `^\s*`{3,}` toggles a fence (an unclosed fence runs
+    to the end), and it and every line inside are blanked; elsewhere each inline span matching
+    `(`+)([^`]*)\1` (backticks paired within one line) is blanked. The global line, the bullets
+    and their markers are read from the masked text, so a map quoted in code routes nothing; the
+    `*Carry:*` lines are read as written;
   - the global sections are the ids on the golden's first line matching `^\*\*Global
     sections:\*\*\s*(.+)$`;
   - a golden bullet opens on a line matching `^(\d+)\.\s` and runs to the next one; every
@@ -1787,15 +1880,23 @@ do NOT edit any other part of `cmd_init`, `cmd_plan` or `cmd_gate_run`.
    uncommitted edit to `delta_console/a.py` changes nothing in the plan.
 3. Each refusal of `plan_seed`, each its own case, by its message: an unknown stem, listing the
    contracts; a stem whose contract has no §8.1; a carried directive's declared file missing at
-   `HEAD`.
+   `HEAD`. They come in that order: on a checkout where A also owns a missing
+   `delta_console/gone.py` and C has no §8.1, scope `B, Zed, C` is refused naming `has no
+   contract`, scope `B, C` naming `declares no §8.1`, and scope `B` naming `lacks 1 file(s)`.
+   A refusal writes nothing: the checkout's parent directory lists the same entries after it, and
+   the checkout's status is clean.
 4. `apply_seed` writes each carried file's bytes from the object (an uncommitted edit in the
    checkout is not copied), keeps a `100755` file executable, writes `.ai/carried` with one
    `<blob>  <path>` line per file in path order, and makes one commit whose subject is `seed: carry
    2 file(s) for B` and whose trailers read `Seed-Source: <head>` and `Seed-Scope: B`; `seed_record`
    then returns that commit, source and scope, and returns `None` on a build with no seed commit.
+   A build seeded again, for `A`, after a later commit gives the newer seed commit and its scope
+   `["A"]`, never the first.
 5. `carried_changes` on a seeded build is `[]`; after one carried file is edited and another
    removed it is `["<edited>", "<removed> (missing)"]`; a build with no `.ai/carried` gives `[]`;
-   `check_carried` gives the listed count with them.
+   `check_carried` gives the listed count with them. On the seeded build, with its two carried
+   files present, `carried_changes` runs exactly one `["git", "hash-object", "--stdin-paths"]`,
+   never one per path.
 6. `init --scope B` with no `--source` raises its message before `preflight`, through `main(["init",
    "<name>", "--scope", "B"])` (exit 2, the message on stderr); with an unknown stem
    no script runs and no build is made; with a valid scope the seed commit follows the scaffold
@@ -1805,7 +1906,8 @@ do NOT edit any other part of `cmd_init`, `cmd_plan` or `cmd_gate_run`.
    `(Covers Contract §4.3)` marker on a bullet's SECOND line names a changed section; it does not
    change when a section no bullet and no global covers (`§9`) changes; `§4.2–§4.4` covers §4.3;
    `§4.2–§6`, `§4.2–3` and `§4.2-§3` each cover §4.3 and not §6 (no §3 exists); `§4.2–§7.1` covers neither §4.3
-   nor anything but its two ends.
+   nor anything but its two ends. A list splits on `+` and `,`: `(Covers Contract §4.1 + §4.4, §5)` covers
+   §4.1, §4.4 and §5, each an edit that changes it, and not §4.2.
 8. `scope_check` on a seeded satellite build whose checkout carries a promotion commit with
    `Plan-Source: <p>` before its seed source: with A's covered section edited since `<p>`, `changed`
    is `["A"]`; B, consuming from A a name whose tag sits in that section, is a consumer; C,
@@ -1813,7 +1915,9 @@ do NOT edit any other part of `cmd_init`, `cmd_plan` or `cmd_gate_run`.
    `untagged` name, is; `minimal` is their sorted union. A's tags are written as A's contract
    writes them, each a declaration line built as `` "`@" "produces: " + tag + "`" ``, with the bare
    `` `<tag>` `` also standing alone in an earlier, unchanged section, which `tag_section` passes
-   over.
+   over. A consumed tag whose declaration is gone at either version names no section, and its
+   consumer counts: with A's §4.2 edited and the declaration of `DeltaConsole/a.y` removed from
+   A's §4.3, the consumers are `["B", "C", "D"]`.
 9. With only A's §7.2 edited since `<p>`, `changed` and `minimal` are `[]` and `gates_rerun` is
    `["A"]`; with no `Plan-Source` reachable, every stem with a contract is changed.
 10. Each refusal of `scope_check` by its message: planned stems that differ from `Seed-Scope`; a
@@ -1853,6 +1957,29 @@ do NOT edit any other part of `cmd_init`, `cmd_plan` or `cmd_gate_run`.
 18. `scope_check` with only `<stem>.golden.md` edited in the checkout's working tree, its contract
     unchanged since `<p>`, lists that stem in `changed`: the golden now is read from the working
     tree, never at `<p>`.
+19. In `plan`, §4.3's refusal (1a) comes before the scope check: with a `scope` that would refuse
+    and a batch holding a directive its source's HEAD does not hold, `cmd_plan` raises (1a)'s
+    `RuntimeError` (`HEAD holds no <path>`, ending `commit it before planning`), `scope` is never
+    called, and the build stays on `main` with no delta branch and no planner run.
+20. `gates_rerun` counts a `§7.2` present at one end only, by value: with no `Plan-Source`
+    reachable, a checkout whose contracts A–D each hold a §7.2 gives `gates_rerun == ["A", "B",
+    "C", "D"]`; with `<p>` reachable and only A's §7.2 heading removed since `<p>`, it gives
+    `["A"]`.
+21. A `*Carry:*` line outside every golden bullet routes nothing: with `*Carry:* §4.3` above
+    bullet 1, which covers §4.1, `routed_text` is unchanged when §4.3 changes; the same line
+    inside bullet 1 makes it change.
+22. `plan_base(<checkout>, <seed source>)` is the newest `Plan-Source` reachable from the seed
+    source, never from HEAD: on the checkout of 8, it is `<p>` from the promotion commit; after a
+    newer commit carrying `Plan-Source: <forty f>`, it is `<forty f>` from HEAD and still `<p>`
+    from the earlier seed source; from `<p>` itself, and on a checkout with no promotion commit,
+    it is `None`.
+23. `scope_check` writes nothing into the source checkout: on the checkout of 8, with a build
+    seeded for `A` and A's §7.2 then edited and committed, `git status --porcelain` in the
+    checkout reads the same before and after the check (no `.ai/SCOPE.json` there).
+24. A coverage map quoted in code routes nothing: with bullet 1 covering §4.2 and holding on its
+    continuation line `` `   2. indented (Covers Contract §4.4)` ``, and a fenced block after the
+    bullets holding `3. **M3 - Fenced (Covers Contract §4.5).**` and `**Global sections:** §4.3`,
+    `routed_text` is unchanged when §4.3, §4.4 or §4.5 changes, and changes when §4.2 does.
 
 `@produces: DeltaConsole/seed.seed`
 `@produces: DeltaConsole/seed.carried`
@@ -1990,13 +2117,19 @@ A path the console forwards to a factory script (`plan --directive`, §4.3; `run
      and its timeout (REQUIRED).
   6. The command's name, by value (REQUIRED): `build_parser()[0].prog == "deltactl"`, and the
      repository's `pyproject.toml`, read with `tomllib`, has `[project] name = "deltactl"` and
-     `[project.scripts]` equal to `{"deltactl": "delta_console.cli:main"}`, with no `delta` key.
+     `[project.scripts]` equal to `{"deltactl": "delta_console.cli:main"}`, with no `delta` key;
+     and `build_parser()[0].description` is `deltactl: the operator console for Directive Loop.`,
+     which `main(["--help"])` prints.
+  7. A bare `deltactl` is argparse's usage error (`subparsers(dest="command", required=True)`):
+     `main([])` exits `2` at parsing, and its stderr says `command` is required.
 - **Session (§4.1):**
   1. `load_session()` on a missing file returns all-None and does not raise; so does a file of
      valid JSON that is not an object (`[]`, `null`, a number, a string).
   2. `update_session(thread="x")` round-trips through `.delta/session.json`.
   3. `run` over a session file of valid JSON that is not an object exits 2 naming the missing
      project (§4.5).
+  4. `load_session()` over a stored partial object `{"thread": "t", "extra": 1}` returns
+     `{"project": None, "thread": "t", "directive": None, "extra": 1}`, by value.
 - **Framework (§4.2):**
   1. `_framework_env()` drops `VIRTUAL_ENV`/`POETRY_ACTIVE`, `DELTA_SHELL_GUARD` and each Claude
      Code session variable (`CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_EFFORT`, `CLAUDE_CODE_*` names),
@@ -2028,6 +2161,14 @@ A path the console forwards to a factory script (`plan --directive`, §4.3; `run
   12. **`preflight_flag` runs `--help` once** and returns the flag its stdout declares, for an
      old and for a new help (REQUIRED). With no `poetry` on `PATH`, `preflight_flag` raises
      `FrameworkUnavailable` naming `poetry not found on PATH`.
+  13. A real child (`sys.executable`) writing the bytes `e\xff\n` to its stderr reaches
+     `on_line` through `_stream` as exactly one line, `e\ufffd`: stderr is merged into the stream,
+     and a byte that is not UTF-8 is U+FFFD, never dropped (REQUIRED).
+  14. **The two messages by value:** `resolve_script(root, "foreman")` on a root without the
+     script raises `FrameworkUnavailable` whose text is exactly `framework script not found:
+     <root>/modules/orchestrator/scripts/foreman.py`; `preflight` whose run raises
+     `subprocess.TimeoutExpired` raises one whose text is exactly ``framework environment
+     unresponsive — try `poetry install` ``. Neither says `factory`.
 - **The installers (§4.2), REQUIRED cases, one test each:**
   1. (H1) `host_install` spawns `poetry install --no-interaction` with `cwd=target_dir`,
      `stdin=DEVNULL` and an environment holding neither `VIRTUAL_ENV`, `POETRY_ACTIVE` nor a
@@ -2048,7 +2189,9 @@ A path the console forwards to a factory script (`plan --directive`, §4.3; `run
      line whether or not that file ends in a newline (each case by value), and writes a minimal
      `.env` when the framework `.env` is absent; a root whose path holds `\1`, `\\` or `\g` is
      written into the rewritten line byte for byte.
-  3. `plan` captures a `Thread: <uuid>` line into the session (stub `run_script`).
+  3. `plan` captures a `Thread: <uuid>` line into the session (stub `run_script`). Only a line
+     that begins with `Thread: ` counts: the lines `  Thread: x` and `the Thread: y` leave the
+     session's thread unset.
   4. `run` calls `preflight` BEFORE `compose_up(<root>/data/<name>, …)` (that argument asserted)
      and `compose_up` BEFORE foreman (assert ordering via one spy) and, when `compose_up` returns non-zero, returns that
      code WITHOUT invoking foreman; `run` with no thread and empty session raises `ValueError`.
@@ -2068,7 +2211,9 @@ A path the console forwards to a factory script (`plan --directive`, §4.3; `run
      source's one template (`--template <it>`); a relative `--source` is made absolute against the
      cwd, not the framework root. Each `source_template` refusal is a case of its own, raised with
      neither `preflight` nor the script called: no template under the source's `scaffold/`, two,
-     and a named template the source does not hold. A `--template t` with no `--source` is a case
+     a named template the source does not hold, and a named template that is a plain file
+     (`<source>/scaffold/file`, beside the directory `a`), refused with a message holding
+     `<source>/scaffold/file does not exist` and `(templates in <source>/scaffold: a)`. A `--template t` with no `--source` is a case
      of its own: the argv gains `["--template", "t"]`, unchecked, and `source_template` is never
      called.
   8. **A host-direct target** (no `docker-compose.yml`): `init` awaits `venv_install` and not
@@ -2080,11 +2225,22 @@ A path the console forwards to a factory script (`plan --directive`, §4.3; `run
   10. **The build flag (§4.2):** `plan` passes `["--directive", d, <flag>, name]` and `run`
      passes `["--thread", t, <flag>, name, …]` with the flag `preflight_flag` returned, for
      `--build` and for `--project`, from one probe each (REQUIRED).
+  11. **One directive at least (§4.3):** a `--directive` given no value,
+     `parse_arguments(["plan", "--directive", "--build", "b1"])`, exits `2` at parsing, naming
+     `--directive`.
+  12. **The no-thread message, by value:** `deltactl run --build <b>` with an empty session and no
+     `--thread` exits `2` and writes exactly this line to stderr:
+     ``error: no thread — run `deltactl plan` first or pass --thread``
+  13. **The framework root is no source:** `--source` naming the framework root, and a symlink
+     to it, is each refused with `<root, resolved> is the framework root: a framework build takes
+     no --source; omit it`, with neither `preflight` nor the script called.
 - **Follow (§4.4):** on synthetic lifecycle + CLI-events lines, every CLI-events fixture keyed
   `type` and `tool_name`, as the factory's hook writes them, and every lifecycle one `event_type`,
   flat (no `payload` key):
   1. `build_feed` attributes each `tool_use` to the milestone whose `[start, end]` window contains
-     its `timestamp` and drops events before the first `MILESTONE_START` (unless `from_start`).
+     its `timestamp` and drops events before the first `MILESTONE_START` (unless `from_start`);
+     with no `MILESTONE_START` at all it drops none: two `tool_use` events and no lifecycle give
+     a feed of both.
   2. A `MILESTONE_END` pair for one index (`phase1_failed` then `complete`) yields two
      `build_rollup` rows, whose statuses read `phase1_failed` and `complete`, with a START before
      each END and with one START before both ENDs; in the second form a `tool_use` before the
@@ -2097,7 +2253,9 @@ A path the console forwards to a factory script (`plan --directive`, §4.3; `run
      event, while a **successful `tool_result` emits NO feed event** (only its `tool_use` ticks).
   5. The k-th `user_prompt_submit` of a window infers phase `min(k, 3)`, and a retried index's
      second window counts from 1 again (its first prompt is Phase 1); a prompt before the first
-     window or between two has `phase=None`.
+     window or between two has `phase=None`. Prompts recorded out of order count by timestamp: in
+     one window, a prompt at `10:30` recorded before one at `10:20` gives `10:20` Phase 1 and
+     `10:30` Phase 2.
   6. A lifecycle `MILESTONE_START` and a `tool_use` with no `timestamp`, under `from_start=True`,
      are in neither the feed nor the rollup.
   7. `_read_jsonl` skips a malformed trailing line.
@@ -2110,12 +2268,33 @@ A path the console forwards to a factory script (`plan --directive`, §4.3; `run
   10. `follow <build> --once --thread <t>` with no `<t>.jsonl` under the build's `.claude/` (another
      thread's file present) exits 2 through `main`, naming `<t>.jsonl`, and renders nothing: no
      rollup is printed. `resolve_event_sources(build_dir, "<t>")` raises `FileNotFoundError` for it.
-- **Gitflow (§4.5):** on a synthetic target git repo, the cases G1–G14, each its own test:
-  1. G1 `delta_branch_name("p", now=<fixed>)` is deterministic (`delta/<ts>-p`);
+     With no thread, it raises `FileNotFoundError` for a project with no `.claude/`, and for one
+     whose `.claude/` holds only `claude_code_events.jsonl`, never returning a path to no file.
+  11. A lifecycle record whose `milestone_index` sits only inside a nested `payload`
+     (`{"event_type": "MILESTONE_START", "timestamp": …, "payload": {"milestone_index": 1}}`) opens
+     no window: `milestone_windows` reads the flat key alone and returns `[]`.
+  12. `resolve_event_sources(build_dir, "abc")`, with `.claude/abc.jsonl` and
+     `.claude/claude_code_events.jsonl` present, returns `(<build>/.claude/claude_code_events.jsonl,
+     <build>/.claude/abc.jsonl)`: an explicit thread's log is `.claude/<thread>.jsonl`, by value.
+  13. `render_feed` of a feed whose one tool event is named `[bold]x[/bold]` prints
+     `[bold]x[/bold]` as written: the label is escaped, never parsed as markup.
+  14. A polling tail renders each event once, though a later record moves it to another window:
+     with START 1 at `10:00:10`, END 1 `phase1_failed` at `10:00:20`, and `tool_use` events
+     `ToolAlpha` at `10:00:15` and `ToolBravo` at `10:00:30`, a second END 1 `complete` at
+     `10:00:40` appended between polls attributes `ToolBravo` to the retry's window, and each name
+     is still printed exactly once.
+  15. With the local zone `TZ=Asia/Kolkata` (UTC+05:30), `render_feed` prints a START 1 at
+     `10:00:00Z` on a line whose first two words are `15:30:00` and `M1`, and a `tool_use` at
+     `10:01:07Z` on one opening `15:31:07` and `M1`; neither `10:00:00` nor `10:01:07` appears.
+     The clock is local, and a host in UTC cannot pass by luck.
+- **Gitflow (§4.5):** on a synthetic target git repo, the cases G1–G17, each its own test:
+  1. G1 `delta_branch_name("p", now=<fixed>)` is deterministic (`delta/<ts>-p`); with no `now`,
+    its stamp is the current UTC time, within a minute of `datetime.now(timezone.utc)`;
   2. G2 `ensure_on_main_clean` raises on a non-`main` branch, on a dirty tree and when `git status`
     fails, each its own case, and passes on clean `main`;
   3. G3 `abort_to_main` on a dirty delta branch creates a `WIP: aborted <branch>` commit AND leaves
-    `HEAD` on `main` with the branch and its WIP commit still present;
+    `HEAD` on `main` with the branch and its WIP commit still present; on a clean delta branch it
+    makes no commit: `HEAD` on `main`, the branch at its commit, and no `WIP` subject in the log;
   4. G4 `plan` on a dirty target, and on a target on another branch, raises before any branch is
     cut: still on its branch, no `delta/*` branch, the `plan` script never run;
   5. G5 `plan` with two directives cuts one branch and makes one `plan: <stem>` commit per
@@ -2129,13 +2308,32 @@ A path the console forwards to a factory script (`plan --directive`, §4.3; `run
   10. G10 `merge_to_main` on a real conflict raises naming the `CONFLICT` and that the merge was
     aborted, leaving `main` at its commit, clean, with no `MERGE_HEAD`, and the branch unchanged;
   11. G11 `scaffold_commit` with a held `HEAD.lock` (the rename fails), and with a held `index.lock`
-    (the `add` fails), raises naming that step and leaves no commit; a successful one leaves the
-    repo clean on `main`;
+    (the `add` fails), raises naming that step and leaves no commit; with a `pre-commit` hook
+    printing `scaffold-refused` on stderr and exiting 1, it raises `git commit failed in <p>:
+    scaffold-refused`, git's reason included, with no commit; a successful one leaves the repo
+    clean on `main`;
   12. G12 `abort_to_main` stops on a failed WIP `add` or `commit` with `HEAD` on the branch;
   13. G13 `deltactl finish` off a delta branch exits 2 with `main` unchanged;
-  14. G14 `run` resolves `--build` from the session when omitted (raises if neither).
+  14. G14 `run` resolves `--build` from the session when omitted (raises if neither); a given
+    `--build b1` wins over a session naming the project `other`: the foreman's argv is
+    `["--thread", <t>, "--build", "b1"]`.
+  15. G15 `ensure_on_main_clean`'s two messages, by value, for a target `<p>` named `b1`, each its
+    own case: on branch `feature`,
+    ``<p> is on feature, not main: finish it or run `deltactl abort --build b1` to return to main``;
+    on a dirty `main`,
+    ``<p> has uncommitted changes on main (or git status failed): commit or clean them first; a delta branch's work returns with `deltactl abort --build b1` ``.
+  16. G16 a failed `plan` step names the step and the build, by value, each its own case: with git's
+    `add` failing on `fatal: refused`, `git add -A failed in <p>: fatal: refused`; with `commit`
+    failing the same way, `git commit failed in <p>: fatal: refused`.
+  17. G17 a failed merge names the branch, by value: a conflicting `delta/x` raises a message
+    starting `git merge delta/x failed: ` and ending `; the merge was aborted, and main is
+    unchanged`; an unknown branch `no-such` raises one starting `git merge no-such failed: `,
+    with no abort; and with git's merge stopped mid-way (`CONFLICT in x` on stdout, `MERGE_HEAD`
+    present) and `git merge --abort` failing with `cannot abort` on stderr, the message is exactly
+    `git merge failed: CONFLICT in x; git merge --abort failed too, so main is mid-merge: cannot
+    abort`.
 - **Build records (§4.2.1):** the four REQUIRED properties listed in §4.2.1.
-- **Gate (§4.6):** the forty-four REQUIRED properties listed in §4.6.
+- **Gate (§4.6):** the forty-five REQUIRED properties listed in §4.6.
 - **Reap (§4.7):** the eight REQUIRED properties listed in §4.7.
 
 ### 7.2 Functional Gate (operator)
@@ -2319,7 +2517,7 @@ item amends together with this table. `R` is the framework root (§4.1); `B` is 
 |---|---|---|
 | `R/blueprints/personas/` `FRAMEWORK_ARCHITECT.md`, `ADVERSARIAL_REVIEWER.md`, `INTEGRATION_ENGINEER.md`, `CLAUDE_CODING_AGENT.md` | appended as each built-in role's system prompt, the only personas read from `R`. A satellite's architect and a checkout's own role read the checkout's `PROJECT_<ROLE>.md` (Cycle §4.2), never one in `R`, so no such file is an interface item | Cycle §4.2 |
 | `R/.ai/_directives/<stem>.md`, `<stem>.contract.md`, `<stem>.golden.md` | plan input; the anchors and golden-carry graders; the Mode-2 givens (one anchors record per golden); the gap detector's prose, for `R` and for a build holding no directives; a factory build's layout check, every `*.contract.md` at the plan's `Source-Commit` (a contract with no §8.1 takes no part) | Core §4.3, §4.8; Cycle §4.1, §4.5, §4.6; Promote §4.1 |
-| the planning engine's routing rule (SD-03a `_compute_scope_map` and `_slice_to_excerpts`): a milestone's contract slice is the sections on the golden's `**Global sections:**` line plus those of each `(Covers Contract …)` marker in its bullet; a listed section brings its subsections whole and each ancestor's text up to its first subheading | `anchors.parse_coverage_map` replays it, routing each contract section to the milestones whose slice lists the section, an ancestor or a descendant; it reads a marker on the bullet's opening `**M<n>` line only. §4.9's `routed_text` replays it as the slicer does, a marker on any line of a bullet, for the scope check, and adds each section a `*Carry:*` reference names (next row). The property relied on: the routed set, the sections every slice lists plus every section a `*Carry:*` reference names, holds all of the contract that reaches a milestone, the first through its synthesis prompt and the second through its carried section, so a change to a section outside it alters no plan | Cycle §4.5; Core §4.9 |
+| the planning engine's routing rule (SD-03a `_compute_scope_map` and `_slice_to_excerpts`), read with the golden's code masked first (`_mask_code`: fenced blocks and inline spans paired within one line, SD-03a §4.3.4.1): a milestone's contract slice is the sections on the golden's `**Global sections:**` line plus those of each `(Covers Contract …)` marker in its bullet; a listed section brings its subsections whole and each ancestor's text up to its first subheading | `anchors.parse_coverage_map` replays it, routing each contract section to the milestones whose slice lists the section, an ancestor or a descendant; it reads a marker on the bullet's opening `**M<n>` line only. §4.9's `routed_text` replays it as the slicer does, a marker on any line of a bullet, for the scope check, and adds each section a `*Carry:*` reference names (next row). The property relied on: the routed set, the sections every slice lists plus every section a `*Carry:*` reference names, holds all of the contract that reaches a milestone, the first through its synthesis prompt and the second through its carried section, so a change to a section outside it alters no plan | Cycle §4.5; Core §4.9 |
 | a golden bullet's `*Carry:*` line, `^[ \t]*\*Carry:\*[ \t]*(.+?)[ \t]*$` (the planning engine's `_CARRY_LINE_RE`, SD-03a §4.3.4.7): it routes contract blocks by number into the milestone's carried section; its payload is `;`-separated references, each `§<section> [<group label>] <items>` | the golden grader takes a Tests clause holding one as routed: never unscored, and never pointer-only beside a carried section; §4.9's `routed_text` takes the section at the head of each reference | Cycle §4.6; Core §4.9 |
 | `R/.ai/reports/AR_MODE1_PREREVIEW_<build>.md`, `AR_MODE2_BUILDREVIEW_<build>.md`, and their rounds `…_<build>_<round>.md` | a factory build's plan-review and build-review stages; a new review is named `…_r<n>.md` (a satellite build's are in its satellite) | Cycle §4.1, §4.2 |
 | `R/.ai/reports/PLAN_WARNINGS_<build>.md` | a factory build's plan-review stage: the architect's warnings disposition, which hands the plan to the reviewer (a satellite build's is in its satellite) | Cycle §4.1 |
@@ -2328,7 +2526,8 @@ item amends together with this table. `R` is the framework root (§4.1); `B` is 
 | `R/.ai/reports/DECLARATIONS_<build>.md`, `R/.ai/DECLARATION_BACKLOG.md` | written by `harvest` for a factory build (a satellite build's are in its satellite) | Cycle §4.3 |
 | `R/.env` | the secrets `init` seeds into `B/.env` | Core §4.3 |
 | `R/data/` | every build | Core §4.1; Cycle §4.1 |
-| `R/hard-assets.toml`: `[[rule]]` with `paths`, `promote` (`carry` `archive` `drop` `exclude`), `source` (`build` `parent`), `publish`, `reason`; once `R` is promoted in place, a `[satellite]` table and the satellite profile (Release §4.1) | the hard-asset carry; `promote framework`'s plan and commit, and the table's `name`, which it writes as the root's `pyproject.toml` and compose name (Release §4.5); `promote assets`, which judges a manifest with the table by the profile (Promote §4.3); `deltactl next`'s `published` stage, which reads the table's `published_branch` (Cycle §4.1); guarded by the console's strict readers, not the factory's suite | Promote §4.3, §4.4; Release §4.1, §4.5; Cycle §4.1 |
+| `R/hard-assets.toml`: `[[rule]]` with `paths`, `promote` (`carry` `archive` `drop` `exclude`), `source` (`build` `parent`), `publish`, `docs`, `reason`; once `R` is promoted in place, a `[satellite]` table and the satellite profile (Release §4.1) | the hard-asset carry; `promote framework`'s plan and commit, and the table's `name`, which it writes as the root's `pyproject.toml` and compose name, and its `license`, which it writes into the root `pyproject.toml`'s `[project]` table (Release §4.5); `promote publish`, which refuses any remote but the table's `release_remote` (Release §4.4); `promote assets`, which judges a manifest with the table by the profile (Promote §4.3); `deltactl next`'s `published` stage, which reads the table's `published_branch` (Cycle §4.1); guarded by the console's strict readers, not the factory's suite | Promote §4.3, §4.4; Release §4.1, §4.5; Cycle §4.1 |
+| `R/pyproject.toml`: `[project].version`, at the commit released | `promote release --tag <tag>` refuses a tag that is not the version less one leading `v`; no file, or no `[project].version`, is not checked; guarded by the console's own reader, not the factory's suite | Release §4.3 |
 | `R/promotion-gaps.toml`: `[allow]` | the gap detector's suppressions, for `R` and for a build holding no directives; guarded by the console's strict reader, not the factory's suite | Promote §4.1 |
 | `R/modules/*/src/**/*.py`, `R/modules/*/scripts/*.py` | the gap detector's source | Promote §4.1 |
 | `R/.ai/milestones/MILESTONE_<n>.md` | `eval anchors` with neither `--build` nor `--milestones-dir`: the root's own milestones, when it holds them | Cycle §4.5 |
@@ -2340,19 +2539,20 @@ item amends together with this table. `R` is the framework root (§4.1); `B` is 
 
 | item | the console's use | prescribed |
 |---|---|---|
-| `B/.ai/milestones/MILESTONE_<n>.md`, `MILESTONE_PLAN_<stem>.md` | the plan stage; the graders | Core §4.2.1; Cycle §4.1, §4.5, §4.6 |
+| `B/.ai/milestones/MILESTONE_<n>.md`, `MILESTONE_PLAN_<stem>.md` | the plan stage; the graders; `promote satellite` and `promote records` copy each `*.md` directly under `B/.ai/milestones/`, as committed, to the satellite's `.ai/reports/builds/<build>/` | Core §4.2.1; Cycle §4.1, §4.5, §4.6; Release §4.2 |
 | a milestone's carried section: the line `## Carried from the directive`, which the planning engine appends after synthesis with the directive's own text below it (SD-03a §4.3.4.7); the synthesized part is the text before the first `\n## Carried from the directive\n`, the engine's own split | both graders score the synthesized part as the planner's carry and the carried section apart | Cycle §4.5, §4.6 |
 | `B/.ai/foreman_state.json`: `last_processed_milestone`, `operator_review` (`milestone`, `summary`) | the build stage | Cycle §4.1 |
 | `B/.claude/<thread uuid>.jsonl`: `event_type` `MILESTONE_START` / `MILESTONE_END`, with `timestamp`, `milestone_index`, `status`, `duration_seconds` | `follow`; a build has started | Core §4.4; Cycle §4.1 |
 | `B/.claude/claude_code_events.jsonl`: `user_prompt_submit`, `tool_use`, `tool_result` | `follow` | Core §4.4 |
 | `B`'s tracked files (`git ls-files`) minus run state, with their bytes, executable bits and links; `B`'s HEAD; `git status --porcelain --untracked-files=no` in `B` | `promote satellite` carries a satellite build's build-owned paths | Promote §4.2.2; Release §4.2 |
-| `B/.ai/reports/GATE_<sd_id>_OPERATOR_PASS.md`: `**Overall Result:** <WORD>` | the gates stage | Core §4.2.1, §4.6; Cycle §4.1 |
+| `B/.ai/reports/GATE_<sd_id>_OPERATOR_PASS.md`: `**Overall Result:** <WORD>` | the gates stage; `promote framework`'s `Gates:` line, every such report in `B/.ai/reports/` | Core §4.2.1, §4.6; Cycle §4.1; Release §4.5 |
 | `B/.ai/reports/gate_runs/` (`RUNS.md`, `CLEANUP.md`, the run lock `RUNNING`), `B/data/.gate-archive/` | written by `gate` | Core §4.6 |
 | `B/.env`: `GOOGLE_API_KEY`, `HOST_PROJECT_ROOT`; `B/docker-compose.yml`: `name:` | gate preflight | Core §4.6 |
 | `B/docker-compose.yml` absent | a host-direct build: `init` installs a venv, `run` starts no container | Core §4.2, §4.3 |
-| `B/.ai/RETROSPECTIVE.md`: `## Milestone <n> - <title>`, `### Assumptions & Spec Gaps`, `### Future Improvements`, `### Operator Review Requested` | `harvest`; run state the carve leaves out | Cycle §4.3; Promote §4.2 |
+| `B/.ai/RETROSPECTIVE.md`: `## Milestone <n> - <title>`, `### Assumptions & Spec Gaps`, `### Future Improvements`, `### Operator Review Requested` | `harvest`; run state the carve leaves out; `promote satellite` and `promote records` copy it, as committed, to the satellite's `.ai/reports/builds/<build>/` | Cycle §4.3; Promote §4.2; Release §4.2 |
 | `B/modules/*/tests/**/test_*.py` | the build side of `promote tests` | Promote §4.6 |
 | `B/.ai/source_root`: the satellite root, absolute, then `\n`, written by `init.py --source` | a satellite build, whose records live in that root | Core §4.2.1 |
+| `B/blueprints/personas/CLAUDE_CODING_AGENT.md` | `session coding --build` appends it, the persona the Foreman appends to the build's coding invocations; a build without it is refused | Cycle §4.2 |
 | `B/blueprints/personas/CONSOLE_ARCHITECT.md`, with no `B/.ai/source_root` and no `B/docker-compose.yml` | a console build made before the record: this checkout is its satellite | Core §4.2.1 |
 
 ### 9.4 Environment
@@ -2375,6 +2575,7 @@ item amends together with this table. `R` is the framework root (§4.1); `B` is 
 | trailer `Superseded-By: <new build>`, with `Close-Packet: <build>`, on a commit in `R` | a factory build's cycle has ended (a satellite build's, in its satellite) | Core §4.2.1; Cycle §4.1 |
 | trailer `Promoted-Build: <build>` on `promote build`'s carry commit in the new parent, the only commit `promote build` marks | written by `promote build` (`<build>` the source build's directory name); `promote release` finds a framework repository's promotion point by it, as a satellite's, and `deltactl next` a promoted build (`promote framework`'s, in `R`) and whether `R` promotes in place (any such commit on `R`'s first-parent `main`, Cycle §4.1 `promotes_in_place`). The console writes and reads it, on a commit the console makes; no factory item | Promote §4.4; Release §4.3; Cycle §4.1 |
 | trailer `Promotion-Commit: <sha>` on a release commit, in `R` or a satellite | written by `promote release`; `deltactl next` finds a promoted build's release by it. The console writes and reads it, on a commit the console makes; no factory item | Release §4.3; Cycle §4.1 |
+| trailer `Release-Source: <sha>` on a release commit, and `Docs-Source: <sha>` on a docs release commit, in `R` or a satellite | written by `promote release` (`--docs` writes `Docs-Source` alone); `promote release` reads either on the release tip, and on a published branch's remote-tracking ref, and a branch-only `promote publish` requires `Docs-Source` on every commit the remote lacks. The console writes and reads them, on a commit the console makes; no factory item | Release §4.3, §4.4 |
 | trailer `Plan-Source: <sha>` on a promotion commit (`promote satellite`'s, or `promote framework`'s in `R`), and on a release commit | written when every `plan: <stem>` commit of the build records the same `Source-Commit`, moved to each hand-edit's `Source-Commit` that descends from it (Release §4.2); `promote release` publishes the `publish = "plan"` paths at it, refusing one that is not an ancestor of the promotion; `plan`'s scope check takes the newest one reachable from a seed's `Seed-Source` as its base. The console writes and reads it, on a commit the console makes; no factory item | Release §4.2, §4.3, §4.5; Core §4.9 |
 | `B` subject `plan: <stem>` (synthesis) and any other `plan: ` subject (a hand-edit) | the plan-review stage; the plan source | Core §4.5; Cycle §4.1; Release §4.2 |
 | `B` trailer `Source-Commit: <sha>` on a `plan: <stem>` commit, and on a hand-edit `plan:` commit (written by the architect; the console reads it); `git status --porcelain --untracked-files=all --ignored -- <directive files>` and `git rev-parse HEAD` in the source (a satellite, or `R` for a factory build when `R/.git` exists) | written by `plan` for every build whose directive is in its source: the commit the plan read; `promote satellite`'s `Planned from`. A factory build's value is `R`'s HEAD. On a synthesis commit the console writes and reads it, no factory item; on a factory build's hand-edit the Framework Architect writes it (`FRAMEWORK_ARCHITECT.md`), a factory item | Core §4.5; Release §4.2 |

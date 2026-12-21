@@ -1,56 +1,52 @@
-"""Golden value carry (DeltaConsoleCycle §4.6): did each golden bullet's values reach its milestone?
+"""Golden value carry: did each golden bullet's values and required tests reach its milestone?
 
-The unit is a backticked value of a golden plan entry's bullet. It counts as carried only in that
-bullet's own milestone file (`ordinal - offset`), read above `## Carried from the directive`; the
-carried section below the heading is scored apart. A bullet's Tests clause is scored a second time,
-against the milestone's test list alone. Free and deterministic: this module imports `anchors` and
-no other `delta_console` module.
+The unit is a backticked value of one golden plan bullet, looked for in that bullet's own milestone
+file. Everything here is text matching: standard library and `anchors` only, nothing billable.
 """
 
-from __future__ import annotations
-
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
 
 from delta_console import anchors
 
-_MAX_WRAP = 3
-_MIN_VALUE_LEN = 3
-_MIN_TEST_VALUE_LEN = 2
-_WEAK_THRESHOLD = 0.7
-
-_CODE_SPAN = re.compile(r"(`+)(.+?)\1", re.DOTALL)
-_ANNOTATION = re.compile(r"^@(?:produces|incident)\b")
-_TEST_NAME = re.compile(r"^(?:(?:Test\w+::)?test_\w+|Test\w+)$")
-_SIGNATURE_RE = re.compile(r"^(?:self\.)?([A-Za-z_][\w.]*)\((.*)\)(?:\s*->\s*(.+))?$")
-_IDENTIFIER_RE = re.compile(r"[A-Za-z_]\w*")
-_TESTS_CLAUSE = re.compile(r"\b(?:REQUIRED tests|Tests)(?:\s+\(|\s+are\b|:)")
-_TEST_LIST_START = re.compile(
-    r"^(?:#{3,4}\s+(?!Milestone\b).*\b(?:test|tests|testing|acceptance\s+criteria|verification)\b.*"
-    r"|(?:\*\*(?:Tests|Acceptance Criteria).*))",
+_MAX_WRAP: int = 3
+_MIN_VALUE_LEN: int = 3
+_MIN_TEST_VALUE_LEN: int = 2
+_ANNOTATION: re.Pattern = re.compile(r"^@(?:produces|incident)\b")
+_TEST_NAME: re.Pattern = re.compile(r"^(?:(?:Test\w+::)?test_\w+|Test\w+)$")
+_TESTS_CLAUSE: re.Pattern = re.compile(r"\b(?:REQUIRED tests|Tests)(?:\s+\(|\s+are\b|:)")
+# The prescribed pattern. It pairs equal runs in well-formed text; beside a longer run (`a``b`) it
+# can close early, short of the milestone's "a run closes only at an equal run".
+_CODE_SPAN: re.Pattern = re.compile(r"(`+)(.+?)\1", re.DOTALL)
+_TEST_LIST_START: re.Pattern = re.compile(
+    r"^(?:#{3,4}\s+(?!Milestone\b).*\b(?:test|tests|testing|acceptance\s+criteria|verification)\b"
+    r"|\*\*Tests\b|\*\*Acceptance\s+Criteria\b)",
     re.IGNORECASE,
 )
-_AC_OPEN = re.compile(r"^(?:#{3,4} |\*\*)Acceptance Criteria\b", re.IGNORECASE)
-_VERIFICATION_OPEN = re.compile(r"^(?:#{3,4} |\*\*)Verification\b", re.IGNORECASE)
-_SECTION_OPEN = re.compile(r"^(?:#{2,4} |\*\*[A-Za-z])")
-_CONTRACT_POINTER = re.compile(
+_AC_OPEN: re.Pattern = re.compile(r"^(?:#{3,4} |\*\*)Acceptance Criteria\b", re.IGNORECASE)
+_VERIFICATION_OPEN: re.Pattern = re.compile(r"^(?:#{3,4} |\*\*)Verification\b", re.IGNORECASE)
+_SECTION_OPEN: re.Pattern = re.compile(r"^(?:#{2,4} |\*\*[A-Za-z])")
+_CONTRACT_POINTER: re.Pattern = re.compile(
     r"\bContract\s+§[\d.]+\S*\s+(?:items?|required\s+(?:tests|properties))\b"
     r"|\brequired\s+(?:tests|properties)\s+(?:from|of|in)\s+(?:the\s+)?Contract\s+§",
     re.IGNORECASE,
 )
-_CARRY_LINE_RE = re.compile(r"^[ \t]*\*Carry:\*[ \t]*(.+?)[ \t]*$")
+_CARRY_LINE_RE: re.Pattern = re.compile(r"^[ \t]*\*Carry:\*[ \t]*(.+?)[ \t]*$")
+_SIGNATURE_RE: re.Pattern = re.compile(
+    r"^(?:self\.)?([A-Za-z_][\w.]*)\((.*)\)(?:\s*->\s*(.+))?$"
+)
+_IDENTIFIER_RUN: re.Pattern = re.compile(r"[A-Za-z_]\w*")
 
-_MILESTONE_FILE = re.compile(r"^MILESTONE_(\d+)\.md$")
 
-
-# --------------------------------------------------------------------------------------------
-# Data models
-# --------------------------------------------------------------------------------------------
+# ---- data ------------------------------------------------------------------------------------
 
 
 class ListParts(NamedTuple):
+    """A milestone's test list, its Acceptance Criteria and Verification blocks set apart."""
+
     spec: str
     acceptance: str
     verification: str
@@ -58,6 +54,8 @@ class ListParts(NamedTuple):
 
 @dataclass
 class MilestoneCarry:
+    """One golden bullet's carry into its own milestone file."""
+
     ordinal: int
     file: int | None
     title: str
@@ -81,11 +79,11 @@ class GoldenCarryReport:
     stem: str
     offset: int
     milestones: list[MilestoneCarry]
-    weak_threshold: float = _WEAK_THRESHOLD
+    weak_threshold: float = 0.7
 
     @property
     def scored(self) -> list[MilestoneCarry]:
-        return [m for m in self.milestones if m.file is not None and m.values]
+        return [m for m in self.milestones if m.values and m.file is not None]
 
     @property
     def carry(self) -> float | None:
@@ -95,8 +93,16 @@ class GoldenCarryReport:
         return sum(len(m.values) - len(m.missing) for m in self.scored) / total
 
     @property
+    def delivered(self) -> float | None:
+        # Only beside a carried section: without one there is nothing delivered apart from `carry`.
+        total = sum(len(m.values) for m in self.scored)
+        if not total or not self.carried_files:
+            return None
+        return sum(len(m.values) - len(m.missing) + len(m.in_carried) for m in self.scored) / total
+
+    @property
     def weak(self) -> list[MilestoneCarry]:
-        return [m for m in self.scored if m.carry is not None and m.carry < self.weak_threshold]
+        return [m for m in self.scored if m.carry < self.weak_threshold]
 
     @property
     def unrouted(self) -> list[MilestoneCarry]:
@@ -120,285 +126,214 @@ class GoldenCarryReport:
 
     @property
     def carried_files(self) -> int:
-        return sum(1 for m in self.milestones if m.has_carried)
-
-    @property
-    def delivered(self) -> float | None:
-        total = sum(len(m.values) for m in self.scored)
-        if not total:
-            return None
-        delivered = sum(len(m.values) - len(m.missing) + len(m.in_carried) for m in self.scored)
-        return delivered / total
-
-    @property
-    def has_findings(self) -> bool:
-        return bool(
-            self.weak
-            or self.tests_dropped
-            or self.unrouted
-            or self.tests_pointer
-            or self.tests_unscored
-        )
+        # A count, as carried case (19) writes it ("`carried_files` 1"). The data model above it
+        # says a list; the carried text governs.
+        return sum(m.has_carried for m in self.milestones)
 
 
-# --------------------------------------------------------------------------------------------
-# Extraction
-# --------------------------------------------------------------------------------------------
+# ---- extraction ------------------------------------------------------------------------------
 
 
 def bullet_bodies(golden_text: str) -> dict[int, str]:
-    """Each plan entry's ordinal and its bullet: to the next entry or a column-0 `#` or `**[` line."""
-    bodies: dict[int, str] = {}
-    current: int | None = None
-    lines: list[str] = []
-
-    def close() -> None:
-        if current is not None and current not in bodies:
-            bodies[current] = "\n".join(lines)
-
-    for line in golden_text.splitlines():
+    """Each plan entry's text, to the next entry or a column-0 `#` or `**[` line."""
+    bodies: dict[int, list[str]] = {}
+    current: list[str] | None = None
+    for line in golden_text.split("\n"):
         entry = anchors._PLAN_ENTRY.match(line)
         if entry:
-            close()
-            current, lines = int(entry.group(1)), [line]
-        elif current is not None and (line.startswith("#") or line.startswith("**[")):
-            close()
-            current, lines = None, []
+            current = bodies[int(entry.group(1))] = [line]
+        elif line.startswith(("#", "**[")):
+            current = None
         elif current is not None:
-            lines.append(line)
-    close()
-    return bodies
+            current.append(line)
+    return {ordinal: "\n".join(lines) for ordinal, lines in bodies.items()}
 
 
-def _chunks(lines: list[str]) -> list[tuple[int, int]]:
-    """`(first, last)` line indexes of each harvest chunk: a line, or a wrap that closes its count."""
-    chunks: list[tuple[int, int]] = []
+def _chunks(lines: list[str]) -> Iterator[list[str]]:
+    """Each line alone, or joined to the one that closes its backtick count within `_MAX_WRAP`."""
     index = 0
     while index < len(lines):
-        count = lines[index].count("`")
-        last = index
-        if count % 2:
-            for ahead in range(index + 1, min(index + _MAX_WRAP, len(lines))):
-                count += lines[ahead].count("`")
+        size, count = 1, 0
+        if lines[index].count("`") % 2:
+            for width, line in enumerate(lines[index : index + _MAX_WRAP], 1):
+                count += line.count("`")
                 if count % 2 == 0:
-                    last = ahead
+                    size = width
                     break
-        chunks.append((index, last))
-        index = last + 1
-    return chunks
+        yield lines[index : index + size]
+        index += size
 
 
-def _chunk_texts(body: str) -> list[str]:
-    lines = body.splitlines()
-    return [
-        lines[first] if first == last else " ".join(line.strip() for line in lines[first : last + 1])
-        for first, last in _chunks(lines)
-    ]
-
-
-def _spans(body: str) -> list[str]:
-    """Every code span of `body`, stripped, in order, paired within its harvest chunk."""
-    return [
-        match.group(2).strip() for chunk in _chunk_texts(body) for match in _CODE_SPAN.finditer(chunk)
-    ]
+def _spans(text: str) -> list[str]:
+    """Every code span's content, stripped, a wrapped span's lines joined by one space."""
+    found: list[str] = []
+    for chunk in _chunks(text.split("\n")):
+        if len(chunk) == 1:
+            joined = chunk[0]
+        else:
+            joined = " ".join(filter(None, (line.strip() for line in chunk)))
+        found.extend(match.group(2).strip() for match in _CODE_SPAN.finditer(joined))
+    return found
 
 
 def harvest_values(body: str, min_len: int = _MIN_VALUE_LEN) -> list[str]:
-    """The distinct backticked values of `body`, in first-seen order."""
-    values: list[str] = []
-    for span in _spans(body):
-        if (
-            len(span) < min_len
-            or span.startswith("§")
-            or _ANNOTATION.match(span)
-            or _TEST_NAME.match(span)
-        ):
-            continue
-        if span not in values:
-            values.append(span)
-    return values
+    """The distinct values of a bullet's code spans, in first-seen order."""
+    return list(
+        dict.fromkeys(
+            span
+            for span in _spans(body)
+            if len(span) >= min_len
+            and not span.startswith("§")
+            and not _ANNOTATION.match(span)
+            and not _TEST_NAME.match(span)
+        )
+    )
 
 
 def tests_clause(body: str) -> str | None:
-    """From the first Tests-clause opener outside every code span to the end of the bullet."""
-    lines = body.splitlines(keepends=True)
-    starts = [0]
-    for line in lines:
-        starts.append(starts[-1] + len(line))
-    chunk_start: list[int] = [0] * len(lines)
-    for first, last in _chunks([line.rstrip("\r\n") for line in lines]):
-        for index in range(first, last + 1):
-            chunk_start[index] = starts[first]
+    """The body from its first Tests opener outside every code span, or None."""
+    starts: list[int] = []
+    position = 0
+    for chunk in _chunks(body.split("\n")):
+        starts.append(position)
+        position += sum(len(line) + 1 for line in chunk)
     for match in _TESTS_CLAUSE.finditer(body):
-        line_index = max(i for i in range(len(lines)) if starts[i] <= match.start())
-        before = body[chunk_start[line_index] : match.start()]
-        if before.count("`") % 2 == 0:
+        chunk_start = max(start for start in starts if start <= match.start())
+        if body.count("`", chunk_start, match.start()) % 2 == 0:
             return body[match.start() :]
     return None
 
 
 def clause_test_names(clause: str) -> list[str]:
-    """The clause's code spans that are test names."""
-    names: list[str] = []
-    for span in _spans(clause):
-        if _TEST_NAME.match(span) and span not in names:
-            names.append(span)
-    return names
+    return [span for span in _spans(clause) if _TEST_NAME.match(span)]
 
 
 def milestone_test_list(text: str) -> str:
-    """From the milestone's first test-list line to its end; `""` when it has none."""
-    position = 0
-    for line in text.splitlines(keepends=True):
-        if _TEST_LIST_START.match(line.rstrip("\r\n")):
-            return text[position:]
-        position += len(line)
+    """The milestone from its first test-list opener to its end, or `""`."""
+    lines = text.split("\n")
+    for index, line in enumerate(lines):
+        if _TEST_LIST_START.match(line):
+            return "\n".join(lines[index:])
     return ""
 
 
 def split_test_list(test_list: str) -> ListParts:
-    """The test list's spec, its Acceptance Criteria blocks and its Verification blocks."""
-    parts: dict[str, list[str]] = {"spec": [], "acceptance": [], "verification": []}
-    block = "spec"
-    for line in test_list.splitlines(keepends=True):
-        bare = line.rstrip("\r\n")
-        if _AC_OPEN.match(bare):
-            block = "acceptance"
-        elif _VERIFICATION_OPEN.match(bare):
-            block = "verification"
-        elif block != "spec" and _SECTION_OPEN.match(bare):
-            block = "spec"
-        parts[block].append(line)
-    spec_lines = parts["spec"]
-    spec = "".join(spec_lines)
-    if not any(_TEST_LIST_START.match(line.rstrip("\r\n")) for line in spec_lines):
-        spec = ""
-    return ListParts(spec, "".join(parts["acceptance"]), "".join(parts["verification"]))
+    spec: list[str] = []
+    acceptance: list[str] = []
+    verification: list[str] = []
+    block = spec
+    for line in test_list.split("\n"):
+        if _AC_OPEN.match(line):
+            block = acceptance
+        elif _VERIFICATION_OPEN.match(line):
+            block = verification
+        elif _SECTION_OPEN.match(line):
+            block = spec
+        block.append(line)
+    if not any(_TEST_LIST_START.match(line) for line in spec):
+        spec = []
+    return ListParts("\n".join(spec), "\n".join(acceptance), "\n".join(verification))
 
 
-# --------------------------------------------------------------------------------------------
-# Presence
-# --------------------------------------------------------------------------------------------
+# ---- scoring ---------------------------------------------------------------------------------
 
 
 def _collapse(text: str) -> str:
-    return re.sub(r"\s+", " ", text).strip()
+    return " ".join(text.split())
 
 
-def _whole_word(word: str, line: str) -> bool:
-    return re.search(rf"(?<!\w){re.escape(word)}(?!\w)", line) is not None
-
-
-def _present(value: str, text: str) -> bool:
-    """`value` in `text`, whitespace collapsed, or a signature's shorthand on one line of it."""
+def _carries(text: str, value: str) -> bool:
+    """`text` holds `value` up to whitespace, or one of its lines holds a signature's shorthand."""
     if _collapse(value) in _collapse(text):
         return True
-    signature = _SIGNATURE_RE.match(value.strip())
+    signature = _SIGNATURE_RE.match(value)
     if not signature:
         return False
     name, arguments, returns = signature.groups()
-    identifiers = _IDENTIFIER_RE.findall(arguments)
-    returns = returns.strip() if returns else None
-    for line in text.splitlines():
-        if (
-            f"{name}(" in line
-            and all(_whole_word(identifier, line) for identifier in identifiers)
-            and (returns is None or returns in line)
-        ):
-            return True
-    return False
+    words = [re.compile(rf"\b{word}\b") for word in _IDENTIFIER_RUN.findall(arguments)]
+    return any(
+        f"{name}(" in line
+        and all(word.search(line) for word in words)
+        and (returns is None or returns in line)
+        for line in text.split("\n")
+    )
 
 
-# --------------------------------------------------------------------------------------------
-# Scoring
-# --------------------------------------------------------------------------------------------
+def _score_tests(result: MilestoneCarry, clause: str, synthesized: str | None) -> None:
+    """Fill `result`'s test fields; `synthesized` is None for a bullet with no milestone file."""
+    values = result.test_values = harvest_values(clause, min_len=_MIN_TEST_VALUE_LEN)
+    carry_line = any(_CARRY_LINE_RE.match(line) for line in clause.split("\n"))
+    result.tests_unscored = not (values or clause_test_names(clause) or carry_line)
+    if synthesized is None:
+        return
+    test_list = milestone_test_list(synthesized)
+    result.tests_missing = [value for value in values if not _carries(test_list, value)]
+    if values:
+        result.tests_carry = (len(values) - len(result.tests_missing)) / len(values)
 
-
-def _ratio(total: int, kept: int) -> float | None:
-    return kept / total if total else None
+    parts = split_test_list(test_list)
+    if not parts.spec:
+        return
+    result.tests_ac_only = [
+        value
+        for value in values
+        if value not in result.tests_missing
+        and not _carries(parts.spec, value)
+        and not _carries(parts.verification, value)
+    ]
+    # A `*Carry:*` clause's cases arrive in the carried section, so the pointer is then no loss.
+    if carry_line and result.has_carried:
+        return
+    if not any(_carries(parts.spec, value) for value in values):
+        result.tests_pointer = next(
+            (line for line in parts.spec.split("\n") if _CONTRACT_POINTER.search(line)), None
+        )
 
 
 def score(
-    stem: str,
-    golden_text: str,
-    milestones: dict[int, str],
-    weak_threshold: float = _WEAK_THRESHOLD,
+    stem: str, golden_text: str, milestones: dict[int, str], weak_threshold: float = 0.7
 ) -> GoldenCarryReport:
-    """Grade each golden bullet's values against its own milestone's synthesized text."""
-    synthesized: dict[int, str] = {}
-    carried: dict[int, str] = {}
-    for number, text in milestones.items():
-        above, below = anchors.split_carried(text)
-        synthesized[number] = above
-        if below is not None:
-            carried[number] = below
+    """Grade each bullet on the synthesized part of its milestone; the carried part only annotates."""
+    split = {number: anchors.split_carried(text) for number, text in milestones.items()}
+    synthesized = {number: head for number, (head, _) in split.items()}
+
     cmap = anchors.parse_coverage_map(golden_text)
     offset = anchors.resolve_offset(cmap, synthesized)
+    bodies = bullet_bodies(golden_text)
 
     results: list[MilestoneCarry] = []
-    for ordinal, body in bullet_bodies(golden_text).items():
+    for ordinal in sorted(cmap.per_milestone):
+        body = bodies[ordinal]
         number = ordinal - offset
         file = number if number in synthesized else None
         values = harvest_values(body)
-        clause = tests_clause(body)
-        entry = MilestoneCarry(
+        missing = (
+            []
+            if file is None
+            else [value for value in values if not _carries(synthesized[file], value)]
+        )
+        scored = bool(values) and file is not None
+        carried = split[file][1] if file is not None else None
+        result = MilestoneCarry(
             ordinal=ordinal,
             file=file,
             title=cmap.titles.get(ordinal, ""),
             values=values,
-            missing=[],
-            carry=None,
+            missing=missing,
+            carry=(len(values) - len(missing)) / len(values) if scored else None,
+            has_carried=carried is not None,
         )
+        clause = tests_clause(body)
         if clause is not None:
-            entry.test_values = harvest_values(clause, _MIN_TEST_VALUE_LEN)
-            has_carry_line = any(_CARRY_LINE_RE.match(line) for line in clause.splitlines())
-            entry.tests_unscored = not (
-                entry.test_values or clause_test_names(clause) or has_carry_line
-            )
-        else:
-            has_carry_line = False
-        results.append(entry)
-        if file is None:
-            continue
-
-        text = synthesized[file]
-        below = carried.get(file)
-        entry.has_carried = below is not None
-        entry.missing = [value for value in values if not _present(value, text)]
-        entry.carry = _ratio(len(values), len(values) - len(entry.missing))
-        if below is not None:
-            entry.in_carried = [value for value in entry.missing if _present(value, below)]
-        if values:
-            entry.delivered = (len(values) - len(entry.missing) + len(entry.in_carried)) / len(
-                values
-            )
-
-        if clause is None:
-            continue
-        test_list = milestone_test_list(text)
-        parts = split_test_list(test_list)
-        test_values = entry.test_values
-        if test_values:
-            entry.tests_missing = [v for v in test_values if not _present(v, test_list)]
-            entry.tests_carry = _ratio(len(test_values), len(test_values) - len(entry.tests_missing))
-            if below is not None:
-                entry.tests_in_carried = [v for v in entry.tests_missing if _present(v, below)]
-        if parts.spec:
-            entry.tests_ac_only = [
-                v
-                for v in test_values
-                if v not in entry.tests_missing
-                and _present(v, parts.acceptance)
-                and not _present(v, parts.spec)
-                and not _present(v, parts.verification)
-            ]
-            if not any(_present(v, parts.spec) for v in test_values) and not (
-                has_carry_line and entry.has_carried
-            ):
-                for line in parts.spec.splitlines():
-                    if _CONTRACT_POINTER.search(line):
-                        entry.tests_pointer = line.strip()
-                        break
+            _score_tests(result, clause, None if file is None else synthesized[file])
+        if carried is not None:
+            result.in_carried = [value for value in missing if _carries(carried, value)]
+            result.tests_in_carried = [v for v in result.tests_missing if _carries(carried, v)]
+            if scored:
+                result.delivered = (
+                    len(values) - len(missing) + len(result.in_carried)
+                ) / len(values)
+        results.append(result)
 
     return GoldenCarryReport(
         stem=stem, offset=offset, milestones=results, weak_threshold=weak_threshold
@@ -406,24 +341,16 @@ def score(
 
 
 def load_and_score(
-    *,
-    directives_dir: str | Path,
-    stem: str,
-    milestones_dir: str | Path,
-    weak_threshold: float = _WEAK_THRESHOLD,
+    *, directives_dir: str | Path, stem: str, milestones_dir: str | Path, threshold: float = 0.7
 ) -> GoldenCarryReport:
-    """Read `<stem>.golden.md` and every `MILESTONE_<n>.md`, and grade them."""
-    directives_dir, milestones_dir = Path(directives_dir), Path(milestones_dir)
-    if not milestones_dir.is_dir():
-        raise FileNotFoundError(f"no milestones directory: {milestones_dir}")
-    golden = directives_dir / f"{stem}.golden.md"
+    golden = Path(directives_dir) / f"{stem}.golden.md"
     if not golden.is_file():
-        raise FileNotFoundError(f"missing golden: {golden}")
-    milestones: dict[int, str] = {}
-    for path in milestones_dir.iterdir():
-        match = _MILESTONE_FILE.match(path.name)
-        if match and path.is_file():
-            milestones[int(match.group(1))] = path.read_text(encoding="utf-8")
+        raise FileNotFoundError(f"missing sidecar: {golden}")
+    milestones = {
+        int(match.group(1)): path.read_text(encoding="utf-8")
+        for path in Path(milestones_dir).glob("MILESTONE_*.md")
+        if (match := anchors._MILESTONE_FILE.fullmatch(path.name))
+    }
     if not milestones:
-        raise FileNotFoundError(f"no MILESTONE_<n>.md file in {milestones_dir}")
-    return score(stem, golden.read_text(encoding="utf-8"), milestones, weak_threshold)
+        raise FileNotFoundError(f"missing sidecar: no MILESTONE_<n>.md in {milestones_dir}")
+    return score(stem, golden.read_text(encoding="utf-8"), milestones, weak_threshold=threshold)

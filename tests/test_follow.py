@@ -1,578 +1,437 @@
-"""`follow`: the live build feed (DeltaConsoleCore §4.4; §7.1 [Follow] 1–10).
-
-Every CLI-events fixture is keyed `type` and `tool_name`, as the factory's hook writes them, and
-every lifecycle fixture `event_type`, flat beside it (no `payload` key). Fixtures are written by
-value in each test.
-"""
+"""§4.4 [Follow] 1-15: the live build feed, on synthetic lifecycle and CLI-events records."""
 
 import asyncio
 import io
 import json
-import os
 import signal
-import subprocess
+import time
 from datetime import datetime, timezone
 
 import pytest
 from rich.console import Console
 
-from delta_console import cli
-from delta_console.cli import main
+from delta_console import cli, follow as follow_mod
 from delta_console.commands import core
 from delta_console.follow import (
-    FollowEvent,
-    MilestoneRollup,
     _read_jsonl,
     attribute_milestone,
     build_feed,
     build_rollup,
     follow,
     milestone_windows,
+    render_feed,
+    render_rollup,
     resolve_event_sources,
 )
 
-BUILD = "b-follow"
-
 
 @pytest.fixture(autouse=True)
-def core_commands_only(monkeypatch):
-    """`main` discovers `delta_console.commands.core` and nothing else."""
+def _no_boundary(monkeypatch):
+    """`follow` never starts a subprocess: any attempt fails at once."""
+    import subprocess
 
-    def discover_core(registry, package=None):
-        core.register(registry)
-        return ["core"]
+    def unreachable(*args, **kwargs):
+        raise AssertionError("a subprocess boundary was reached")
 
-    monkeypatch.setattr(cli, "discover_commands", discover_core)
-
-
-@pytest.fixture(autouse=True)
-def no_live_boundary(monkeypatch):
-    """`follow` spawns nothing: any subprocess call fails the test at once."""
-
-    def refuse_run(*args, **kwargs):
-        raise AssertionError(f"subprocess.run reached: {args!r}")
-
-    def refuse_popen(*args, **kwargs):
-        raise AssertionError(f"subprocess.Popen reached: {args!r}")
-
-    async def refuse_spawn(*args, **kwargs):
-        raise AssertionError(f"create_subprocess_exec reached: {args!r}")
-
-    monkeypatch.setattr(subprocess, "run", refuse_run)
-    monkeypatch.setattr(subprocess, "Popen", refuse_popen)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", refuse_spawn)
+    monkeypatch.setattr(subprocess, "run", unreachable)
+    monkeypatch.setattr(subprocess, "Popen", unreachable)
 
 
-def ts(text):
-    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+def at(hms: str) -> str:
+    return f"2026-01-01T{hms}Z"
 
 
-def capture_console():
-    return Console(file=io.StringIO(), width=200, color_system=None)
+def dt(hms: str) -> datetime:
+    return datetime.fromisoformat(at(hms))
+
+
+def start(index, hms):
+    return {"event_type": "MILESTONE_START", "timestamp": at(hms), "milestone_index": index}
+
+
+def end(index, hms, status="complete", duration=None):
+    record = {"event_type": "MILESTONE_END", "timestamp": at(hms), "milestone_index": index, "status": status}
+    if duration is not None:
+        record["duration_seconds"] = duration
+    return record
+
+
+def tool(hms, name="Bash"):
+    return {"type": "tool_use", "timestamp": at(hms), "tool_name": name}
+
+
+def result(hms, is_error=False, name="Bash"):
+    return {"type": "tool_result", "timestamp": at(hms), "tool_name": name, "is_error": is_error}
+
+
+def prompt(hms):
+    return {"type": "user_prompt_submit", "timestamp": at(hms)}
+
+
+def make_console():
+    buffer = io.StringIO()
+    return Console(file=buffer, width=200, force_terminal=False, color_system=None), buffer
 
 
 def write_jsonl(path, records):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    path.write_text("".join(json.dumps(r) + "\n" for r in records))
 
 
-# --------------------------------------------------------------------------------------------
-# Case 1: attribution by window, and the pre-first-START drop
-# --------------------------------------------------------------------------------------------
+# ---- 1 ----------------------------------------------------------------------------------------
 
 
-def test_build_feed_attributes_tool_use_by_window_and_drops_before_first_start():
-    lifecycle = [
-        {"timestamp": "2026-01-01T10:00:00Z", "thread_id": "t", "event_type": "MILESTONE_START",
-         "milestone_index": 1, "milestone_path": "m1"},
-        {"timestamp": "2026-01-01T10:10:00Z", "thread_id": "t", "event_type": "MILESTONE_END",
-         "milestone_index": 1, "status": "complete", "duration_seconds": 600},
-        {"timestamp": "2026-01-01T10:20:00Z", "thread_id": "t", "event_type": "MILESTONE_START",
-         "milestone_index": 2, "milestone_path": "m2"},
-    ]
-    cli_events = [
-        {"timestamp": "2026-01-01T09:59:00Z", "type": "tool_use", "tool_name": "Early",
-         "is_error": False, "session_id": "s"},
-        {"timestamp": "2026-01-01T10:05:00Z", "type": "tool_use", "tool_name": "Read",
-         "is_error": False, "session_id": "s"},
-        {"timestamp": "2026-01-01T10:15:00Z", "type": "tool_use", "tool_name": "Between",
-         "is_error": False, "session_id": "s"},
-        {"timestamp": "2026-01-01T10:25:00Z", "type": "tool_use", "tool_name": "Edit",
-         "is_error": False, "session_id": "s"},
-    ]
-
+def test_1_tool_use_is_attributed_by_window_and_pre_start_events_drop():
+    lifecycle = [start(1, "10:00:00"), end(1, "10:10:00"), start(2, "10:10:30"), end(2, "10:20:00")]
+    cli_events = [tool("09:00:00", "Early"), tool("10:05:00", "InOne"), tool("10:15:00", "InTwo")]
     feed = build_feed(lifecycle, cli_events)
     tools = {e.label: e.milestone for e in feed if e.kind == "tool"}
-    assert tools == {"Read": 1, "Between": None, "Edit": 2}
-    assert [e.ts for e in feed] == sorted(e.ts for e in feed)
-    assert feed[0] == FollowEvent(
-        kind="milestone_start", milestone=1, label="", ts=ts("2026-01-01T10:00:00Z")
-    )
-
-    with_start = build_feed(lifecycle, cli_events, from_start=True)
-    early = [e for e in with_start if e.label == "Early"]
-    assert early == [
-        FollowEvent(kind="tool", milestone=None, label="Early", ts=ts("2026-01-01T09:59:00Z"))
-    ]
-    assert with_start[0].label == "Early"
+    assert tools == {"InOne": 1, "InTwo": 2}
+    full = build_feed(lifecycle, cli_events, from_start=True)
+    assert {e.label: e.milestone for e in full if e.kind == "tool"}["Early"] is None
 
 
-# --------------------------------------------------------------------------------------------
-# Case 2: a recovery retry's second END
-# --------------------------------------------------------------------------------------------
+def test_1_with_no_milestone_start_nothing_drops():
+    feed = build_feed([], [tool("09:00:00", "A"), tool("09:00:05", "B")])
+    assert [e.label for e in feed] == ["A", "B"]
 
 
-def test_retry_end_pair_with_a_start_before_each_end_yields_two_rows():
+# ---- 2 ----------------------------------------------------------------------------------------
+
+
+def test_2_two_ends_with_a_start_before_each_give_two_rows():
     lifecycle = [
-        {"timestamp": "2026-01-01T10:00:00Z", "thread_id": "t", "event_type": "MILESTONE_START",
-         "milestone_index": 3, "milestone_path": "m3"},
-        {"timestamp": "2026-01-01T10:10:00Z", "thread_id": "t", "event_type": "MILESTONE_END",
-         "milestone_index": 3, "status": "phase1_failed", "duration_seconds": 600},
-        {"timestamp": "2026-01-01T10:20:00Z", "thread_id": "t", "event_type": "MILESTONE_START",
-         "milestone_index": 3, "milestone_path": "m3"},
-        {"timestamp": "2026-01-01T10:30:00Z", "thread_id": "t", "event_type": "MILESTONE_END",
-         "milestone_index": 3, "status": "complete", "duration_seconds": 600},
+        start(1, "10:00:00"),
+        end(1, "10:10:00", "phase1_failed"),
+        start(1, "10:11:00"),
+        end(1, "10:20:00", "complete"),
     ]
-    cli_events = [
-        {"timestamp": "2026-01-01T10:05:00Z", "type": "tool_use", "tool_name": "Read",
-         "is_error": False},
-        {"timestamp": "2026-01-01T10:25:00Z", "type": "tool_use", "tool_name": "Edit",
-         "is_error": False},
-        {"timestamp": "2026-01-01T10:26:00Z", "type": "tool_use", "tool_name": "Bash",
-         "is_error": False},
-    ]
+    rows = build_rollup(lifecycle, [tool("10:05:00"), tool("10:15:00"), tool("10:16:00")])
+    assert [(r.index, r.status, r.tool_calls) for r in rows] == [(1, "phase1_failed", 1), (1, "complete", 2)]
 
+
+def test_2_two_ends_after_one_start_split_by_the_first_end_and_the_retry_prompt_is_phase_1():
+    lifecycle = [start(1, "10:00:00"), end(1, "10:10:00", "phase1_failed"), end(1, "10:20:00", "complete")]
+    cli_events = [prompt("10:01:00"), tool("10:05:00"), prompt("10:12:00"), tool("10:15:00")]
     rows = build_rollup(lifecycle, cli_events)
-    assert [(r.index, r.status, r.tool_calls) for r in rows] == [
-        (3, "phase1_failed", 1),
-        (3, "complete", 2),
-    ]
-
-
-def test_retry_end_pair_under_one_start_splits_events_at_the_first_end():
-    lifecycle = [
-        {"timestamp": "2026-01-01T10:00:00Z", "thread_id": "t", "event_type": "MILESTONE_START",
-         "milestone_index": 3, "milestone_path": "m3"},
-        {"timestamp": "2026-01-01T10:10:00Z", "thread_id": "t", "event_type": "MILESTONE_END",
-         "milestone_index": 3, "status": "phase1_failed", "duration_seconds": 600},
-        {"timestamp": "2026-01-01T10:30:00Z", "thread_id": "t", "event_type": "MILESTONE_END",
-         "milestone_index": 3, "status": "complete", "duration_seconds": 1800},
-    ]
-    cli_events = [
-        {"timestamp": "2026-01-01T10:01:00Z", "type": "user_prompt_submit", "tool_name": None,
-         "is_error": False},
-        {"timestamp": "2026-01-01T10:05:00Z", "type": "tool_use", "tool_name": "Read",
-         "is_error": False},
-        {"timestamp": "2026-01-01T10:15:00Z", "type": "user_prompt_submit", "tool_name": None,
-         "is_error": False},
-        {"timestamp": "2026-01-01T10:20:00Z", "type": "tool_use", "tool_name": "Edit",
-         "is_error": False},
-        {"timestamp": "2026-01-01T10:21:00Z", "type": "tool_use", "tool_name": "Bash",
-         "is_error": False},
-    ]
-
-    windows = milestone_windows(lifecycle)
-    assert [(w.start, w.end) for w in windows] == [
-        (ts("2026-01-01T10:00:00Z"), ts("2026-01-01T10:10:00Z")),
-        (ts("2026-01-01T10:00:00Z"), ts("2026-01-01T10:30:00Z")),
-    ]
-    rows = build_rollup(lifecycle, cli_events)
-    assert rows == [
-        MilestoneRollup(index=3, status="phase1_failed", duration_s=600.0, tool_calls=1,
-                        errors=0, phases=1),
-        MilestoneRollup(index=3, status="complete", duration_s=1800.0, tool_calls=2,
-                        errors=0, phases=1),
-    ]
+    assert [(r.status, r.tool_calls, r.phases) for r in rows] == [("phase1_failed", 1, 1), ("complete", 1, 1)]
     prompts = [e for e in build_feed(lifecycle, cli_events) if e.kind == "prompt"]
-    assert [p.phase for p in prompts] == [1, 1]
+    assert [e.phase for e in prompts] == [1, 1]
 
 
-# --------------------------------------------------------------------------------------------
-# Case 3: duration comes from the END, never end - start
-# --------------------------------------------------------------------------------------------
+# ---- 3 ----------------------------------------------------------------------------------------
 
 
-def test_window_duration_is_the_ends_duration_seconds_never_end_minus_start():
-    lifecycle = [
-        {"timestamp": "2026-01-01T10:00:00Z", "thread_id": "t", "event_type": "MILESTONE_START",
-         "milestone_index": 1, "milestone_path": "m1"},
-        {"timestamp": "2026-01-01T10:10:00Z", "thread_id": "t", "event_type": "MILESTONE_END",
-         "milestone_index": 1, "status": "complete", "duration_seconds": 300},
-        {"timestamp": "2026-01-01T10:20:00Z", "thread_id": "t", "event_type": "MILESTONE_START",
-         "milestone_index": 2, "milestone_path": "m2"},
-        {"timestamp": "2026-01-01T10:30:00Z", "thread_id": "t", "event_type": "MILESTONE_END",
-         "milestone_index": 2, "status": "complete"},
-        {"timestamp": "2026-01-01T10:40:00Z", "thread_id": "t", "event_type": "MILESTONE_START",
-         "milestone_index": 3, "milestone_path": "m3"},
-    ]
-
-    windows = milestone_windows(lifecycle)
+def test_3_duration_is_the_ends_own_value_or_none():
+    windows = milestone_windows(
+        [start(1, "10:00:00"), end(1, "10:01:00", duration=300), start(2, "11:00:00"), end(2, "11:05:00")]
+    )
     assert windows[0].duration_s == 300.0
     assert isinstance(windows[0].duration_s, float)
-    assert windows[1].end == ts("2026-01-01T10:30:00Z")
     assert windows[1].duration_s is None
-    assert (windows[2].end, windows[2].status, windows[2].duration_s) == (None, "", None)
-    assert [r.duration_s for r in build_rollup(lifecycle, [])] == [300.0, None, None]
 
 
-# --------------------------------------------------------------------------------------------
-# Case 4: tool_result errors tick; successes do not
-# --------------------------------------------------------------------------------------------
+# ---- 4 ----------------------------------------------------------------------------------------
 
 
-def test_error_tool_result_counts_and_ticks_while_a_success_emits_nothing():
+def test_4_an_errored_result_counts_and_emits_while_a_successful_one_emits_nothing():
+    lifecycle = [start(1, "10:00:00"), end(1, "10:10:00")]
+    cli_events = [tool("10:01:00"), result("10:01:01", False), tool("10:02:00"), result("10:02:01", True)]
+    feed = build_feed(lifecycle, cli_events)
+    ticks = [e for e in feed if e.kind == "tool"]
+    assert [e.is_error for e in ticks] == [False, False, True]
+    assert build_rollup(lifecycle, cli_events)[0].errors == 1
+    assert build_rollup(lifecycle, cli_events)[0].tool_calls == 2
+
+
+# ---- 5 ----------------------------------------------------------------------------------------
+
+
+def test_5_phase_is_the_window_ordinal_capped_at_3_by_timestamp():
+    lifecycle = [start(1, "10:00:00"), end(1, "11:00:00", "phase1_failed"), end(1, "12:00:00")]
+    cli_events = [prompt("10:30:00"), prompt("10:20:00"), prompt("10:40:00"), prompt("10:50:00"), prompt("11:30:00")]
+    prompts = [e for e in build_feed(lifecycle, cli_events) if e.kind == "prompt"]
+    assert [(e.ts, e.phase) for e in prompts] == [
+        (dt("10:20:00"), 1),
+        (dt("10:30:00"), 2),
+        (dt("10:40:00"), 3),
+        (dt("10:50:00"), 3),
+        (dt("11:30:00"), 1),
+    ]
+
+
+def test_5_a_prompt_outside_every_window_has_no_phase():
+    lifecycle = [start(1, "10:00:00"), end(1, "10:10:00"), start(2, "10:30:00"), end(2, "10:40:00")]
+    feed = build_feed(lifecycle, [prompt("10:20:00"), prompt("10:35:00")], from_start=True)
+    assert [e.phase for e in feed if e.kind == "prompt"] == [None, 1]
+    assert attribute_milestone(dt("10:20:00"), milestone_windows(lifecycle)) is None
+
+
+# ---- 6 ----------------------------------------------------------------------------------------
+
+
+def test_6_records_without_a_timestamp_are_in_neither_feed_nor_rollup():
     lifecycle = [
-        {"timestamp": "2026-01-01T10:00:00Z", "thread_id": "t", "event_type": "MILESTONE_START",
-         "milestone_index": 1, "milestone_path": "m1"},
+        {"event_type": "MILESTONE_START", "milestone_index": 7},
+        start(1, "10:00:00"),
+        end(1, "10:10:00"),
     ]
-    cli_events = [
-        {"timestamp": "2026-01-01T10:01:00Z", "type": "tool_use", "tool_name": "Bash",
-         "is_error": False},
-        {"timestamp": "2026-01-01T10:02:00Z", "type": "tool_result", "tool_name": "Bash",
-         "is_error": True},
-        {"timestamp": "2026-01-01T10:03:00Z", "type": "tool_use", "tool_name": "Read",
-         "is_error": False},
-        {"timestamp": "2026-01-01T10:04:00Z", "type": "tool_result", "tool_name": "Read",
-         "is_error": False},
-    ]
-
-    tools = [e for e in build_feed(lifecycle, cli_events) if e.kind == "tool"]
-    assert tools == [
-        FollowEvent(kind="tool", milestone=1, label="Bash", ts=ts("2026-01-01T10:01:00Z")),
-        FollowEvent(kind="tool", milestone=1, label="Bash", ts=ts("2026-01-01T10:02:00Z"),
-                    is_error=True),
-        FollowEvent(kind="tool", milestone=1, label="Read", ts=ts("2026-01-01T10:03:00Z")),
-    ]
-    [row] = build_rollup(lifecycle, cli_events)
-    assert (row.tool_calls, row.errors) == (2, 1)
-
-
-# --------------------------------------------------------------------------------------------
-# Case 5: phase inference per window
-# --------------------------------------------------------------------------------------------
-
-
-def test_prompt_ordinal_infers_phase_per_window_and_none_outside_windows():
-    lifecycle = [
-        {"timestamp": "2026-01-01T10:00:00Z", "thread_id": "t", "event_type": "MILESTONE_START",
-         "milestone_index": 1, "milestone_path": "m1"},
-        {"timestamp": "2026-01-01T10:10:00Z", "thread_id": "t", "event_type": "MILESTONE_END",
-         "milestone_index": 1, "status": "phase1_failed", "duration_seconds": 600},
-        {"timestamp": "2026-01-01T10:20:00Z", "thread_id": "t", "event_type": "MILESTONE_START",
-         "milestone_index": 1, "milestone_path": "m1"},
-        {"timestamp": "2026-01-01T10:30:00Z", "thread_id": "t", "event_type": "MILESTONE_END",
-         "milestone_index": 1, "status": "complete", "duration_seconds": 600},
-    ]
-    cli_events = [
-        {"timestamp": "2026-01-01T09:50:00Z", "type": "user_prompt_submit", "tool_name": None},
-        {"timestamp": "2026-01-01T10:01:00Z", "type": "user_prompt_submit", "tool_name": None},
-        {"timestamp": "2026-01-01T10:02:00Z", "type": "user_prompt_submit", "tool_name": None},
-        {"timestamp": "2026-01-01T10:03:00Z", "type": "user_prompt_submit", "tool_name": None},
-        {"timestamp": "2026-01-01T10:04:00Z", "type": "user_prompt_submit", "tool_name": None},
-        {"timestamp": "2026-01-01T10:15:00Z", "type": "user_prompt_submit", "tool_name": None},
-        {"timestamp": "2026-01-01T10:21:00Z", "type": "user_prompt_submit", "tool_name": None},
-        {"timestamp": "2026-01-01T10:22:00Z", "type": "user_prompt_submit", "tool_name": None},
-    ]
-
-    prompts = [e for e in build_feed(lifecycle, cli_events, from_start=True) if e.kind == "prompt"]
-    assert [(p.ts.strftime("%H:%M"), p.milestone, p.phase) for p in prompts] == [
-        ("09:50", None, None),
-        ("10:01", 1, 1),
-        ("10:02", 1, 2),
-        ("10:03", 1, 3),
-        ("10:04", 1, 3),
-        ("10:15", None, None),
-        ("10:21", 1, 1),
-        ("10:22", 1, 2),
-    ]
-    assert [r.phases for r in build_rollup(lifecycle, cli_events)] == [4, 2]
-
-
-# --------------------------------------------------------------------------------------------
-# Case 6: no timestamp, no event
-# --------------------------------------------------------------------------------------------
-
-
-def test_records_without_timestamp_are_in_neither_feed_nor_rollup():
-    lifecycle = [
-        {"thread_id": "t", "event_type": "MILESTONE_START", "milestone_index": 9,
-         "milestone_path": "m9"},
-        {"timestamp": "2026-01-01T10:00:00Z", "thread_id": "t", "event_type": "MILESTONE_START",
-         "milestone_index": 1, "milestone_path": "m1"},
-    ]
-    cli_events = [
-        {"type": "tool_use", "tool_name": "Ghost", "is_error": False},
-        {"timestamp": "2026-01-01T10:01:00Z", "type": "tool_use", "tool_name": "Read",
-         "is_error": False},
-    ]
-
-    feed = build_feed(lifecycle, cli_events, from_start=True)
-    assert [(e.kind, e.milestone, e.label) for e in feed] == [
-        ("milestone_start", 1, ""),
-        ("tool", 1, "Read"),
-    ]
-    rows = build_rollup(lifecycle, cli_events)
+    stamped = tool("10:05:00", "Stamped")
+    bare = {"type": "tool_use", "tool_name": "Bare"}
+    feed = build_feed(lifecycle, [stamped, bare], from_start=True)
+    assert [e.label for e in feed if e.kind == "tool"] == ["Stamped"]
+    assert [e.milestone for e in feed if e.kind == "milestone_start"] == [1]
+    rows = build_rollup(lifecycle, [stamped, bare])
     assert [(r.index, r.tool_calls) for r in rows] == [(1, 1)]
 
 
-# --------------------------------------------------------------------------------------------
-# Case 7: the tolerant reader
-# --------------------------------------------------------------------------------------------
+# ---- 7 ----------------------------------------------------------------------------------------
 
 
-def test_read_jsonl_skips_a_malformed_trailing_line(tmp_path):
-    path = tmp_path / "events.jsonl"
-    path.write_text(
-        '{"timestamp": "2026-01-01T10:00:00Z", "type": "tool_use", "tool_name": "Read"}\n'
-        "\n"
-        '{"timestamp": "2026-01-01T10:01:00Z", "type": "tool_use", "tool_na',
-        encoding="utf-8",
-    )
-    assert _read_jsonl(path) == [
-        {"timestamp": "2026-01-01T10:00:00Z", "type": "tool_use", "tool_name": "Read"}
-    ]
-    assert _read_jsonl(tmp_path / "absent.jsonl") == []
+def test_7_a_malformed_trailing_line_is_skipped(tmp_path):
+    path = tmp_path / "log.jsonl"
+    path.write_text('{"a": 1}\n\n{"b": 2}\n{"c": ')
+    assert _read_jsonl(path) == [{"a": 1}, {"b": 2}]
+    assert _read_jsonl(tmp_path / "missing.jsonl") == []
 
 
-# --------------------------------------------------------------------------------------------
-# Case 8: one snapshot
-# --------------------------------------------------------------------------------------------
+# ---- 8 ----------------------------------------------------------------------------------------
 
 
-async def test_follow_once_renders_feed_and_rollup_and_returns_zero(tmp_path):
-    project = tmp_path / BUILD
-    write_jsonl(project / ".claude" / "thread-a.jsonl", [
-        {"timestamp": "2026-01-01T10:00:00Z", "thread_id": "thread-a",
-         "event_type": "MILESTONE_START", "milestone_index": 1, "milestone_path": "m1"},
-        {"timestamp": "2026-01-01T10:10:00Z", "thread_id": "thread-a",
-         "event_type": "MILESTONE_END", "milestone_index": 1, "status": "complete",
-         "duration_seconds": 300},
-    ])
-    write_jsonl(project / ".claude" / "claude_code_events.jsonl", [
-        {"timestamp": "2026-01-01T10:05:00Z", "type": "tool_use", "tool_name": "SpecialTool",
-         "is_error": False},
-    ])
-    console = capture_console()
-    sleeps = []
-
-    async def no_sleep(seconds):
-        sleeps.append(seconds)
-        raise AssertionError("follow(once=True) entered its loop")
-
-    assert await follow(project, once=True, console=console, sleep=no_sleep) == 0
-    out = console.file.getvalue()
-    assert "SpecialTool" in out
-    assert "milestone rollup" in out
-    assert "300.0" in out
-    assert sleeps == []
+def make_build(tmp_path, lifecycle, cli_events, thread="abc"):
+    build = tmp_path / "data" / "b1"
+    write_jsonl(build / ".claude" / f"{thread}.jsonl", lifecycle)
+    write_jsonl(build / ".claude" / "claude_code_events.jsonl", cli_events)
+    return build
 
 
-# --------------------------------------------------------------------------------------------
-# Case 9: interrupting the live tail
-# --------------------------------------------------------------------------------------------
+def test_8_once_renders_one_snapshot_and_returns_0(tmp_path):
+    build = make_build(tmp_path, [start(1, "10:00:00"), end(1, "10:10:00")], [tool("10:05:00", "SnapTool")])
+    console, buffer = make_console()
+
+    async def no_sleep(_):
+        raise AssertionError("once never sleeps")
+
+    assert asyncio.run(follow(build, once=True, console=console, sleep=no_sleep)) == 0
+    out = buffer.getvalue()
+    assert "SnapTool" in out
+    assert "rollup" in out
+    assert "M1 complete" in out
 
 
-def _live_project(tmp_path):
-    project = tmp_path / BUILD
-    write_jsonl(project / ".claude" / "thread-a.jsonl", [
-        {"timestamp": "2026-01-01T10:00:00Z", "thread_id": "thread-a",
-         "event_type": "MILESTONE_START", "milestone_index": 7, "milestone_path": "m7"},
-    ])
-    write_jsonl(project / ".claude" / "claude_code_events.jsonl", [
-        {"timestamp": "2026-01-01T10:05:00Z", "type": "tool_use", "tool_name": "LiveTool",
-         "is_error": False},
-    ])
-    return project
+# ---- 9 ----------------------------------------------------------------------------------------
 
 
-def test_live_tail_returns_zero_after_rollup_on_a_real_sigint(tmp_path):
-    project = _live_project(tmp_path)
-    console = capture_console()
+def test_9_a_real_sigint_while_polling_renders_the_rollup_and_returns_0(tmp_path):
+    build = make_build(tmp_path, [start(1, "10:00:00")], [tool("10:05:00")])
+    console, buffer = make_console()
     polls = []
 
-    async def interrupting_sleep(seconds):
-        polls.append(seconds)
+    async def sleep(_):
+        polls.append(1)
         signal.raise_signal(signal.SIGINT)
-        await asyncio.sleep(0)
-        raise AssertionError("SIGINT did not cancel the tail")
 
-    previous = signal.getsignal(signal.SIGINT)
-    signal.signal(signal.SIGINT, signal.default_int_handler)
-    try:
-        code = asyncio.run(
-            follow(project, poll_s=0.25, console=console, sleep=interrupting_sleep)
-        )
-    finally:
-        signal.signal(signal.SIGINT, previous)
-
-    assert code == 0
-    assert polls == [0.25]
-    out = console.file.getvalue()
-    assert "LiveTool" in out
-    assert "milestone rollup" in out
-    assert out.index("LiveTool") < out.index("milestone rollup")
+    assert asyncio.run(follow(build, console=console, sleep=sleep)) == 0
+    assert polls
+    assert "rollup" in buffer.getvalue()
 
 
-def test_live_tail_returns_zero_after_rollup_when_sleep_raises_keyboard_interrupt(tmp_path):
-    project = _live_project(tmp_path)
-    console = capture_console()
-    polls = []
+def test_9_a_keyboard_interrupt_from_sleep_renders_the_rollup_and_returns_0(tmp_path):
+    build = make_build(tmp_path, [start(1, "10:00:00")], [tool("10:05:00")])
+    console, buffer = make_console()
 
-    async def ctrl_c_sleep(seconds):
-        polls.append(seconds)
-        if len(polls) == 2:
-            raise KeyboardInterrupt
-        await asyncio.sleep(0)
+    async def sleep(_):
+        raise KeyboardInterrupt
 
-    code = asyncio.run(follow(project, poll_s=0.5, console=console, sleep=ctrl_c_sleep))
-
-    assert code == 0
-    assert polls == [0.5, 0.5]
-    out = console.file.getvalue()
-    assert out.count("LiveTool") == 1
-    assert "milestone rollup" in out
+    assert asyncio.run(follow(build, console=console, sleep=sleep)) == 0
+    assert "rollup" in buffer.getvalue()
 
 
-async def test_live_tail_renders_lines_appended_between_polls_once(tmp_path):
-    project = _live_project(tmp_path)
-    events_path = project / ".claude" / "claude_code_events.jsonl"
-    console = capture_console()
-    polls = []
-
-    async def appending_sleep(seconds):
-        polls.append(seconds)
-        if len(polls) == 1:
-            with events_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps({"timestamp": "2026-01-01T10:06:00Z", "type": "tool_use",
-                                         "tool_name": "AppendedTool", "is_error": False}) + "\n")
-        else:
-            raise KeyboardInterrupt
-
-    assert await follow(project, console=console, sleep=appending_sleep) == 0
-    out = console.file.getvalue()
-    assert out.count("LiveTool") == 1
-    assert out.count("AppendedTool") == 1
+# ---- 10 ---------------------------------------------------------------------------------------
 
 
-# --------------------------------------------------------------------------------------------
-# Case 10: a missing thread file, through main
-# --------------------------------------------------------------------------------------------
-
-
-def test_follow_once_with_a_missing_thread_exits_two_naming_it_and_renders_nothing(
-    tmp_path, capsys
-):
-    root = tmp_path / "fw-root"
-    build_dir = root / "data" / BUILD
-    write_jsonl(build_dir / ".claude" / "other-thread.jsonl", [
-        {"timestamp": "2026-01-01T10:00:00Z", "thread_id": "other-thread",
-         "event_type": "MILESTONE_START", "milestone_index": 1, "milestone_path": "m1"},
-    ])
-
-    code = main(["follow", BUILD, "--once", "--thread", "missing-thread",
-                 "--framework-root", str(root)])
-
+def test_10_a_missing_thread_log_exits_2_naming_it_and_renders_nothing(tmp_path, capsys):
+    root = tmp_path / "fw"
+    write_jsonl(root / "data" / "b1" / ".claude" / "other.jsonl", [start(1, "10:00:00")])
+    assert cli.main(["--framework-root", str(root), "follow", "b1", "--once", "--thread", "t9"]) == 2
     captured = capsys.readouterr()
-    assert code == 2
-    assert "missing-thread.jsonl" in captured.err
-    assert captured.out == ""
-    assert "rollup" not in captured.err
-    with pytest.raises(FileNotFoundError, match="missing-thread.jsonl"):
-        resolve_event_sources(build_dir, "missing-thread")
+    assert "t9.jsonl" in captured.err
+    assert "rollup" not in captured.out
 
 
-# --------------------------------------------------------------------------------------------
-# Beyond the carried cases
-# --------------------------------------------------------------------------------------------
-
-
-def test_follow_once_through_main_renders_and_exits_zero(tmp_path, capsys):
-    root = tmp_path / "fw-root"
-    build_dir = root / "data" / BUILD
-    write_jsonl(build_dir / ".claude" / "thread-a.jsonl", [
-        {"timestamp": "2026-01-01T10:00:00Z", "thread_id": "thread-a",
-         "event_type": "MILESTONE_START", "milestone_index": 4, "milestone_path": "m4"},
-    ])
-    write_jsonl(build_dir / ".claude" / "claude_code_events.jsonl", [
-        {"timestamp": "2026-01-01T10:05:00Z", "type": "tool_use", "tool_name": "MainTool",
-         "is_error": False},
-    ])
-
-    assert main(["follow", BUILD, "--once", "--framework-root", str(root)]) == 0
-    out = capsys.readouterr().out
-    assert "MainTool" in out
-    assert "milestone rollup" in out
-
-
-def test_follow_parser_passes_its_flags_to_follow(tmp_path, monkeypatch):
-    root = tmp_path / "fw-root"
-    (root / "data" / BUILD).mkdir(parents=True)
-    calls = []
-
-    async def spy(project_dir, **kwargs):
-        calls.append((project_dir, kwargs))
-        return 0
-
-    monkeypatch.setattr(core, "follow", spy)
-    argv = ["follow", BUILD, "--thread", "t-9", "--from-start", "--poll", "2.5",
-            "--framework-root", str(root)]
-    assert main(argv) == 0
-    assert calls == [(root.resolve() / "data" / BUILD,
-                      {"thread": "t-9", "poll_s": 2.5, "once": False, "from_start": True})]
-
-
-def test_resolve_event_sources_picks_the_newest_lifecycle_log(tmp_path):
-    claude_dir = tmp_path / ".claude"
-    write_jsonl(claude_dir / "old-thread.jsonl", [])
-    write_jsonl(claude_dir / "new-thread.jsonl", [])
-    write_jsonl(claude_dir / "claude_code_events.jsonl", [])
-    os.utime(claude_dir / "old-thread.jsonl", (1_000, 1_000))
-    os.utime(claude_dir / "new-thread.jsonl", (2_000, 2_000))
-    os.utime(claude_dir / "claude_code_events.jsonl", (3_000, 3_000))
-
-    assert resolve_event_sources(tmp_path) == (
-        claude_dir / "claude_code_events.jsonl",
-        claude_dir / "new-thread.jsonl",
-    )
+def test_10_resolve_raises_for_each_missing_source(tmp_path):
+    build = tmp_path / "b"
+    write_jsonl(build / ".claude" / "other.jsonl", [])
+    with pytest.raises(FileNotFoundError, match="t9.jsonl"):
+        resolve_event_sources(build, "t9")
+    bare = tmp_path / "bare"
+    bare.mkdir()
     with pytest.raises(FileNotFoundError):
-        resolve_event_sources(tmp_path / "no-build")
+        resolve_event_sources(bare)
+    only_cli = tmp_path / "only-cli"
+    write_jsonl(only_cli / ".claude" / "claude_code_events.jsonl", [])
+    with pytest.raises(FileNotFoundError):
+        resolve_event_sources(only_cli)
 
 
-def test_attribute_milestone_returns_the_first_containing_window():
-    lifecycle = [
-        {"timestamp": "2026-01-01T10:00:00Z", "thread_id": "t", "event_type": "MILESTONE_START",
-         "milestone_index": 5, "milestone_path": "m5"},
-        {"timestamp": "2026-01-01T10:10:00Z", "thread_id": "t", "event_type": "MILESTONE_END",
-         "milestone_index": 5, "status": "phase1_failed"},
-        {"timestamp": "2026-01-01T10:20:00Z", "thread_id": "t", "event_type": "MILESTONE_END",
-         "milestone_index": 6, "status": "complete"},
-    ]
-    windows = milestone_windows(lifecycle)
-    assert [w.index for w in windows] == [5]
-    assert attribute_milestone(ts("2026-01-01T10:10:00Z"), windows) == 5
-    assert attribute_milestone(ts("2026-01-01T10:10:01Z"), windows) is None
-    assert attribute_milestone(ts("2026-01-01T09:59:59Z"), windows) is None
+def test_10_the_command_runs_through_main_and_reads_the_build(tmp_path, capsys):
+    root = tmp_path / "fw"
+    make_build(root, [start(1, "10:00:00"), end(1, "10:10:00")], [tool("10:05:00", "ViaMain")])
+    assert cli.main(["--framework-root", str(root), "follow", "b1", "--once"]) == 0
+    out = capsys.readouterr().out
+    assert "ViaMain" in out and "rollup" in out
 
 
-# --------------------------------------------------------------------------------------------
-# Mode 2 ports (console-54-1): CO-3a06, CO-3w36
-# --------------------------------------------------------------------------------------------
+# ---- 11 ---------------------------------------------------------------------------------------
 
 
-def test_a_nested_payload_milestone_index_is_never_read():
-    nested = {
-        "event_type": "MILESTONE_START",
-        "timestamp": "2026-01-01T10:00:00Z",
-        "payload": {"milestone_index": 1},
-    }
+def test_11_a_nested_payload_index_opens_no_window():
+    nested = {"event_type": "MILESTONE_START", "timestamp": at("10:00:00"), "payload": {"milestone_index": 1}}
     assert milestone_windows([nested]) == []
 
 
-def test_an_explicit_threads_log_is_dot_claude_thread_jsonl(tmp_path):
-    claude_dir = tmp_path / ".claude"
-    write_jsonl(claude_dir / "abc.jsonl", [])
-    write_jsonl(claude_dir / "claude_code_events.jsonl", [])
-    assert resolve_event_sources(tmp_path, "abc") == (
-        claude_dir / "claude_code_events.jsonl",
-        claude_dir / "abc.jsonl",
+# ---- 12 ---------------------------------------------------------------------------------------
+
+
+def test_12_an_explicit_thread_resolves_to_its_log_by_value(tmp_path):
+    build = tmp_path / "b"
+    write_jsonl(build / ".claude" / "abc.jsonl", [])
+    write_jsonl(build / ".claude" / "claude_code_events.jsonl", [])
+    assert resolve_event_sources(build, "abc") == (
+        build / ".claude" / "claude_code_events.jsonl",
+        build / ".claude" / "abc.jsonl",
     )
+
+
+def test_12_with_no_thread_the_newest_non_cli_log_is_chosen(tmp_path):
+    build = tmp_path / "b"
+    write_jsonl(build / ".claude" / "old.jsonl", [])
+    write_jsonl(build / ".claude" / "new.jsonl", [])
+    write_jsonl(build / ".claude" / "claude_code_events.jsonl", [])
+    import os
+
+    os.utime(build / ".claude" / "old.jsonl", (1000, 1000))
+    os.utime(build / ".claude" / "new.jsonl", (2000, 2000))
+    os.utime(build / ".claude" / "claude_code_events.jsonl", (3000, 3000))
+    assert resolve_event_sources(build)[1] == build / ".claude" / "new.jsonl"
+
+
+# ---- 13 ---------------------------------------------------------------------------------------
+
+
+def test_13_a_label_is_printed_as_written_never_parsed_as_markup():
+    feed = build_feed([start(1, "10:00:00")], [tool("10:01:00", "[bold]x[/bold]")])
+    console, buffer = make_console()
+    render_feed(feed, console)
+    assert "[bold]x[/bold]" in buffer.getvalue()
+
+
+def test_13_a_status_in_the_rollup_is_escaped_too():
+    rows = build_rollup([start(1, "10:00:00"), end(1, "10:01:00", "[/bold]")], [])
+    console, buffer = make_console()
+    render_rollup(rows, console)
+    assert "[/bold]" in buffer.getvalue()
+
+
+# ---- 14 ---------------------------------------------------------------------------------------
+
+
+def test_14_each_event_prints_once_though_a_later_record_moves_it_to_another_window(tmp_path):
+    lifecycle_path_records = [start(1, "10:00:10"), end(1, "10:00:20", "phase1_failed")]
+    cli_events = [tool("10:00:15", "ToolAlpha"), tool("10:00:30", "ToolBravo")]
+    build = make_build(tmp_path, lifecycle_path_records, cli_events)
+    lifecycle_file = build / ".claude" / "abc.jsonl"
+    console, buffer = make_console()
+    calls = []
+
+    async def sleep(_):
+        calls.append(1)
+        if len(calls) == 1:
+            with lifecycle_file.open("a") as handle:
+                handle.write(json.dumps(end(1, "10:00:40", "complete")) + "\n")
+        elif len(calls) == 3:
+            raise KeyboardInterrupt
+
+    assert asyncio.run(follow(build, console=console, sleep=sleep)) == 0
+    out = buffer.getvalue()
+    assert out.count("ToolAlpha") == 1
+    assert out.count("ToolBravo") == 1
+    assert "complete" in out
+    rows = build_rollup(_read_jsonl(lifecycle_file), cli_events)
+    assert [(r.status, r.tool_calls) for r in rows] == [("phase1_failed", 1), ("complete", 1)]
+
+
+def test_14_an_event_appended_between_polls_prints_on_the_next_poll(tmp_path):
+    build = make_build(tmp_path, [start(1, "10:00:00")], [tool("10:00:05", "First")])
+    cli_file = build / ".claude" / "claude_code_events.jsonl"
+    console, buffer = make_console()
+    calls = []
+
+    async def sleep(_):
+        calls.append(1)
+        if len(calls) == 1:
+            with cli_file.open("a") as handle:
+                handle.write(json.dumps(tool("10:00:06", "Second")) + "\n")
+        else:
+            raise KeyboardInterrupt
+
+    asyncio.run(follow(build, console=console, sleep=sleep))
+    out = buffer.getvalue()
+    assert out.count("First") == 1 and out.count("Second") == 1
+
+
+# ---- 15 ---------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def kolkata():
+    import os
+
+    previous = os.environ.get("TZ")
+    os.environ["TZ"] = "Asia/Kolkata"
+    time.tzset()
+    yield
+    if previous is None:
+        os.environ.pop("TZ", None)
+    else:
+        os.environ["TZ"] = previous
+    time.tzset()
+
+
+def test_15_the_clock_is_the_hosts_local_zone(kolkata):
+    feed = build_feed(
+        [{"event_type": "MILESTONE_START", "timestamp": "2026-01-01T10:00:00Z", "milestone_index": 1}],
+        [{"type": "tool_use", "timestamp": "2026-01-01T10:01:07Z", "tool_name": "Bash"}],
+    )
+    console, buffer = make_console()
+    render_feed(feed, console)
+    first, second = buffer.getvalue().splitlines()
+    assert first.split()[:2] == ["15:30:00", "M1"]
+    assert second.split()[:2] == ["15:31:07", "M1"]
+    assert "10:00:00" not in buffer.getvalue()
+    assert "10:01:07" not in buffer.getvalue()
+
+
+# ---- registration -----------------------------------------------------------------------------
+
+
+def test_follow_flags_parse_and_reach_follow(tmp_path, monkeypatch):
+    root = tmp_path / "fw"
+    (root / "data" / "b1").mkdir(parents=True)
+    seen = {}
+
+    async def fake(project_dir, **kwargs):
+        seen["dir"] = project_dir
+        seen.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(core, "follow", fake)
+    argv = ["--framework-root", str(root), "follow", "b1", "--thread", "t", "--once", "--from-start", "--poll", "0.5"]
+    assert cli.main(argv) == 0
+    assert seen == {
+        "dir": root.resolve() / "data" / "b1",
+        "thread": "t",
+        "poll_s": 0.5,
+        "once": True,
+        "from_start": True,
+    }

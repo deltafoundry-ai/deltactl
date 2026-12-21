@@ -1,4 +1,4 @@
-"""The phased step runner (DeltaConsolePromote §4.2.1; §7.1 [Executor] 1)."""
+"""§7.1 [Executor] 1: the phased runner."""
 
 import pytest
 
@@ -15,175 +15,165 @@ from delta_console.steps import (
 )
 
 
-def _steps(log, *, fail=None, readonly=()):
-    """a:one, a:two, b:three, b:four, c:five; each appends its name to `log` when it runs."""
+def make_steps(log, *, fail=(), readonly=()):
     names = ["a:one", "a:two", "b:three", "b:four", "c:five"]
 
     def body(name):
         def run():
             log.append(name)
-            if name == fail:
+            if name in fail:
                 raise RuntimeError(f"{name} broke")
-            return f"{name} done"
+            return f"{name} ok"
 
         return run
 
-    return [Step(name, body(name), readonly=name in readonly) for name in names]
+    return [Step(n, body(n), readonly=n in readonly) for n in names]
 
 
-def _statuses(result):
-    return [(step.name, step.status, step.detail) for step in result.steps]
-
-
-# --------------------------------------------------------------------------------------------
-# The records
-# --------------------------------------------------------------------------------------------
-
-
-def test_status_constants():
-    assert (PASS, FAIL, SKIP, PLANNED) == ("PASS", "FAIL", "SKIP", "PLANNED")
-
-
-def test_phase_is_the_text_before_the_first_colon():
-    assert Step("carve:copy_tree", lambda: None).phase == "carve"
+def test_the_phase_is_the_text_before_the_first_colon():
+    assert Step("carve:validate_source", lambda: None).phase == "carve"
     assert Step("a:b:c", lambda: None).phase == "a"
     assert Step("plain", lambda: None).phase == "plain"
     assert Step("x", lambda: None).readonly is False
 
 
-def test_run_result_success_errors_and_status_of():
-    result = RunResult(steps=[StepResult("a:one", PASS, "ok"), StepResult("a:two", FAIL, "bad")])
-    assert result.success is False
-    assert result.errors == ["a:two: bad"]
-    assert result.status_of("a:one") == PASS
-    assert result.status_of("a:two") == FAIL
-    assert result.status_of("missing") is None
-    assert RunResult().success is True
-    assert RunResult().steps == [] and RunResult().dry_run is False
-    assert RunResult().steps is not RunResult().steps
-
-
-def test_selectors_are_phases_first_then_names():
-    steps = [Step(n, lambda: None) for n in ["b:x", "a:y", "b:z"]]
-    assert selectors(steps) == ["b", "a", "b:x", "a:y", "b:z"]
-
-
-# --------------------------------------------------------------------------------------------
-# §7.1 [Executor] 1
-# --------------------------------------------------------------------------------------------
-
-
-def test_every_step_passes_with_its_detail_and_none_becomes_empty():
+def test_a_clean_run_passes_every_step_with_its_detail():
     log = []
-    steps = _steps(log) + [Step("c:six", lambda: None)]
-    result = run_steps(steps)
+    result = run_steps(make_steps(log))
     assert log == ["a:one", "a:two", "b:three", "b:four", "c:five"]
-    assert result.success
-    assert result.steps[0] == StepResult("a:one", PASS, "a:one done")
-    assert result.steps[-1] == StepResult("c:six", PASS, "")
+    assert [(s.name, s.status, s.detail) for s in result.steps][0] == ("a:one", PASS, "a:one ok")
+    assert result.success and result.errors == [] and result.dry_run is False
+    assert result.status_of("c:five") == PASS and result.status_of("nope") is None
 
 
-@pytest.mark.parametrize("fail", ["a:one", "b:three", "c:five"])
-def test_fail_fast_records_the_tail_as_skip(fail):
+def test_a_step_returning_none_passes_with_an_empty_detail():
+    result = run_steps([Step("x:y", lambda: None)])
+    assert result.steps == [StepResult("x:y", PASS, "")]
+
+
+@pytest.mark.parametrize("failing", ["a:one", "b:three", "c:five"])
+def test_fail_fast_the_tail_is_skip_and_still_reported(failing):
     log = []
-    result = run_steps(_steps(log, fail=fail))
-    names = ["a:one", "a:two", "b:three", "b:four", "c:five"]
-    at = names.index(fail)
-    assert log == names[: at + 1]
-    assert result.steps[at] == StepResult(fail, FAIL, f"{fail} broke")
-    assert [s.name for s in result.steps] == names  # the tail is reported, never omitted
-    assert all(s == StepResult(s.name, SKIP, "") for s in result.steps[at + 1 :])
-    assert result.success is False
-    assert result.errors == [f"{fail}: {fail} broke"]
+    steps = make_steps(log, fail=(failing,))
+    result = run_steps(steps)
+    names = [s.name for s in steps]
+    cut = names.index(failing)
+    assert log == names[: cut + 1]
+    assert [s.name for s in result.steps] == names
+    assert [s.status for s in result.steps[:cut]] == [PASS] * cut
+    assert result.steps[cut] == StepResult(failing, FAIL, f"{failing} broke")
+    assert [(s.status, s.detail) for s in result.steps[cut + 1 :]] == [(SKIP, "")] * (len(names) - cut - 1)
+    assert not result.success
+    assert result.errors == [f"{failing}: {failing} broke"]
 
 
-def test_dry_run_runs_readonly_steps_and_plans_the_rest():
+def test_dry_run_runs_the_readonly_steps_and_plans_the_rest():
     log = []
-    result = run_steps(_steps(log, readonly=("a:one", "b:four")), dry_run=True)
+    result = run_steps(make_steps(log, readonly=("a:one", "b:four")), dry_run=True)
     assert log == ["a:one", "b:four"]
-    assert result.dry_run is True
-    assert _statuses(result) == [
-        ("a:one", PASS, "a:one done"),
-        ("a:two", PLANNED, ""),
-        ("b:three", PLANNED, ""),
-        ("b:four", PASS, "b:four done"),
-        ("c:five", PLANNED, ""),
-    ]
+    assert [s.status for s in result.steps] == [PASS, PLANNED, PLANNED, PASS, PLANNED]
+    assert result.dry_run is True and result.success
 
 
-def test_dry_run_still_fails_fast_on_a_readonly_failure():
+def test_dry_run_a_failing_readonly_step_skips_the_rest_of_the_window():
     log = []
-    result = run_steps(_steps(log, fail="a:one", readonly=("a:one",)), dry_run=True)
-    assert result.steps[0].status == FAIL
-    assert [s.status for s in result.steps[1:]] == [SKIP] * 4
+    result = run_steps(make_steps(log, readonly=("a:one",), fail=("a:one",)), dry_run=True)
+    assert [s.status for s in result.steps] == [FAIL, SKIP, SKIP, SKIP, SKIP]
+    assert log == ["a:one"]
 
 
-def test_resume_from_a_phase_takes_its_first_step():
+def test_dry_run_a_failing_readonly_step_after_planned_ones():
     log = []
-    result = run_steps(_steps(log), resume_from="b")
+    result = run_steps(make_steps(log, readonly=("b:four",), fail=("b:four",)), dry_run=True)
+    assert [s.status for s in result.steps] == [PLANNED, PLANNED, PLANNED, FAIL, SKIP]
+
+
+def test_selectors_are_the_phases_then_every_name():
+    steps = make_steps([])
+    assert selectors(steps) == ["a", "b", "c", "a:one", "a:two", "b:three", "b:four", "c:five"]
+
+
+def test_resume_from_a_phase_takes_the_first_match():
+    log = []
+    result = run_steps(make_steps(log), resume_from="b")
     assert log == ["b:three", "b:four", "c:five"]
-    assert result.steps[:2] == [
-        StepResult("a:one", SKIP, "before --resume-from b"),
-        StepResult("a:two", SKIP, "before --resume-from b"),
-    ]
+    assert result.steps[0] == StepResult("a:one", SKIP, "before --resume-from b")
+    assert result.steps[1].detail == "before --resume-from b"
 
 
-def test_stop_after_a_phase_takes_its_last_step():
+def test_stop_after_a_phase_takes_the_last_match():
     log = []
-    result = run_steps(_steps(log), stop_after="a")
-    assert log == ["a:one", "a:two"]
-    assert result.steps[2:] == [
-        StepResult(n, SKIP, "after --stop-after a") for n in ["b:three", "b:four", "c:five"]
-    ]
-    assert result.success
+    result = run_steps(make_steps(log), stop_after="b")
+    assert log == ["a:one", "a:two", "b:three", "b:four"]
+    assert result.steps[4] == StepResult("c:five", SKIP, "after --stop-after b")
 
 
-def test_selectors_by_step_name():
+def test_resume_from_and_stop_after_by_name():
     log = []
-    run_steps(_steps(log), resume_from="a:two", stop_after="b:three")
+    result = run_steps(make_steps(log), resume_from="a:two", stop_after="b:three")
     assert log == ["a:two", "b:three"]
+    assert [s.status for s in result.steps] == [SKIP, PASS, PASS, SKIP, SKIP]
 
 
-def test_resume_from_takes_the_first_match_and_stop_after_the_last():
-    # The phase `p` holds a step whose own name is also a selector both ends match.
+def test_a_window_of_one_step_is_not_empty():
     log = []
-    steps = [
-        Step("p:x", lambda: log.append("p:x")),
-        Step("q:y", lambda: log.append("q:y")),
-        Step("p:z", lambda: log.append("p:z")),
+    run_steps(make_steps(log), resume_from="b:three", stop_after="b:three")
+    assert log == ["b:three"]
+
+
+def test_a_failure_inside_the_window_skips_the_rest_of_it_and_the_tail_keeps_its_own_reason():
+    log = []
+    result = run_steps(make_steps(log, fail=("a:two",)), stop_after="b:three")
+    assert [(s.status, s.detail) for s in result.steps] == [
+        (PASS, "a:one ok"),
+        (FAIL, "a:two broke"),
+        (SKIP, ""),
+        (SKIP, "after --stop-after b:three"),
+        (SKIP, "after --stop-after b:three"),
     ]
-    run_steps(steps, resume_from="p", stop_after="p")
-    assert log == ["p:x", "q:y", "p:z"]
-    log.clear()
-    # Decisive match last for resume_from: the first match still wins.
-    run_steps(list(reversed(steps)), resume_from="p")
-    assert log == ["p:z", "q:y", "p:x"]
-    log.clear()
-    run_steps(steps, stop_after="p:x")
-    assert log == ["p:x"]
 
 
 def test_an_unknown_selector_raises_listing_the_valid_ones():
+    steps = make_steps([])
+    for kwargs in ({"resume_from": "zzz"}, {"stop_after": "zzz"}):
+        with pytest.raises(ValueError) as caught:
+            run_steps(steps, **kwargs)
+        for valid in selectors(steps):
+            assert valid in str(caught.value)
+
+
+def test_an_unknown_selector_runs_nothing():
     log = []
-    with pytest.raises(ValueError) as info:
-        run_steps(_steps(log), resume_from="nope")
-    assert "nope" in str(info.value) and "a:one" in str(info.value) and "b" in str(info.value)
     with pytest.raises(ValueError):
-        run_steps(_steps(log), stop_after="nope")
+        run_steps(make_steps(log), resume_from="a", stop_after="zzz")
     assert log == []
 
 
 def test_an_empty_window_raises():
     log = []
     with pytest.raises(ValueError):
-        run_steps(_steps(log), resume_from="c", stop_after="a")
+        run_steps(make_steps(log), resume_from="c", stop_after="a")
     with pytest.raises(ValueError):
-        run_steps(_steps(log), resume_from="b:four", stop_after="b:three")
+        run_steps(make_steps(log), resume_from="b:four", stop_after="b:three")
     assert log == []
 
 
-def test_on_step_sees_every_result_in_order():
+def test_on_step_sees_every_result_in_order_including_the_skips():
     seen = []
-    result = run_steps(_steps([], fail="b:three"), resume_from="a:two", on_step=seen.append)
+    log = []
+    result = run_steps(make_steps(log, fail=("a:two",)), resume_from="a:two", on_step=seen.append)
     assert seen == result.steps
-    assert [s.status for s in seen] == [SKIP, PASS, FAIL, SKIP, SKIP]
+    assert [s.status for s in seen] == [SKIP, FAIL, SKIP, SKIP, SKIP]
+
+
+def test_on_step_is_called_as_each_step_finishes():
+    order = []
+    steps = [Step("p:one", lambda: order.append("run one")), Step("p:two", lambda: order.append("run two"))]
+    run_steps(steps, on_step=lambda r: order.append(f"seen {r.name}"))
+    assert order == ["run one", "seen p:one", "run two", "seen p:two"]
+
+
+def test_a_run_result_defaults_do_not_share_a_list():
+    one, two = RunResult(), RunResult()
+    one.steps.append(StepResult("x", PASS))
+    assert two.steps == []

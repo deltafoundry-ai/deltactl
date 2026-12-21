@@ -361,14 +361,14 @@ function is an attribute (`mod.startswith("delta")`). **Negations:**
 | `carve:copy_tree` | Creates the destination with `mkdir(parents=True)`, never `exist_ok`: a resume that skips `carve:check_destination` still refuses an existing destination before it writes. A failure after the `mkdir` removes the destination this step created, and only it, then re-raises, so `--resume-from carve:copy_tree` starts clean; a destination that existed before the step is never removed. Copies every `git ls-files -z` path except run state (§4.2.2), with mode bits masked by `0o777`, plus `.env` when present (it is git-ignored). A tracked path absent from the source's working tree (deleted, not yet committed) is skipped, never an error. A tracked symlink is written as a symlink with the same target text (`os.readlink`), never the bytes it points at, whether it points at a file, a directory or nothing. With a parent, §4.4 decides what it withholds and what it takes from the parent. Detail: `<n> tracked files[ + .env]; <k> build run-state file(s) skipped`, `<n>` the tracked paths written to the destination: never a run-state path, a withheld one, or one absent from the working tree. |
 | `carve:move_packages` | Moves `modules/<m>/src/delta` to `app`, or does nothing for a native build. `FileExistsError` if both exist. |
 | `carve:rename_namespace` | Applies §4.2.3 to `iter_rename_targets`, or does nothing for a native build. |
-| `carve:rewrite_pyproject` | In the root and module `pyproject.toml`: `{include = "delta"` → `{include = "app"`; a `name` key whose whole value, quoted, is the source name → the destination name, by `re.sub(r"^(\s*name\s*=\s*)([\"'])" + re.escape(source_name) + r"\2[ \t]*$", …, flags=re.M)` with a callable replacement, never a replacement of the source name throughout the text, since a source named `src`, `app` or `core` would rewrite `from = "src"` or `modules/core/src`; and `{{PROJECT_NAME}}` → the destination name. REQUIRED test: §7.1 executor property 4 (k). |
+| `carve:rewrite_pyproject` | In the root and module `pyproject.toml`: `{include = "delta"` → `{include = "app"`; a `name` key whose whole value, quoted, is the source name → the destination name, by `re.sub(r"^(\s*name\s*=\s*)([\"'])" + re.escape(source_name) + r"\2[ \t]*$", …, flags=re.M)` with a callable replacement, never a replacement of the source name throughout the text, since a source named `src`, `app` or `core` would rewrite `from = "src"` or `modules/core/src`; and `{{PROJECT_NAME}}` → the destination name. REQUIRED tests: §7.1 executor properties 4 (k) and 20. |
 | `carve:rewrite_env` | `HOST_PROJECT_ROOT=<dest>` only, written literally (a `\` in the destination is itself, never a regex group reference) over the line `.env` already has; the key is not added when `.env` lacks it, and every other line (a `LANGCHAIN_PROJECT` one among them) travels unchanged. It passes with `HOST_PROJECT_ROOT repointed`; with no `.env`, with a skip note. A `.env` with no `HOST_PROJECT_ROOT` line passes with `no HOST_PROJECT_ROOT line in .env — nothing repointed`, writes nothing, and never claims `HOST_PROJECT_ROOT repointed`. A `.env` that is a symlink, dangling or not, is skipped the same way, `.env is a symlink — skipped, nothing written through it`, and nothing is written through it: no write leaves the destination. |
 | `carve:rewrite_compose` | `name: "<dest name>"`, written literally as in `carve:rewrite_env` over an existing `name:` line, and none is added; every occurrence of the source path → the destination path. If the text holds no `:/app/data` (the substring, so the factory's own `${HOST_PROJECT_ROOT}/data:/app/data` counts as a mount), inserts `- <dest>/data:/app/data` before the docker-socket line at the same indent; testing for `<dest>/data:/app/data` instead would write a second mount into every factory parent. REQUIRED tests: §7.1 executor property 4 (j) and (n). With no socket line, the detail carries a `WARNING` and the step still passes. `FileNotFoundError` with no compose file. A `docker-compose.yml` that is a symlink is skipped, its detail naming the symlink, and nothing is written through it. REQUIRED test: §7.1 executor property 18. |
 | `carve:rewrite_gitignore` | Removes every line that is exactly `poetry.lock`, since a parent commits its locks. |
 | `carve:verify_namespace` | `RuntimeError` on any §4.2.3 finding, showing the first eight. |
 | `carve:git_init` | `git init -b main`, `git add -A`, commit `feat: promote <source name> to <dest name>`: a fresh history. |
 | `wire:host_poetry_install` | `poetry install --no-interaction` in the destination, run with `_host_env()`: the caller's environment minus `VIRTUAL_ENV` and `POETRY_ACTIVE`, with every `PATH` entry naming the activated venv's `bin/` removed, compared by `os.path.normpath` (`<venv>/bin/` and `<venv>/./bin` are that entry; `<venv>/binaries` is not). An activated venv otherwise makes Poetry use that venv and its Python instead of creating the destination's own environment. REQUIRED test: §7.1 executor property 9. |
-| `wire:docker_rebuild` | `docker compose down`, then `up -d --build` (each `timeout=_DOCKER_TIMEOUT`), then polls `["docker", "ps", "--filter", "label=com.docker.compose.project=<compose name>", "--filter", "label=com.docker.compose.service=delta", "--format", "{{.Status}}"]` every 2 s until its stripped stdout starts with `Up`, for up to `_CONTAINER_UP_TIMEOUT`; `<compose name>` is the `name:` value, unquoted, of the first of `_COMPOSE_FILE_NAMES` in the destination that is a file and holds a non-empty one, else the destination's directory name. The container is named by its two compose labels, each an exact match, never by `name=`, which docker matches as a substring: `name=de-99-delta` also shows a leftover `xde-99-delta-1`, and the poll would pass on another stack's container. Without `--format` the output starts with the table header and never reads `Up`. A probe that exits non-zero is not `Up`, whatever it prints, and the poll goes on. The poll is the helper `poll_container_up(root: Path, timeout: int = _CONTAINER_UP_TIMEOUT) -> bool`, `True` on `Up` and `False` when a probe times out or the bound runs out; the step raises `RuntimeError` when it is `False`, and §4.4's restart calls the same helper. Each probe runs with `stdin` closed, `_compose_env(dest)` and a subprocess timeout of what is left of `_CONTAINER_UP_TIMEOUT`; a probe that times out ends the poll as not `Up`. REQUIRED test: §7.1 executor property 11. |
+| `wire:docker_rebuild` | `docker compose down`, then `up -d --build` (each `timeout=_DOCKER_TIMEOUT`), then polls `["docker", "ps", "--filter", "label=com.docker.compose.project=<compose name>", "--filter", "label=com.docker.compose.service=delta", "--format", "{{.Status}}"]` every 2 s until its stripped stdout starts with `Up`, for up to `_CONTAINER_UP_TIMEOUT`; `<compose name>` is the `name:` value of the first of `_COMPOSE_FILE_NAMES` in the destination that is a file and holds a non-empty one, else the destination's directory name: a file with no `name:`, or an empty one, is passed over and the search goes on to the next name. A quoted value is what lies between its quotes; an unquoted one is cut at ` #` and stripped. The container is named by its two compose labels, each an exact match, never by `name=`, which docker matches as a substring: `name=de-99-delta` also shows a leftover `xde-99-delta-1`, and the poll would pass on another stack's container. Without `--format` the output starts with the table header and never reads `Up`. A probe that exits non-zero is not `Up`, whatever it prints, and the poll goes on. The poll is the helper `poll_container_up(root: Path, timeout: int = _CONTAINER_UP_TIMEOUT) -> bool`, `True` on `Up` and `False` when a probe times out or the bound runs out; the step raises `RuntimeError` when it is `False`, and §4.4's restart calls the same helper. Each probe runs with `stdin` closed, `_compose_env(dest)` and a subprocess timeout of what is left of `_CONTAINER_UP_TIMEOUT`; a probe that times out ends the poll as not `Up`. REQUIRED tests: §7.1 executor properties 11 and 19. |
 | `wire:container_poetry_core`, `wire:container_poetry_orchestrator` | `run` gets the argv list `["docker", "compose", "exec", "-T", "delta", "bash", "-c", "cd /app/modules/<m> && poetry install --no-interaction"]`, never a shell string; `run` closes its `stdin`. Every Poetry step, host or container, and every container exec (the imports, §4.4's directive count) runs with `timeout=_POETRY_TIMEOUT`. |
 | `wire:verify_host_import` | `poetry run python3 -c "import app.core; import app.orchestrator; print('OK')"`, run with `_host_env()` (§7.1 executor property 9). |
 | `wire:verify_container_import` | The same import, `run` getting the argv list `["docker", "compose", "exec", "-T", "delta", "python3", "-c", "import app.core; import app.orchestrator; print('OK')"]`, never a shell string |
@@ -476,7 +476,7 @@ one `git ls-files` call, and `rich`-free.
 - `MANIFEST_FILENAME = "hard-assets.toml"`
 - `_PROMOTE_ACTIONS = ("carry", "archive", "drop", "exclude")`
 - `_SOURCES = ("build", "parent")`
-- `_RULE_KEYS = frozenset({"paths", "promote", "source", "publish", "reason"})`
+- `_RULE_KEYS = frozenset({"paths", "promote", "source", "publish", "docs", "reason"})`
 - `PUBLISH_PLAN = "plan"`
 - `_REPRODUCED_PREFIXES = ("modules/",)`
 - `_GIT_TIMEOUT = 60`
@@ -489,11 +489,12 @@ one `git ls-files` call, and `rich`-free.
 | `promote` | yes | what promotion does when the path exists only in the parent: `carry` (copied forward), `archive` (left in the retiring generation), `drop` (debris). `exclude` applies whichever tree holds the path: the new parent keeps neither copy, so the carry also removes the build's (§4.4) |
 | `source` | no (default `"build"`) | which side wins when both trees hold the path |
 | `publish` | no (default undecided) | `true`, `false` or `"plan"` (`PUBLISH_PLAN`); consumed by the public projection, which publishes a `"plan"` path as the build's plan commit holds it (DeltaConsoleRelease §4.3) |
+| `docs` | no (default `false`) | `true` or `false`; `true` only on a rule with `source = "parent"` and `publish = true`: its paths are docs paths, which a docs release publishes without a build (DeltaConsoleRelease §4.3) |
 | `reason` | yes | a non-blank statement of why the path earns its outcome. An unreviewed tree's reason says so (`"carried pending review"`); it never offers an unchecked justification. |
 
 **Dataclasses:**
 - `AssetRule(index: int, paths: list[str], promote: str, reason: str, source: str = "build",
-  publish: bool | str | None = None)`; `index` is 1-based, in file order.
+  publish: bool | str | None = None, docs: bool = False)`; `index` is 1-based, in file order.
 - `AssetFinding(kind: str, subject: str, detail: str)`, where `kind` ∈
   `{"unclassified", "stale", "reproduced"}`.
 - `AssetReport(tree_root: Path, rules: list = field(default_factory=list), matches: dict =
@@ -513,7 +514,9 @@ one `git ls-files` call, and `rich`-free.
   - `ValueError`, naming `rule <index>`, for: an unknown key, a missing or empty `paths` (or one
     that isn't a list of non-blank strings), a missing or unknown `promote`, an unknown `source`, a
     `publish` that is neither a boolean nor `"plan"` (`` `publish` must be true, false or "plan" ``),
-    and a missing or blank `reason`.
+    a `docs` that is not a boolean (`` `docs` must be true or false ``), `docs = true` on a rule
+    whose `source` is not `"parent"` or whose `publish` is not `true` (`` `docs = true` needs
+    source = "parent" and publish = true ``), and a missing or blank `reason`.
   - `ValueError` for a top-level key other than `rule` and `satellite`, or a `rule` that is not an
     array of tables. A `[satellite]` table is read by DeltaConsoleRelease §4.1, never here: a
     framework repository promoted in place holds one, and its rules are still checked here.
@@ -922,7 +925,9 @@ prompts.
 Every value a `promote` command renders from data reaches `rich` as literal text, never as markup:
 a path, glob, root, name, literal, reason, detail, target, citing file or summary. In a table cell
 it is a `rich.text.Text`; inside a markup string it passes through `rich.markup.escape`. Only the
-console's own words carry style (the headings, the verdict colours). So `docs/[abc]*.md` renders
+console's own words carry style (the headings, the verdict colours). A heading printed on its own
+line (`promote gaps`' and `promote check`'s) prints with `soft_wrap=True`: however long its roots,
+it is one line of the output, never wrapped at the terminal's width. So `docs/[abc]*.md` renders
 as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads `File with memory
 [[links]]`. REQUIRED test: §7.1's literal-rendering bullet.
 
@@ -977,6 +982,8 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
      as that whole line.
   5. `promote tests`: the file, the test name, the roots and the `not parsed:` notice.
   6. `promote build`: a step's detail and the destination.
+  7. `promote gaps`' heading, with `COLUMNS=40` and a scanned root of 500 characters, is one whole
+     line of the output: `Promotion gaps — scanned <root>`, by value.
 - **Verdict (§4.1):**
   1. `ConstantGap.verdict` is `COVERED` when all units covered, `GAP` when none, `PARTIAL` when
      some; `missing` lists exactly the uncovered unit texts.
@@ -1042,9 +1049,11 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
      `promote gaps` prints the GAP's row reading `GAP (suppressed)`, no row for the COVERED
      constant, and `0 gating finding(s), 1 suppressed.`
   4. REQUIRED, by property: `delta_console/commands/promote.py`'s `register(registry)`, given a
-     registry with no `promote` group, creates it with §5.1's help and adds `gaps` and `check`;
+     registry with no `promote` group, creates it with §5.1's help, by value `promotion: the gap
+     report and gate, the executor, and the hard-asset, reference and same-named test reports
+     ($0)`, and adds `gaps` and `check`, the group's line in `deltactl --help` reading that help;
      given a registry whose `promote` group another module created with no help, it adds the same
-     leaves to that group, leaves no second group, and the group's help becomes §5.1's, shown on
+     leaves to that group, leaves no second group, and the group's help becomes that help, shown on
      `deltactl --help`'s `promote` line (DeltaConsoleCore §4.1: a help-less group adopts the first
      help it is given) (read through `registry.names()` and `registry.group(<name>).names()`, DeltaConsoleCore §4.1). It builds no parser of its own: each leaf
      comes from `group.command`.
@@ -1280,6 +1289,17 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
       its own: (a) a destination with no `docker-compose.yml` raises `FileNotFoundError` naming
       the file; (b) a `docker-compose.yml` that is a symlink is skipped, its detail naming the
       symlink, and the link's target is unchanged.
+  19. **The compose name `poll_container_up` probes.** Each lettered item is a case of its own,
+      asserted on the probe's `label=com.docker.compose.project=<name>` filter: (a) a
+      `docker-compose.yml` with no `name:` beside a `compose.yaml` holding `name: de-99` gives
+      `de-99`; (b) a `docker-compose.yml` holding `name:` and nothing else, beside a `compose.yml`
+      holding `name: 'de-98'`, gives `de-98`; (c) `name: de-97  # the stack` gives `de-97`; (d)
+      `name: "de 96 # kept"` gives `de 96 # kept`; (e) no file holding a name gives the
+      destination's directory name.
+  20. **A whole-value `name` followed by blanks.** `rewrite_pyproject_text` renames it and drops
+      the blanks, and leaves a longer value and another key alone: given
+      `'name = "b-1-extra"\nother = "b-1"\n[x]\n  name = "b-1"  \n'`, `"b-1"` and `"de-99"`, it
+      returns `'name = "b-1-extra"\nother = "b-1"\n[x]\n  name = "de-99"\n'`.
 - **Manifest (§4.3): REQUIRED tests, by PROPERTY, not by name:**
   1. **Matcher:** `**` spans zero or more segments; `*` never crosses `/`; a sibling prefix
      (`docsx/`) does not match `docs/**`; an exact path matches only itself.
@@ -1315,6 +1335,14 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
      earlier one is the single `stale` finding, its detail `every tracked path the rule matches is
      first matched by an earlier rule`; a `drop` rule and an `exclude` rule, each wholly shadowed
      by an earlier rule, give no finding.
+  11. **A segment holding `**` and more is a plain star:** only a whole `**` segment spans
+     directories, so `match_path("a/b**/c", "a/bx/c")` is `True`
+     and `match_path("a/b**/c", "a/bx/y/c")` is `False`.
+  12. **`docs`:** `docs = true` on a `carry`/`parent`/`publish = true` rule loads as `True`, and a
+     rule without it as `False`; `docs = true` with `source = "build"`, with `publish = false`,
+     with `publish = "plan"` and with no `publish` is each refused naming `rule 1` and
+     `` `docs = true` needs source = "parent" and publish = true ``; `docs = "yes"` is refused
+     naming ``rule 1: `docs` must be true or false``. `_RULE_KEYS` holds `docs`.
 - **Carry (§4.4): REQUIRED tests, by PROPERTY, not by name.** The fixture parent holds the build in
   its git-ignored `data/` and has an untracked decoy file that is not ignored either: `git status
   --porcelain` in the parent lists it `??`. A decoy in `.git/info/exclude` or the `.gitignore` is
@@ -1588,5 +1616,5 @@ tests/test_commands_promote.py       # §7.1  the Commands group, the literal-re
 |---|---|---|
 | `<framework root>/.ai/_directives/*.md`, the prose `promote gaps`/`check` score against | the factory (DeltaConsoleCore §9.2) | the factory's guard of its declared items |
 | `<framework root>/modules/*/src/**/*.py`, `modules/*/scripts/*.py`, `modules/*/tests/**/test_*.py` | the factory (DeltaConsoleCore §9.2) | the factory's guard of its declared items |
-| `<framework root>/hard-assets.toml` `[[rule]]` keys `paths`, `promote`, `source`, `publish`, `reason` | each repository's architect (DeltaConsoleCore §9.2) | the factory's guard of its manifest |
+| `<framework root>/hard-assets.toml` `[[rule]]` keys `paths`, `promote`, `source`, `publish`, `docs`, `reason` | each repository's architect (DeltaConsoleCore §9.2) | the factory's guard of its manifest |
 | a build's tracked files under `<framework root>/data/<build>/` | the factory's planner and coder (DeltaConsoleCore §9.3) | §4.2's carve reads tracked files only, through §4.3's `tracked_paths` |

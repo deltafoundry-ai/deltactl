@@ -1,31 +1,23 @@
-"""Prescription carry and the anchors record (DeltaConsoleCycle §4.5, REQUIRED (1)–(18)).
+"""§4.5 prescription carry: harvesting, coverage routing, offset alignment, grading and records.
 
-Every fixture is given by value. `eval anchors` is `$0`: no test reaches `claude`, `docker` or
-`poetry`, and an autouse fixture makes any subprocess to one of them fail at once.
+Pure functions over in-memory text and `tmp_path` files: nothing here reaches a subprocess.
 """
 
-from __future__ import annotations
-
 import ast
-import io
+import inspect
 import json
 import re
-import subprocess
-from datetime import datetime
 from pathlib import Path
 
 import pytest
-from rich.console import Console
 
 from delta_console.anchors import (
-    _WEAK_CARRY,
-    Anchor,
-    AnchorReport,
     CARRY_HEADING,
     VERDICTS,
+    Anchor,
+    AnchorReport,
+    CoverageMap,
     Prescription,
-    _covers,
-    _expand_ranges,
     build_report,
     collect_prescriptions,
     harvest_anchors,
@@ -36,875 +28,499 @@ from delta_console.anchors import (
     split_carried,
     write_record,
 )
-from delta_console.cli import main, parse_arguments
-from delta_console.commands.eval import _render_report
 
-_BOUNDARIES = ("claude", "docker", "poetry")
+GOLDEN = """**Global sections:** §9
 
-
-@pytest.fixture(autouse=True)
-def _no_boundaries(monkeypatch):
-    """A stray `claude`/`docker`/`poetry` subprocess fails at once."""
-    real = subprocess.Popen.__init__
-
-    def guarded(self, args, *rest, **kwargs):
-        argv0 = args[0] if isinstance(args, (list, tuple)) else str(args).split()[0]
-        if Path(str(argv0)).name in _BOUNDARIES:
-            raise AssertionError(f"test reached the {argv0} boundary")
-        return real(self, args, *rest, **kwargs)
-
-    monkeypatch.setattr(subprocess.Popen, "__init__", guarded)
-
-
-# --------------------------------------------------------------------------------------------
-# Fixtures, by value
-# --------------------------------------------------------------------------------------------
-
-# (4)'s fixture: §4.1's prescription holds two literals, §4.2's one.
-CONTRACT = """\
-# Contract
-
-## 4. Bounding Box
-
-### 4.1 First
-
-The grader keeps `alpha_name` and `beta_name`. @produces: Demo/first
-
-### 4.2 Second
-
-The other keeps `gamma_name`. @produces: Demo/second
+1. **M1 - Alpha milestone (Covers Contract §4.1).**
+2. **M2 - Second milestone (Covers Contract §4.2).**
 """
 
-GOLDEN = """\
-**Global sections:** §9
+CONTRACT = """## 4.1 First
+The pair is `alpha_name` then `beta_name`. @produces: X/first
 
-1. **M1 - Firstpart grading (Covers Contract §4.1).**
-2. **M2 - Secondpart grading (Covers Contract §4.2).**
+## 4.2 Second
+The call is `gamma_name`. @produces: X/second
 """
 
-MILESTONES = {
-    1: "# Firstpart\n\nBuild alpha_name and beta_name.\n",
-    2: "# Secondpart\n\nBuild gamma_name.\n",
-}
 
-STEM = "S"
-
-
-def _report(contract=CONTRACT, golden=GOLDEN, milestones=None, **kwargs) -> AnchorReport:
+def grade(contract, golden=GOLDEN, milestones=None) -> AnchorReport:
+    if milestones is None:
+        milestones = {1: "milestone alpha_name beta_name", 2: "milestone gamma_name"}
     return build_report(
-        stem=STEM,
-        contract_text=contract,
-        golden_text=golden,
-        milestones=dict(MILESTONES if milestones is None else milestones),
-        **kwargs,
+        stem="S", contract_text=contract, golden_text=golden, milestones=milestones
     )
 
 
-def _by_tag(report: AnchorReport) -> dict[str, Prescription]:
+def by_tag(report: AnchorReport) -> dict[str, Prescription]:
     return {p.tag: p for p in report.prescriptions}
 
 
-def _world(
-    tmp_path: Path,
-    *,
-    contract: str = CONTRACT,
-    golden: str = GOLDEN,
-    milestones: dict[int, str] | None = None,
-    build: str | None = "B",
-    stem: str = STEM,
-) -> Path:
-    """A framework root: the directive under `.ai/_directives`, the milestones under the build."""
-    root = tmp_path / "fw"
-    directives = root / ".ai" / "_directives"
-    directives.mkdir(parents=True)
-    (directives / f"{stem}.contract.md").write_text(contract, encoding="utf-8")
-    (directives / f"{stem}.golden.md").write_text(golden, encoding="utf-8")
-    if build is not None:
-        target = root / "data" / build / ".ai" / "milestones"
-        target.mkdir(parents=True)
-        for number, text in (MILESTONES if milestones is None else milestones).items():
-            (target / f"MILESTONE_{number}.md").write_text(text, encoding="utf-8")
-    return root
+# ---- (1) harvesting ---------------------------------------------------------------------------
 
 
-def _eval(root: Path, *extra: str) -> int:
-    return main(["--framework-root", str(root), "eval", "anchors", "--directive", STEM, *extra])
+def test_1_a_quoted_message_splits_at_its_interpolation():
+    line = '`"could not read the file {path} because it is locked"`'
+    assert harvest_anchors(line) == ["could not read the file", "because it is locked"]
 
 
-# --------------------------------------------------------------------------------------------
-# (1) Harvest
-# --------------------------------------------------------------------------------------------
+def test_1_an_annotation_body_is_not_harvested():
+    assert harvest_anchors("`kept_name` @produces: X/y `lost_name`") == ["kept_name"]
+    assert harvest_anchors("`kept_name` @incident: `lost_name`") == ["kept_name"]
 
 
-def test_quoted_message_splits_at_its_interpolation():
-    line = '`f"the first static part {value} the second static part"`'
-    assert harvest_anchors(line) == ["the first static part", "the second static part"]
+def test_1_words_inside_a_message_are_not_symbols():
+    line = '`raise "the Framework build_step failed badly"`'
+    assert harvest_anchors(line) == ["the Framework build_step failed badly"]
 
 
-def test_static_text_between_two_interpolations_is_a_fragment_of_its_own():
-    line = '`f"{alpha} the middle static text {beta}"`'
-    assert harvest_anchors(line) == ["the middle static text"]
+def test_1_a_bare_english_word_is_not_an_anchor():
+    assert harvest_anchors("`amendment` `Amendment` `Refusal`") == []
 
 
-def test_annotation_body_is_not_harvested():
-    line = "`kept_name` @produces: X/y `annotation_name`"
-    assert harvest_anchors(line) == ["kept_name"]
-
-
-def test_words_inside_a_message_are_not_symbols():
-    line = '`raise ValueError("missing Some_thing in CamelWord here")`'
-    assert harvest_anchors(line) == ["missing Some_thing in CamelWord here", "ValueError"]
-
-
-def test_bare_english_words_are_never_anchors():
-    assert harvest_anchors("`Amendment` `amendment` `Directive` `review`") == []
-
-
-def test_leading_underscore_name_and_all_caps_identifier_are_anchors():
+def test_1_a_leading_underscore_name_and_an_all_caps_identifier_are_anchors():
     assert harvest_anchors("`_HERE` `WORKDIR`") == ["_HERE", "WORKDIR"]
 
 
-def test_long_interpolation_body_yields_its_symbols_never_a_prose_fragment():
+def test_1_a_long_interpolation_body_yields_symbols_and_never_a_prose_fragment():
     assert harvest_anchors('`f"phase {p} took {type(raw).__name__} ok"`') == ["__name__"]
 
 
-def test_name_after_a_call_dot_is_harvested():
+def test_1_a_name_after_a_call_dot_is_harvested():
     assert harvest_anchors("`Path(x).write_text(content)`") == ["write_text"]
 
 
-def test_identifier_leading_prefix_letters_are_kept():
+def test_1_identifiers_starting_with_f_r_or_b_keep_those_letters():
     line = "`build_report(stem)` `framework.run_script` `record_path`"
     assert harvest_anchors(line) == ["build_report", "framework.run_script", "record_path"]
 
 
-def test_double_backtick_span_is_harvested():
+def test_1_a_double_backtick_span_is_harvested():
     line = '`` _TAG_RE = re.compile(r"@" r"produces:x") ``'
     assert harvest_anchors(line) == ["_TAG_RE", "re.compile"]
 
 
-def test_message_after_an_empty_string_literal_is_harvested():
-    assert harvest_anchors('`x == "" or x == "API Overloaded now"`') == ["API Overloaded now"]
+def test_1_the_text_between_two_interpolations_is_its_own_fragment():
+    line = '`f"{a} stands between the two {b}"`'
+    assert harvest_anchors(line) == ["stands between the two"]
 
 
-def test_quote_pair_in_prose_outside_any_span_mints_no_literal():
-    line = "it said \"a long sentence of plain prose words\" and the coder's note"
+def test_1_a_message_after_an_empty_string_literal_is_harvested():
+    line = '`x == "" or x == "API Overloaded now"`'
+    assert harvest_anchors(line) == ["API Overloaded now"]
+
+
+def test_1_a_quote_pair_in_prose_mints_no_literal():
+    line = 'it said "a long sentence of plain prose words" and the coder\'s note'
     assert harvest_anchors(line) == []
 
 
-def test_incident_in_the_block_above_a_standalone_tag_cuts_only_its_own_line():
+def test_1_an_inline_incident_cuts_only_its_own_line_in_the_block_above_a_tag():
     contract = (
-        "### 4.1 Block\n"
-        "\n"
-        "`alpha_name` @incident: `beta_name` the incident\n"
-        "`gamma_name` stays\n"
-        "@produces: X/block\n"
+        "## 4.1 S\n"
+        "`first_name` @incident: X/old `lost_name`\n"
+        "`second_name`\n"
+        "@produces: X/y\n"
     )
-    (p,) = collect_prescriptions(contract)
-    assert [a.text for a in p.anchors] == ["alpha_name", "gamma_name"]
+    (prescription,) = collect_prescriptions(contract)
+    assert [a.text for a in prescription.anchors] == ["first_name", "second_name"]
 
 
-# --------------------------------------------------------------------------------------------
-# (2) Routing
-# --------------------------------------------------------------------------------------------
+def test_1_the_block_above_stops_at_a_blank_line_a_heading_and_a_tagged_line():
+    contract = (
+        "`far_name`\n"
+        "\n"
+        "`near_name`\n"
+        "@produces: X/a\n"
+        "@produces: X/b\n"
+        "`above_heading`\n"
+        "## 4.1. Heading\n"
+        "@produces: X/c\n"
+    )
+    found = collect_prescriptions(contract)
+    assert [(p.tag, p.section, p.lineno, [a.text for a in p.anchors]) for p in found] == [
+        ("X/a", "", 4, ["near_name"]),
+        ("X/b", "", 5, []),
+        ("X/c", "4.1", 8, []),
+    ]
 
 
-@pytest.mark.parametrize("written", ["§4.1-4.3", "§4.1–4.3", "§4.1—4.3", "§4.1-§4.3"])
-def test_coverage_range_routes_every_section_it_spans(written):
-    golden = f"1. **M1 - Ranged (Covers Contract {written}).**\n"
-    cmap = parse_coverage_map(golden)
-    assert cmap.per_milestone[1] == ["4.1", "4.2", "4.3"]
-    for section in ("4.1", "4.2", "4.3"):
-        assert cmap.route(section) == [1]
-    assert cmap.route("4.4") == []
+# ---- (2) coverage routing ---------------------------------------------------------------------
 
 
-def test_expand_ranges_by_value():
-    assert _expand_ranges("§2 + §4.1-4.4") == ["2", "4.1", "4.2", "4.3", "4.4"]
-    assert _expand_ranges("§4.7.1-4.7.3") == ["4.7.1", "4.7.2", "4.7.3"]
+def plan(*covers: str, global_sections: str = "§9") -> str:
+    entries = "\n".join(
+        f"{n}. **M{n} - Entry (Covers Contract {text}).**" for n, text in enumerate(covers, 1)
+    )
+    return f"**Global sections:** {global_sections}\n\n{entries}\n"
 
 
-def test_range_that_cannot_expand_invents_none():
-    assert _expand_ranges("§4.1-5.2") == ["4.1", "5.2"]
-    cmap = parse_coverage_map("1. **M1 - Wide (Covers Contract §4.1-5.2).**\n")
+@pytest.mark.parametrize("span", ["§4.1-4.3", "§4.1–4.3", "§4.1—4.3", "§4.1-§4.3"])
+def test_2_a_range_routes_every_section_it_spans(span):
+    cmap = parse_coverage_map(plan("§7", span))
+    assert [cmap.route(s) for s in ("4.1", "4.2", "4.3", "4.4")] == [[2], [2], [2], []]
+
+
+def test_2_a_range_that_cannot_expand_invents_no_section():
+    cmap = parse_coverage_map(plan("§4.1-5.3"))
+    assert cmap.per_milestone == {1: ["4.1", "5.3"]}
     assert cmap.route("4.2") == []
-    assert cmap.route("5.1") == []
-    assert cmap.route("5.2") == [1]
 
 
-def test_covering_runs_both_ways():
-    assert _covers("4.1", "4.1.2")
-    assert _covers("4.1.2", "4.1")
-    assert _covers("4", "4.1")
-    assert not _covers("", "4.1")
-    assert not _covers("4.1", "")
+def test_2_covering_runs_both_ways():
+    cmap = parse_coverage_map(plan("§4", "§5.1.1"))
+    assert cmap.route("4.2.1") == [1]
+    assert cmap.route("5.1") == [2]
 
 
-def test_covering_is_by_whole_components():
-    golden = (
-        "**Global sections:** §5.2\n"
-        "\n"
-        "1. **M1 - One (Covers Contract §4.1).**\n"
-        "2. **M2 - Ten (Covers Contract §4.10).**\n"
-    )
-    cmap = parse_coverage_map(golden)
+def test_2_covering_is_by_whole_components():
+    cmap = parse_coverage_map(plan("§4.1", "§4.10", global_sections="§5.2"))
     assert cmap.route("4.10") == [2]
     assert cmap.route("4.11") == []
     assert cmap.route("4.1.2") == [1]
     assert cmap.route("5.20") == []
-    assert not _covers("4.1", "4.10")
 
 
-def test_coverage_entry_sections_are_every_section_reference():
-    golden = (
-        "1. **M1 - Base (Covers Contract §4.3).**\n"
-        "2. **M2 - Revision (Covers Contract §4.5; revises §4.3's message).**\n"
-    )
-    cmap = parse_coverage_map(golden)
+def test_2_every_section_reference_in_the_coverage_text_counts():
+    cmap = parse_coverage_map(plan("§4.3", "§4.5; revises §4.3's rule"))
     assert cmap.route("4.5") == [2]
     assert cmap.route("4.3") == [1, 2]
 
 
-def test_later_global_sections_mention_leaves_the_first_globals():
-    golden = (
-        "**Global sections:** §5.2\n"
-        "\n"
-        "1. **M1 - One (Covers Contract §4.1).**\n"
-        "2. **M2 - Two (Covers Contract §4.2).**\n"
-        "\n"
-        "A note naming **Global sections:** §8 again.\n"
-    )
-    cmap = parse_coverage_map(golden)
-    assert cmap.globals == ["5.2"]
-    assert cmap.route("8") == []
+def test_2_a_later_global_sections_line_does_not_replace_the_first():
+    golden = plan("§4.1", global_sections="§9") + "\nSee **Global sections:** §8 above.\n"
+    assert parse_coverage_map(golden).globals == ["9"]
+
+
+def test_2_a_global_section_routes_its_descendants_and_ancestors_to_every_file():
+    cmap = parse_coverage_map(plan("§4.1", "§4.2", global_sections="§5.2"))
     assert cmap.route("5.2.1") == [1, 2]
     assert cmap.route("5") == [1, 2]
 
 
-def test_wrapped_covers_clause_covers_its_first_line_only():
-    golden = (
-        "1. **M1 - Wrapped `wrap_name` title (Covers Contract §4.1 +\n"
-        "   §4.2).**\n"
-        "2. **M2 - Other (Covers Contract §4.3).**\n"
-    )
+def test_2_a_wrapped_covers_clause_keeps_its_first_line_only():
+    golden = "1. **M1 - Wrapped entry (Covers Contract §4.1 +\n   §4.2).**\n"
     cmap = parse_coverage_map(golden)
-    assert cmap.per_milestone[1] == ["4.1"]
-    assert cmap.route("4.2") == []
-    title = cmap.titles[1]
-    assert "Covers" not in title
-    assert "§" not in title
-    assert "wrap_name" in title
+    assert cmap.per_milestone == {1: ["4.1"]}
+    assert cmap.titles == {1: "Wrapped entry"}
 
 
-def test_golden_without_a_plan_entry_raises():
-    with pytest.raises(ValueError):
-        parse_coverage_map("**Global sections:** §5\n\nno entries here\n")
+def test_2_a_golden_without_plan_entries_raises():
+    with pytest.raises(ValueError, match="no plan entries"):
+        parse_coverage_map("**Global sections:** §9\n")
 
 
-# --------------------------------------------------------------------------------------------
-# (3) The offset
-# --------------------------------------------------------------------------------------------
-
-
-def test_offset_aligns_a_golden_numbered_from_one_to_its_own_later_files():
+def test_2_an_unclosed_backtick_hides_no_later_entry():
+    # Paired over the whole text, the stray tick would close on M3's opener and mask M2.
     golden = (
-        "1. **M1 - Alphaword start (Covers Contract §4.1).**\n"
-        "2. **M2 - Betaword finish (Covers Contract §4.2).**\n"
+        "1. **M1 - First (Covers Contract §4.1).** A stray ` tick.\n"
+        "2. **M2 - Second (Covers Contract §4.2).**\n"
+        "3. **M3 - Third (Covers Contract §4.3).** A `quoted` word.\n"
     )
-    files = {
-        1: "another directive's first",
-        2: "another directive's second",
-        5: "Alphaword lives here",
-        6: "Betaword lives here",
-    }
-    cmap = parse_coverage_map(golden)
-    offset = resolve_offset(cmap, files)
-    assert offset == -4
-    cmap.offset = offset
-    assert cmap.route("4.1") == [5]
-    assert cmap.route("4.2") == [6]
+    assert sorted(parse_coverage_map(golden).per_milestone) == [1, 2, 3]
 
 
-def test_title_tie_is_broken_by_tokens_matched_toward_the_lesser_offset():
-    golden = (
-        "1. **M1 - Alphabet `tokenone` `tokentwo` (Covers Contract §4.1).**\n"
-        "2. **M2 - Zulu `tokenthree` (Covers Contract §4.2).**\n"
+# ---- (3) offset resolution --------------------------------------------------------------------
+
+
+def offset_of(titles: list[str], milestones: dict[int, str]) -> int:
+    cmap = CoverageMap(
+        globals=[],
+        per_milestone={n: [] for n in range(1, len(titles) + 1)},
+        offset=0,
+        titles=dict(enumerate(titles, 1)),
     )
-    files = {1: "tokenone", 2: "tokenone tokentwo tokenthree", 3: "tokenthree"}
-    assert resolve_offset(parse_coverage_map(golden), files) == -1
+    return resolve_offset(cmap, milestones)
 
 
-def test_tokens_criterion_counts_each_token_present_once():
-    golden = "1. **M1 - Alphaword Betaword (Covers Contract §4.1).**\n"
-    files = {1: "Alphaword " * 5, 2: "Alphaword Betaword"}
-    assert resolve_offset(parse_coverage_map(golden), files) == -1
+def test_3_a_golden_numbered_from_one_aligns_to_its_own_files():
+    milestones = {1: "another", 2: "directive", 3: "Alphatoken", 4: "Betatoken"}
+    assert offset_of(["Alphatoken", "Betatoken"], milestones) == -2
 
 
-def test_tie_on_all_three_keys_goes_to_the_greater_offset():
-    golden = "1. **M1 - One (Covers Contract §4.1).**\n"
-    files = {1: "nothing", 2: "nothing"}
-    assert resolve_offset(parse_coverage_map(golden), files) == 0
+def test_3_a_tie_on_matched_titles_goes_to_the_files_with_more_tokens():
+    titles = ["Alphabet `tokenone` `tokentwo`", "Zulu `tokenthree`"]
+    milestones = {1: "tokenone", 2: "tokenone tokentwo tokenthree", 3: "tokenthree"}
+    assert offset_of(titles, milestones) == -1
 
 
-def test_unalignable_corpus_raises():
-    golden = "1. **M1 - One (Covers Contract §4.1).**\n"
+def test_3_a_token_counts_once_however_often_it_occurs():
+    milestones = {1: "Alphaword " * 5, 2: "Alphaword Betaword"}
+    assert offset_of(["Alphaword Betaword"], milestones) == -1
+
+
+def test_3_a_tie_on_every_key_goes_to_the_greater_offset():
+    assert offset_of(["Alphatoken"], {1: "Alphatoken", 2: "Alphatoken"}) == 0
+
+
+def test_3_an_unalignable_corpus_raises():
+    with pytest.raises(ValueError, match="cannot align golden ordinals"):
+        offset_of(["Alphatoken"], {})
+
+
+NINE = [f"Tokens{letter * 3}" for letter in "abcdefghi"]
+
+
+def test_3_nine_routable_titles_align_at_four_matched():
+    milestones = {n: NINE[n - 1] if n <= 4 else "none" for n in range(1, 10)}
+    assert offset_of(NINE, milestones) == 0
+
+
+def test_3_nine_routable_titles_do_not_align_at_three_matched():
+    milestones = {n: NINE[n - 1] if n <= 3 else "none" for n in range(1, 10)}
     with pytest.raises(ValueError, match="cannot align"):
-        resolve_offset(parse_coverage_map(golden), {})
+        offset_of(NINE, milestones)
 
 
-_NINE = ["Topicalpha", "Topicbravo", "Topiccharlie", "Topicdelta", "Topicecho",
-         "Topicfoxtrot", "Topicgolf", "Topichotel", "Topicindia"]  # fmt: skip
-
-
-def _nine(matched: int) -> tuple[str, dict[int, str]]:
-    golden = "".join(
-        f"{n}. **M{n} - {word} (Covers Contract §4.{n}).**\n" for n, word in enumerate(_NINE, 1)
-    )
-    files = {n: (word if n <= matched else "plain") for n, word in enumerate(_NINE, 1)}
-    return golden, files
-
-
-def test_nine_routable_titles_align_at_four_matched():
-    golden, files = _nine(4)
-    assert resolve_offset(parse_coverage_map(golden), files) == 0
-
-
-def test_nine_routable_titles_do_not_align_at_three_matched():
-    golden, files = _nine(3)
+def test_3_one_routable_title_matching_nothing_raises():
     with pytest.raises(ValueError, match="cannot align"):
-        resolve_offset(parse_coverage_map(golden), files)
+        offset_of(["Alphatoken"], {1: "nothing"})
 
 
-def test_one_routable_title_matching_nothing_raises():
-    golden = "1. **M1 - Something `tok_name` (Covers Contract §4.1).**\n"
-    with pytest.raises(ValueError, match="cannot align"):
-        resolve_offset(parse_coverage_map(golden), {1: "nothing at all"})
+# ---- (4) weak ordering ------------------------------------------------------------------------
 
 
-# --------------------------------------------------------------------------------------------
-# (4) Weak prescriptions
-# --------------------------------------------------------------------------------------------
-
-
-def test_removed_literals_make_a_prescription_weak_while_another_section_stays_carried():
-    whole = _by_tag(_report())
-    assert whole["Demo/first"].verdict == "CARRIED"
-    assert whole["Demo/second"].verdict == "CARRIED"
-
-    stripped = {**MILESTONES, 1: "# Firstpart\n\nBuild nothing named.\n"}
-    report = _report(milestones=stripped)
-    tags = _by_tag(report)
-    assert tags["Demo/first"].carry == 0.0
-    assert tags["Demo/second"].verdict == "CARRIED"
-    assert [p.tag for p in report.weak] == ["Demo/first"]
+def test_4_removing_a_prescriptions_literals_makes_it_alone_weak():
+    report = grade(CONTRACT, milestones={1: "milestone only", 2: "milestone gamma_name"})
+    assert [p.tag for p in report.weak] == ["X/first"]
+    assert by_tag(report)["X/second"].verdict == "CARRIED"
     assert report.has_findings
 
 
-_WEAK_LINES = {
-    "one": "`one_alpha` `one_beta` @produces: T/one",
-    "two": "`two_alpha` @produces: T/two",
-    "three": "`three_alpha` @produces: T/three",
-}
-
-
-def _weak_report(order: list[str], **kwargs) -> AnchorReport:
-    contract = "### 4.1 Weak\n\n" + "\n".join(_WEAK_LINES[name] for name in order) + "\n"
-    golden = "1. **M1 - Firstpart (Covers Contract §4.1).**\n"
-    report = _report(contract=contract, golden=golden, milestones={1: "Firstpart one_alpha"})
-    for key, value in kwargs.items():
-        setattr(report, key, value)
-    return report
-
-
-@pytest.mark.parametrize("order", [["one", "two", "three"], ["two", "three", "one"]])
-def test_weak_is_sorted_by_carry_then_line(order):
-    report = _weak_report(order)
-    assert _by_tag(report)["T/one"].carry == 0.5
-    assert [p.tag for p in report.weak] == ["T/two", "T/three", "T/one"]
-
-
-def test_weak_with_a_lower_threshold_lists_the_zero_carries_alone():
-    report = _weak_report(["one", "two", "three"], weak_threshold=0.4)
-    assert [p.tag for p in report.weak] == ["T/two", "T/three"]
-
-
-# --------------------------------------------------------------------------------------------
-# (5) Sharing, prose and topic presence
-# --------------------------------------------------------------------------------------------
-
-
-def test_anchor_on_two_tagged_lines_scores_for_neither():
+def test_4_weak_is_sorted_by_carry_then_line():
     contract = (
-        "### 4.1 Shared\n\n"
-        "`shared_name` `own_one` @produces: T/one\n"
-        "`shared_name` `own_two` @produces: T/two\n"
+        "## 4.1 S\n"
+        "`half_one` `half_two` @produces: X/half\n"
+        "`zero_one` @produces: X/zero-a\n"
+        "`zero_two` @produces: X/zero-b\n"
     )
-    golden = "1. **M1 - Firstpart (Covers Contract §4.1).**\n"
-    report = _report(contract=contract, golden=golden, milestones={1: "Firstpart own_one"})
-    tags = _by_tag(report)
-    for tag, own in (("T/one", "own_one"), ("T/two", "own_two")):
-        assert [a.text for a in tags[tag].scoring_anchors] == [own]
-        shared = next(a for a in tags[tag].anchors if a.text == "shared_name")
-        assert not shared.distinctive
-    assert tags["T/one"].verdict == "CARRIED"
-    assert tags["T/two"].verdict == "DARK"
+    report = grade(contract, milestones={1: "milestone half_one", 2: "milestone"})
+    assert [p.tag for p in report.weak] == ["X/zero-a", "X/zero-b", "X/half"]
+    report.weak_threshold = 0.4
+    assert [p.tag for p in report.weak] == ["X/zero-a", "X/zero-b"]
 
 
-def test_prescription_with_no_literal_is_prose():
-    contract = "### 4.1 Prose\n\nPlain words only. @produces: T/prose\n"
-    golden = "1. **M1 - Firstpart (Covers Contract §4.1).**\n"
-    (p,) = _report(contract=contract, golden=golden, milestones={1: "Firstpart"}).prescriptions
-    assert p.verdict == "PROSE"
+# ---- (5) distinctive anchors and verdicts -----------------------------------------------------
 
 
-def test_topic_presence_turns_dark_into_partial():
-    contract = "### 4.1 Topic\n\n`absent_name` @produces: X/SuperWidget.render\n"
-    golden = "1. **M1 - Firstpart (Covers Contract §4.1).**\n"
-    milestone = {1: "Firstpart: the superwidget will RENDER its view"}
-    (p,) = _report(contract=contract, golden=golden, milestones=milestone).prescriptions
-    assert p.topic_present
-    assert p.verdict == "PARTIAL"
+def test_5_an_anchor_on_two_tagged_lines_scores_for_neither():
+    contract = "## 4.1 S\n`same_name` @produces: X/a\n`same_name` @produces: X/b\n"
+    report = grade(contract)
+    assert [(p.verdict, p.carry) for p in report.prescriptions] == [("SHARED", None)] * 2
+    assert not any(a.distinctive for p in report.prescriptions for a in p.anchors)
 
 
-def test_tag_matching_only_its_last_dotted_segment_stays_dark():
-    contract = "### 4.1 Topic\n\n`absent_name` @produces: X/LongName.contract\n"
-    golden = "1. **M1 - Firstpart (Covers Contract §4.1).**\n"
-    milestone = {1: "Firstpart: the contract only"}
-    (p,) = _report(contract=contract, golden=golden, milestones=milestone).prescriptions
-    assert not p.topic_present
-    assert p.verdict == "DARK"
+def test_5_a_prescription_without_a_literal_is_prose():
+    report = grade("## 4.1 S\nSay it plainly. @produces: X/a\n")
+    assert report.prescriptions[0].verdict == "PROSE"
+    assert report.mean_carry is None
 
 
-def test_two_tags_on_one_line_each_score_its_anchor():
-    contract = "### 4.1 Two\n\n`pair_name` @produces: T/left @produces: T/right\n"
-    golden = "1. **M1 - Firstpart (Covers Contract §4.1).**\n"
-    report = _report(contract=contract, golden=golden, milestones={1: "Firstpart pair_name"})
-    tags = _by_tag(report)
-    assert tags["T/left"].verdict == "CARRIED"
-    assert tags["T/right"].verdict == "CARRIED"
-    assert tags["T/left"].anchors[0].distinctive
+def test_5_topic_presence_turns_dark_into_partial():
+    contract = "## 4.1 S\n`absent_name` @produces: X/rate_limit\n"
+    dark = grade(contract, milestones={1: "milestone RATE", 2: "milestone limit"})
+    assert dark.prescriptions[0].verdict == "DARK"
+    partial = grade(contract, milestones={1: "milestone RATE and Limit", 2: "milestone"})
+    assert partial.prescriptions[0].verdict == "PARTIAL"
+    assert partial.prescriptions[0].carry == 0.0
 
 
-def test_uncovered_section_prose_and_shared_are_never_unrouted():
+def test_5_the_whole_leaf_is_the_topic_not_its_last_dotted_segment():
+    contract = "## 4.1 S\n`absent_name` @produces: X/LongName.contract\n"
+    report = grade(contract, milestones={1: "milestone contract", 2: "milestone"})
+    assert report.prescriptions[0].verdict == "DARK"
+
+
+def test_5_two_tags_on_one_line_each_score_its_anchor():
+    contract = "## 4.1 S\n`only_name` @produces: X/a @produces: X/b\n"
+    report = grade(contract, milestones={1: "milestone only_name", 2: "milestone"})
+    assert [(p.tag, p.verdict) for p in report.prescriptions] == [
+        ("X/a", "CARRIED"),
+        ("X/b", "CARRIED"),
+    ]
+
+
+def test_5_an_uncovered_section_keeps_prose_and_shared_and_has_no_finding():
     contract = (
-        "### 4.1 Covered\n\n`covered_name` @produces: T/covered\n\n"
-        "### 7.3 Uncovered\n\n"
-        "No literal here. @produces: T/prose\n"
-        "`twin_name` @produces: T/twin_a\n"
-        "`twin_name` @produces: T/twin_b\n"
+        "## 7 Uncovered\n"
+        "Say it. @produces: X/prose\n"
+        "`same_name` @produces: X/a\n"
+        "`same_name` @produces: X/b\n"
     )
-    golden = "1. **M1 - Firstpart (Covers Contract §4.1).**\n"
-    report = _report(contract=contract, golden=golden, milestones={1: "Firstpart covered_name"})
-    tags = _by_tag(report)
-    assert tags["T/prose"].verdict == "PROSE"
-    assert tags["T/twin_a"].verdict == "SHARED"
-    assert tags["T/twin_b"].verdict == "SHARED"
-    assert report.counts["UNROUTED"] == 0
+    report = grade(contract)
+    assert [p.verdict for p in report.prescriptions] == ["PROSE", "SHARED", "SHARED"]
     assert not report.has_findings
 
 
-# --------------------------------------------------------------------------------------------
-# (6) Tags
-# --------------------------------------------------------------------------------------------
+def test_5_verdicts_and_anchor_defaults():
+    assert VERDICTS == ("CARRIED", "PARTIAL", "DARK", "SHARED", "PROSE", "UNROUTED")
+    anchor = Anchor("name_x")
+    assert (anchor.found, anchor.distinctive, anchor.carried) == (False, True, False)
 
 
-def test_regex_literal_the_contract_quotes_mints_no_tag():
-    contract = '### 4.5 Harvest\n\n`_TAG_RE = re.compile(r"@produces:\\s*([A-Za-z][^\\s]*)")`\n'
-    assert collect_prescriptions(contract) == []
+# ---- (6) tag line syntax ----------------------------------------------------------------------
 
 
-def test_tag_line_naming_x_slash_y_is_a_prescription_tagged_so():
-    (p,) = collect_prescriptions("### 4.7. Module\n\n`some_name` @produces: X/y\n")
-    assert p.tag == "X/y"
-    assert p.section == "4.7"
-    assert p.lineno == 3
-    assert isinstance(p.anchors[0], Anchor)
+def test_6_a_quoted_regex_mints_no_tag():
+    line = '`_TAG_RE = re.compile(r"@produces:\\s*([A-Za-z])")`'
+    assert collect_prescriptions(line) == []
 
 
-def test_line_holding_only_an_incident_annotation_is_no_prescription():
-    assert collect_prescriptions("### 4.1 Incident\n\n`some_name` @incident: X/z\n") == []
+def test_6_a_tag_line_is_a_prescription_tagged_by_its_name():
+    assert [p.tag for p in collect_prescriptions("@produces: X/y")] == ["X/y"]
 
 
-# --------------------------------------------------------------------------------------------
-# (7) No billing
-# --------------------------------------------------------------------------------------------
+def test_6_an_incident_line_is_no_prescription():
+    assert collect_prescriptions("@incident: X/y `some_name`") == []
 
 
-@pytest.mark.parametrize("flag", [["--replay"], ["-k", "3"], ["--keep"], ["-y"]])
-def test_billing_flag_is_an_argparse_error(flag, capsys):
-    with pytest.raises(SystemExit) as raised:
-        main(["eval", "anchors", "--directive", STEM, *flag])
-    assert raised.value.code == 2
-    assert "unrecognized arguments" in capsys.readouterr().err
+# ---- (8) scoring and serialization ------------------------------------------------------------
 
 
-def test_replay_module_does_not_import():
-    with pytest.raises(ModuleNotFoundError):
-        import delta_console.replay  # noqa: F401
-
-
-# --------------------------------------------------------------------------------------------
-# (8) The record
-# --------------------------------------------------------------------------------------------
-
-
-def test_build_records_even_with_findings(tmp_path, capsys):
-    stripped = {**MILESTONES, 1: "# Firstpart\n\nBuild alpha_name only.\n"}
-    root = _world(tmp_path, milestones=stripped)
-    assert _eval(root, "--build", "B") == 2
-    record = json.loads(record_path(root, "B", STEM).read_text(encoding="utf-8"))
-    assert record["build"] == "B"
-    assert record["directive"] == STEM
-    assert record["findings"] is True
-    assert [entry["tag"] for entry in record["weak"]] == ["Demo/first"]
-    assert record["weak"][0]["missing"] == ["beta_name"]
-
-
-def test_satellite_build_record_is_in_its_satellite_and_none_in_the_framework_root(tmp_path):
-    root = _world(tmp_path)
-    satellite = tmp_path / "satellite"
-    satellite.mkdir()
-    (root / "data" / "B" / ".ai" / "source_root").write_text(f"{satellite}\n", encoding="utf-8")
-    assert _eval(root, "--build", "B") == 0
-    assert record_path(satellite, "B", STEM).is_file()
-    assert not record_path(root, "B", STEM).exists()
-
-
-def test_record_recorded_at_is_iso_seconds_utc(tmp_path):
-    path = tmp_path / "r.json"
-    write_record(_report(), path, "B")
-    recorded_at = json.loads(path.read_text(encoding="utf-8"))["recorded_at"]
-    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00", recorded_at)
-    assert datetime.fromisoformat(recorded_at).utcoffset().total_seconds() == 0
-
-
-def _routed_and_unrouted(contract_tail: str) -> AnchorReport:
-    contract = "### 4.1 Routed\n\n`routed_name` @produces: T/routed\n\n### 7.3 Off\n\n" + contract_tail
-    golden = "1. **M1 - Firstpart (Covers Contract §4.1).**\n"
-    return _report(contract=contract, golden=golden, milestones={1: "Firstpart routed_name"})
-
-
-def test_scored_counts_routed_tags_alone():
-    report = _routed_and_unrouted("`lost_name` @produces: T/lost\n")
-    tags = _by_tag(report)
-    assert tags["T/routed"].verdict == "CARRIED"
-    assert tags["T/lost"].verdict == "UNROUTED"
+def test_8_scored_counts_routed_tags_alone():
+    contract = "## 4.1 S\n`alpha_name` @produces: X/a\n## 7 U\n`lost_name` @produces: X/u\n"
+    report = grade(contract)
+    assert [p.verdict for p in report.prescriptions] == ["CARRIED", "UNROUTED"]
     assert report.mean_carry == 1.0
     assert report.has_findings
 
 
-def test_record_mean_carry_is_null_when_only_an_unrouted_tag_has_a_literal(tmp_path):
-    contract = "### 4.1 Routed\n\nNo literal. @produces: T/prose\n\n### 7.3 Off\n\n`lost_name` @produces: T/lost\n"
-    golden = "1. **M1 - Firstpart (Covers Contract §4.1).**\n"
-    report = _report(contract=contract, golden=golden, milestones={1: "Firstpart"})
-    path = tmp_path / "r.json"
+def test_8_an_unrouted_only_literal_records_a_null_mean_carry(tmp_path):
+    report = grade("## 7 U\n`lost_name` @produces: X/u\n")
+    path = tmp_path / "deep" / "er" / "S.json"
     write_record(report, path, "B")
     record = json.loads(path.read_text(encoding="utf-8"))
     assert record["mean_carry"] is None
-    assert record["unrouted"] == ["T/lost"]
+    assert record["unrouted"] == ["X/u"]
+    assert record["findings"] is True
+    assert record["build"] == "B"
+    assert record["directive"] == "S"
+    assert record["milestone_count"] == 2
     assert record["counts"]["UNROUTED"] == 1
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00", record["recorded_at"])
 
 
-def test_load_and_report_takes_str_directories_as_it_takes_paths(tmp_path):
-    root = _world(tmp_path)
-    directives = root / ".ai" / "_directives"
-    milestones = root / "data" / "B" / ".ai" / "milestones"
-    by_path = load_and_report(directives_dir=directives, stem=STEM, milestones_dir=milestones)
-    by_str = load_and_report(directives_dir=str(directives), stem=STEM, milestones_dir=str(milestones))
-    assert [(p.tag, p.verdict, p.carry) for p in by_str.prescriptions] == [
-        (p.tag, p.verdict, p.carry) for p in by_path.prescriptions
-    ]
-    assert by_str.mean_carry == by_path.mean_carry == 1.0
+def test_8_load_and_report_takes_str_or_path_directories(tmp_path):
+    directives, milestones = tmp_path / "d", tmp_path / "m"
+    directives.mkdir()
+    milestones.mkdir()
+    (directives / "S.contract.md").write_text(CONTRACT, encoding="utf-8")
+    (directives / "S.golden.md").write_text(GOLDEN, encoding="utf-8")
+    (milestones / "MILESTONE_1.md").write_text("milestone alpha_name", encoding="utf-8")
+    (milestones / "MILESTONE_2.md").write_text("milestone gamma_name", encoding="utf-8")
+    (milestones / "MILESTONE_PLAN_S.md").write_text("beta_name", encoding="utf-8")
+
+    from_str = load_and_report(directives_dir=str(directives), stem="S", milestones_dir=str(milestones))
+    from_path = load_and_report(directives_dir=directives, stem="S", milestones_dir=milestones)
+
+    assert from_str == from_path
+    assert from_str.milestone_count == 2
+    assert by_tag(from_str)["X/first"].carry == 0.5
 
 
-def test_load_and_report_names_a_missing_sidecar(tmp_path):
-    root = _world(tmp_path)
-    (root / ".ai" / "_directives" / f"{STEM}.golden.md").unlink()
-    with pytest.raises(FileNotFoundError, match="missing sidecar"):
-        load_and_report(
-            directives_dir=root / ".ai" / "_directives",
-            stem=STEM,
-            milestones_dir=root / "data" / "B" / ".ai" / "milestones",
-        )
+@pytest.mark.parametrize("absent", ["S.contract.md", "S.golden.md", "MILESTONE_1.md"])
+def test_8_a_missing_input_raises(tmp_path, absent):
+    for name, text in (("S.contract.md", CONTRACT), ("S.golden.md", GOLDEN), ("MILESTONE_1.md", "x")):
+        if name != absent:
+            (tmp_path / name).write_text(text, encoding="utf-8")
+    with pytest.raises(FileNotFoundError, match="missing sidecar: "):
+        load_and_report(directives_dir=tmp_path, stem="S", milestones_dir=tmp_path)
 
 
-def test_explicit_milestones_dir_records_nothing(tmp_path):
-    root = _world(tmp_path)
-    milestones = root / "data" / "B" / ".ai" / "milestones"
-    assert _eval(root, "--build", "B", "--milestones-dir", str(milestones)) == 0
-    assert not record_path(root, "B", STEM).exists()
-    assert not (root / ".ai" / "reports").exists()
+def test_record_path_is_under_the_roots_anchor_reports():
+    expected = Path("/r/.ai/reports/anchors/B/S.json")
+    assert record_path("/r", "B", "S") == expected
+    assert record_path(Path("/r"), "B", "S") == expected
 
 
-def test_directive_whose_every_tag_is_prose_prints_mean_carry_na(tmp_path, capsys):
-    contract = "### 4.1 Prose\n\nPlain words. @produces: T/one\nMore words. @produces: T/two\n"
-    root = _world(tmp_path, contract=contract)
-    assert _eval(root, "--build", "B") == 0
-    assert "mean carry: n/a" in capsys.readouterr().out.splitlines()
+# ---- (10) import isolation --------------------------------------------------------------------
 
 
-def test_unknown_build_beside_root_milestones_exits_2_and_writes_no_record(tmp_path, capsys):
-    root = _world(tmp_path, build=None)
-    own = root / ".ai" / "milestones"
-    own.mkdir(parents=True)
-    for number, text in MILESTONES.items():
-        (own / f"MILESTONE_{number}.md").write_text(text, encoding="utf-8")
-    assert _eval(root) == 0  # the root's milestones grade without --build
-    assert _eval(root, "--build", "nope") == 2
-    assert "data/nope/.ai/milestones" in capsys.readouterr().err
-    assert not record_path(root, "nope", STEM).exists()
-    assert not (root / ".ai" / "reports").exists()
-
-
-# --------------------------------------------------------------------------------------------
-# (9), (10) Retired and isolated
-# --------------------------------------------------------------------------------------------
-
-
-def test_eval_carry_does_not_parse():
-    with pytest.raises(SystemExit) as raised:
-        parse_arguments(["eval", "carry", "--directive", STEM])
-    assert raised.value.code == 2
-    with pytest.raises(ModuleNotFoundError):
-        import delta_console.carry  # noqa: F401
-
-
-def test_anchors_imports_no_delta_console_module():
-    import delta_console.anchors as module
-
-    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
-    imported: list[str] = []
+def test_10_anchors_imports_no_delta_console_module():
+    tree = ast.parse(Path(inspect.getsourcefile(build_report)).read_text(encoding="utf-8"))
+    names: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            imported.extend(alias.name for alias in node.names)
+            names.extend(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
-            imported.append("." * node.level + (node.module or ""))
-            imported.extend(alias.name for alias in node.names)
-    assert imported, "the module's imports were read"
-    assert not [name for name in imported if name.startswith(("delta_console", "."))]
-    for name in ("promotion", "replay", "golden_carry"):
-        assert not [i for i in imported if name in i.split(".")], name
+            assert node.level == 0
+            names.append(node.module)
+            names.extend(alias.name for alias in node.names)
+    assert "re" in names
+    parts = {part for name in names for part in name.split(".")}
+    for forbidden in ("delta_console", "promotion", "replay", "golden_carry"):
+        assert forbidden not in parts
 
 
-# --------------------------------------------------------------------------------------------
-# (11) The threshold
-# --------------------------------------------------------------------------------------------
+# ---- (15) the carried section -----------------------------------------------------------------
 
 
-def test_default_threshold_is_the_graders_own_and_an_explicit_one_replaces_it(tmp_path):
-    half = {**MILESTONES, 1: "# Firstpart\n\nBuild alpha_name only.\n"}
-    root = _world(tmp_path, milestones=half)
-    milestones = str(root / "data" / "B" / ".ai" / "milestones")
-    assert _WEAK_CARRY == 0.5
-    assert _eval(root, "--milestones-dir", milestones) == 2
-    assert _eval(root, "--milestones-dir", milestones, "--threshold", "0.4") == 0
+def carried_corpus(heading: str = CARRY_HEADING) -> dict[int, str]:
+    return {1: f"milestone alpha_name\n\n{heading}\n\nbeta_name\n", 2: "milestone gamma_name"}
 
 
-# --------------------------------------------------------------------------------------------
-# (12) Path flags (§5.2)
-# --------------------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("flag,dest", [("--directives-dir", "directives_dir"), ("--milestones-dir", "milestones_dir")])
-def test_relative_path_flag_parses_to_the_cwd_absolute_path(tmp_path, monkeypatch, flag, dest):
-    unrelated = tmp_path / "unrelated"
-    unrelated.mkdir()
-    monkeypatch.chdir(unrelated)
-    args = parse_arguments(["eval", "anchors", "--directive", STEM, flag, "rel/dir"])
-    assert getattr(args, dest) == unrelated.resolve() / "rel" / "dir"
-
-
-# --------------------------------------------------------------------------------------------
-# (13) Data is rendered literally (§5.3)
-# --------------------------------------------------------------------------------------------
-
-_MARKUP = "[bold]x[/bold] [a-b] [/app]"
-
-
-def test_table_tag_section_and_missing_literal_print_exactly_as_given():
-    p = Prescription(
-        tag=f"X/{_MARKUP.replace(' ', '')}",
-        section=_MARKUP,
-        lineno=1,
-        anchors=[Anchor(f"{_MARKUP} missing literal")],
-        milestones=[1],
-    )
-    report = AnchorReport(stem=_MARKUP, prescriptions=[p], milestone_count=1, offset=0)
-    buffer = io.StringIO()
-    # A console that DOES read markup: the values are literal only because each is a `Text`.
-    _render_report(Console(file=buffer, width=400), report)
-    out = buffer.getvalue()
-    assert p.tag in out
-    assert f"§{_MARKUP}" in out
-    assert f"missing: {_MARKUP} missing literal" in out
-    assert f"eval anchors: {_MARKUP}" in out
-
-
-def test_markup_in_a_tag_and_literal_prints_literally_through_main(tmp_path, capsys):
-    contract = '### 4.1 Markup\n\n`"[bold]x[/bold] [a-b] [/app] message"` @produces: X/[a-b][/app]\n'
-    root = _world(tmp_path, contract=contract)
-    assert _eval(root, "--build", "B") == 2
-    out = capsys.readouterr().out
-    assert "X/[a-b][/app]" in out
-    assert "missing: [bold]x[/bold] [a-b] [/app] message" in out
-
-
-def test_every_console_of_the_eval_module_reads_no_markup():
-    import delta_console.commands.eval as module
-
-    source = Path(module.__file__).read_text(encoding="utf-8")
-    calls = re.findall(r"Console\(([^)]*)\)", source)
-    assert calls
-    for arguments in calls:
-        assert "markup=False" in arguments and "highlight=False" in arguments, arguments
-
-
-# --------------------------------------------------------------------------------------------
-# (14) The framework root (§4.7)
-# --------------------------------------------------------------------------------------------
-
-
-def test_top_level_framework_root_survives_and_a_subcommand_one_wins():
-    top = parse_arguments(["--framework-root", "/top-root", "eval", "anchors", "--directive", STEM])
-    assert top.framework_root == "/top-root"
-    both = parse_arguments(
-        ["--framework-root", "/top-root", "eval", "anchors", "--directive", STEM,
-         "--framework-root", "/sub-root"]
-    )  # fmt: skip
-    assert both.framework_root == "/sub-root"
-
-
-# --------------------------------------------------------------------------------------------
-# (15), (16) The carried section
-# --------------------------------------------------------------------------------------------
-
-_CARRIED = {
-    1: f"# Firstpart\n\nBuild alpha_name.\n{CARRY_HEADING}\n\nThe directive's beta_name.\n",
-    2: MILESTONES[2],
-}
-
-
-def test_split_carried_by_value():
-    assert split_carried(f"above\n{CARRY_HEADING}\nbelow") == ("above", "below")
-    assert split_carried("no heading\n") == ("no heading\n", None)
-    assert split_carried(f"above\n{CARRY_HEADING} (draft)\nbelow")[1] is None
-
-
-def test_carried_section_is_scored_apart():
-    report = _report(milestones=_CARRIED)
-    first = _by_tag(report)["Demo/first"]
-    assert first.carry == 0.5
-    assert first.delivered == 1.0
-    beta = next(a for a in first.anchors if a.text == "beta_name")
-    assert not beta.found
-    assert beta.carried
-    assert [p.tag for p in report.weak] == ["Demo/first"]
+def test_15_the_carried_section_is_scored_apart():
+    report = grade(CONTRACT, milestones=carried_corpus())
+    first = by_tag(report)["X/first"]
+    assert (first.carry, first.delivered) == (0.5, 1.0)
+    beta = first.anchors[1]
+    assert (beta.text, beta.found, beta.carried) == ("beta_name", False, True)
+    assert [p.tag for p in report.weak] == ["X/first"]
     assert report.has_findings
-    assert report.carried_files == 1
-    assert report.mean_carry == 0.75
-    assert report.mean_delivered == 1.0
+    assert (report.carried_files, report.mean_carry, report.mean_delivered) == (1, 0.75, 1.0)
 
 
-def test_draft_heading_splits_nothing():
-    draft = {
-        1: "# Firstpart\n\nBuild alpha_name.\n## Carried from the directive (draft)\n\nbeta_name\n",
-        2: MILESTONES[2],
-    }
-    report = _report(milestones=draft)
+def test_15_a_draft_heading_splits_nothing():
+    report = grade(CONTRACT, milestones=carried_corpus("## Carried from the directive (draft)"))
     assert report.carried_files == 0
-    assert _by_tag(report)["Demo/first"].carry == 1.0
+    assert by_tag(report)["X/first"].carry == 1.0
 
 
-def test_offset_is_read_above_the_carried_heading():
+def test_15_the_offset_is_read_above_the_heading():
     golden = "1. **M1 - Alphatoken (Covers Contract §4.1).**\n"
-    files = {
-        1: f"nothing above\n{CARRY_HEADING}\nAlphatoken below\n",
-        2: "Alphatoken above\n",
-    }
-    report = _report(contract="### 4.1 X\n\n`some_name` @produces: T/x\n", golden=golden, milestones=files)
-    assert report.offset == -1
+    milestones = {1: f"body\n{CARRY_HEADING}\nAlphatoken\n", 2: "Alphatoken"}
+    assert grade(CONTRACT, golden, milestones).offset == -1
 
 
-def test_command_prints_and_records_the_carried_section(tmp_path, capsys):
-    root = _world(tmp_path, milestones=_CARRIED)
-    assert _eval(root, "--build", "B") == 2
-    lines = capsys.readouterr().out.splitlines()
-    index = lines.index("mean carry: 75.0%")
-    assert lines[index + 1] == "delivered carry: 100.0% with the carried section of 1 milestone file(s)"
-    assert any(line.endswith("beta_name  (in the carried section)") for line in lines)
-    record = json.loads(record_path(root, "B", STEM).read_text(encoding="utf-8"))
-    assert record["carried_files"] == 1
-    assert record["delivered_carry"] == 1.0
-    assert record["weak"][0]["in_carried"] == ["beta_name"]
+def test_split_carried_partitions_at_the_heading_line():
+    assert split_carried(f"head\n{CARRY_HEADING}\ntail") == ("head", "tail")
+    assert split_carried("head only") == ("head only", None)
 
 
-def test_without_a_carried_section_output_and_record_are_as_before(tmp_path, capsys):
-    half = {**MILESTONES, 1: "# Firstpart\n\nBuild alpha_name only.\n"}
-    root = _world(tmp_path, milestones=half)
-    assert _eval(root, "--build", "B") == 2
-    out = capsys.readouterr().out
-    assert "mean carry: 75.0%" in out.splitlines()
-    assert "delivered" not in out
-    assert "carried section" not in out
-    assert "missing: beta_name" in out
-    record = json.loads(record_path(root, "B", STEM).read_text(encoding="utf-8"))
-    assert set(record) == {
-        "build", "directive", "recorded_at", "milestone_count", "counts",
-        "mean_carry", "findings", "weak", "unrouted",
-    }  # fmt: skip
-    assert set(record["weak"][0]) == {"tag", "carry", "milestones", "missing"}
-    assert set(record["counts"]) >= set(VERDICTS)
+# ---- (19) title tokens ------------------------------------------------------------------------
 
 
-# --------------------------------------------------------------------------------------------
-# (17), (18) The directives and the record's root
-# --------------------------------------------------------------------------------------------
+def test_19a_a_four_letter_word_is_no_token():
+    assert offset_of(["Wordy Four"], {1: "Wordy", 2: "Wordy Four"}) == 0
 
 
-def test_build_without_directives_dir_reads_the_roots_ai_directives(tmp_path):
-    root = _world(tmp_path)
-    assert not (root / "data" / "directives").exists()
-    assert _eval(root, "--build", "B") == 0
+def test_19b_a_span_of_three_is_no_token():
+    assert offset_of(["Wordy `abc`"], {1: "Wordy", 2: "Wordy abc"}) == 0
 
 
-def test_satellite_build_records_at_its_satellites_record_path(tmp_path, capsys):
-    root = _world(tmp_path)
-    satellite = tmp_path / "satellite"
-    satellite.mkdir()
-    (root / "data" / "B" / ".ai" / "source_root").write_text(f"{satellite}\n", encoding="utf-8")
-    assert _eval(root, "--build", "B") == 0
-    expected = record_path(satellite, "B", STEM)
-    assert expected.is_file()
-    assert f"recorded: {expected}" in capsys.readouterr().out.splitlines()
+def test_19b_a_span_of_four_is_a_token():
+    assert offset_of(["Wordy `abcd`"], {1: "Wordy", 2: "Wordy abcd"}) == -1
 
 
-def test_factory_build_records_at_the_framework_roots_record_path(tmp_path, capsys):
-    root = _world(tmp_path)
-    assert _eval(root, "--build", "B") == 0
-    expected = record_path(root.resolve(), "B", STEM)
-    assert expected == root.resolve() / ".ai" / "reports" / "anchors" / "B" / f"{STEM}.json"
-    assert expected.is_file()
-    assert f"recorded: {expected}" in capsys.readouterr().out.splitlines()
+def test_19c_tokens_match_case_as_written():
+    assert offset_of(["Wordy"], {1: "wordy", 2: "Wordy"}) == -1
 
 
-# --------------------------------------------------------------------------------------------
-# §4.5 (19) `resolve_offset`'s title tokens: spans of four or more, then words of five or more,
-# each a case-sensitive substring of the file. Each case is a one-entry golden over files 1, 2.
-# --------------------------------------------------------------------------------------------
+# ---- (20) code-masked coverage maps -----------------------------------------------------------
 
 
-def _one_entry_offset(title: str, first: str, second: str) -> int:
-    golden = f"1. **M1 - {title} (Covers Contract §4.1).**\n"
-    return resolve_offset(parse_coverage_map(golden), {1: first, 2: second})
-
-
-def test_19a_four_letter_title_word_is_no_token():
-    assert _one_entry_offset("Wordy Four", "Wordy", "Wordy Four") == 0
-
-
-def test_19b_three_character_span_is_no_token_and_a_four_character_span_is():
-    assert _one_entry_offset("Wordy `abc`", "Wordy", "Wordy abc") == 0
-    assert _one_entry_offset("Wordy `abcd`", "Wordy", "Wordy abcd") == -1
-
-
-def test_19c_token_matches_case_as_written():
-    assert _one_entry_offset("Wordy", "wordy", "Wordy") == -1
+def test_20_a_coverage_map_quoted_in_code_is_no_map():
+    golden = (
+        "**Global sections:** §8\n"
+        "1. **M1 - Quoting `(Covers Contract §4.9)` first (Covers Contract §4.1).**\n"
+        "```\n"
+        "**Global sections:** §9\n"
+        "2. **M2 - Fenced (Covers Contract §4.8).**\n"
+        "```\n"
+        "3. **M3 - Third (Covers Contract §4.3).**\n"
+    )
+    cmap = parse_coverage_map(golden)
+    assert cmap.globals == ["8"]
+    assert cmap.per_milestone == {1: ["4.1"], 3: ["4.3"]}
+    assert cmap.titles[1] == "Quoting `(Covers Contract §4.9)` first"
+    assert cmap.route("4.8") == []
+    assert cmap.route("4.9") == []

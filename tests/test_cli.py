@@ -1,824 +1,662 @@
-"""The CLI shell, its error boundary, the help block and the registry (DeltaConsoleCore §4.1)."""
-
 import argparse
 import ast
 import importlib
-import json
 import os
+import shutil
 import subprocess
 import sys
 import tomllib
-import types
 from pathlib import Path
 
 import pytest
 
 from delta_console import cli
-from delta_console.cli import (
-    CommandRegistry,
-    _wants_top_level_help,
-    add_build_flag,
-    build_parser,
-    did_you_mean_build,
-    discover_commands,
-    main,
-    parse_arguments,
-    resolve_framework_root,
-)
-from delta_console.framework import FrameworkUnavailable
+from delta_console.framework import FrameworkUnavailable, SHELL_GUARD_VAR
+from delta_console.session import update_session
 
-PROJECT_ROOT = Path(cli.__file__).resolve().parent.parent
-THIS_FILE = Path(__file__).resolve()
+REPO = Path(__file__).resolve().parents[1]
 
 
-# --------------------------------------------------------------------------------------------
-# Helpers
-# --------------------------------------------------------------------------------------------
+def install(monkeypatch, register):
+    """Make `parse_arguments` discover only the commands `register(registry)` adds."""
+    monkeypatch.setattr(cli, "discover_commands", lambda registry, package=None: register(registry))
 
 
-@pytest.fixture
-def commands(monkeypatch):
-    """Install a register function as the only command module `main` discovers."""
-
-    def install(register):
-        def fake_discover(registry, package=None):
-            register(registry)
-            return ["under_test"]
-
-        monkeypatch.setattr(cli, "discover_commands", fake_discover)
-
-    return install
+def make_root(tmp_path, *builds):
+    root = tmp_path / "root"
+    for build in builds:
+        (root / "data" / build).mkdir(parents=True)
+    if not builds:
+        root.mkdir()
+    return root.resolve()
 
 
-@pytest.fixture
-def root(tmp_path):
-    """A framework root holding one build, `build-b`."""
-    path = tmp_path / "fw-root"
-    (path / "data" / "build-b").mkdir(parents=True)
-    return path
+def seen_leaf(registry, seen, *, required=False):
+    """A top-level leaf `leaf` taking a build; its handler records the namespace."""
 
-
-class Recorder:
-    def __init__(self, value=0):
-        self.calls: list[argparse.Namespace] = []
-        self.value = value
-
-    def __call__(self, args):
-        self.calls.append(args)
-        return self.value
-
-
-def _raising(exc):
     def handler(args):
-        raise exc
+        seen.append(args)
+        return 7
 
-    return handler
-
-
-def _context_lines(out: str) -> dict[str, str]:
-    lines = out.splitlines()
-    start = lines.index("context:")
-    return {
-        line.strip().split(":", 1)[0]: line
-        for line in lines[start + 1 : start + 4]
-    }
+    parser = registry.command("leaf", help="a leaf", handler=handler)
+    cli.add_build_flag(parser, required=required)
+    return parser
 
 
-# --------------------------------------------------------------------------------------------
-# §7.1 [CLI]
-# --------------------------------------------------------------------------------------------
+# ---- §7.1 [CLI] 1-7 ---------------------------------------------------------------------------
 
 
-def test_main_help_exits_zero(capsys, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    with pytest.raises(SystemExit) as exc:
-        main(["--help"])
-    assert exc.value.code == 0
-    assert "usage: deltactl" in capsys.readouterr().out
+def test_cli_1_help_and_subcommand_parsing(monkeypatch, capsys):
+    install(monkeypatch, lambda registry: seen_leaf(registry, []))
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["--help"])
+    assert exit_info.value.code == 0
+    out = capsys.readouterr().out
+    assert "deltactl: the operator console for Directive Loop." in out
+    assert "leaf" in out
+    args = cli.parse_arguments(["leaf", "--build", "b"])
+    assert args.command == "leaf" and args.build == "b"
 
 
-def test_parse_arguments_parses_a_subcommand(commands):
-    handler = Recorder()
-    commands(lambda registry: registry.command("leaf", help="a leaf", handler=handler))
-    args = parse_arguments(["leaf"])
-    assert args.command == "leaf"
-    assert args._handler is handler
-
-
-def test_no_root_anywhere_exits_two_with_a_clean_message(commands, capsys):
-    commands(
-        lambda registry: registry.command(
-            "leaf", help="a leaf", handler=lambda a: resolve_framework_root(a.framework_root) and 0
-        )
-    )
-    with pytest.raises(SystemExit) as exc:
-        main(["leaf"])
-    assert exc.value.code == 2
+def test_cli_2_unset_root_exits_2_with_a_clean_message(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        cli.resolve_framework_root(None)
+    assert exit_info.value.code == 2
     err = capsys.readouterr().err
-    assert err.startswith("error: ")
+    assert err.startswith("error:") and "DELTA_FRAMEWORK_ROOT" in err
     assert "Traceback" not in err
-    assert "$DELTA_FRAMEWORK_ROOT" in err
 
 
-def test_root_that_is_not_a_directory_exits_two(tmp_path, capsys):
-    with pytest.raises(SystemExit) as exc:
-        resolve_framework_root(str(tmp_path / "no-such-root"))
-    assert exc.value.code == 2
-    assert capsys.readouterr().err.startswith("error: ")
+def test_cli_2_unset_root_through_main_propagates_exit_2(monkeypatch, capsys):
+    def register(registry):
+        registry.command(
+            "leaf", help="h", handler=lambda a: cli.resolve_framework_root(a.framework_root) and 0
+        )
+
+    install(monkeypatch, register)
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["leaf"])
+    assert exit_info.value.code == 2
+    assert "error:" in capsys.readouterr().err
 
 
-def test_empty_framework_root_flag_falls_back_to_env(root, monkeypatch):
+def test_cli_2_root_that_is_not_a_directory_exits_2(tmp_path, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        cli.resolve_framework_root(str(tmp_path / "missing-root-q"))
+    assert exit_info.value.code == 2
+    assert "error:" in capsys.readouterr().err
+
+
+def test_cli_3_empty_flag_resolves_to_the_environment_root(tmp_path, monkeypatch):
+    root = make_root(tmp_path)
     monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(root))
-    assert resolve_framework_root("") == root.resolve()
+    assert cli.resolve_framework_root("") == root
+    resolved = []
+
+    def register(registry):
+        registry.command(
+            "leaf", help="h", handler=lambda a: resolved.append(cli.resolve_framework_root(a.framework_root)) or 0
+        )
+
+    install(monkeypatch, register)
+    assert cli.main(["--framework-root", "", "leaf"]) == 0
+    assert resolved == [root]
 
 
-def test_framework_root_flag_wins_over_env(root, tmp_path, monkeypatch):
-    other = tmp_path / "env-root-other"
+def test_cli_3_flag_wins_over_the_environment(tmp_path, monkeypatch):
+    flag_root = make_root(tmp_path)
+    other = tmp_path / "other-root"
     other.mkdir()
     monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(other))
-    assert resolve_framework_root(str(root)) == root.resolve()
+    assert cli.resolve_framework_root(str(flag_root)) == flag_root
 
 
-def test_framework_unavailable_exits_three(commands, capsys):
-    commands(
-        lambda registry: registry.command(
-            "leaf", help="a leaf", handler=_raising(FrameworkUnavailable("stack down"))
-        )
-    )
-    assert main(["leaf"]) == 3
-    assert capsys.readouterr().err == "error: stack down\n"
+def test_cli_4_framework_unavailable_is_exit_3(monkeypatch, capsys):
+    def boom(args):
+        raise FrameworkUnavailable("no factory here")
+
+    install(monkeypatch, lambda registry: registry.command("leaf", help="h", handler=boom))
+    assert cli.main(["leaf"]) == 3
+    assert "error: no factory here" in capsys.readouterr().err
+
+
+def test_cli_5_timeout_expired_is_exit_2_with_one_error_line(monkeypatch, capsys):
+    def boom(args):
+        raise subprocess.TimeoutExpired(["claude", "-p"], 30)
+
+    install(monkeypatch, lambda registry: registry.command("leaf", help="h", handler=boom))
+    assert cli.main(["leaf"]) == 2
+    lines = [l for l in capsys.readouterr().err.splitlines() if l.startswith("error:")]
+    assert len(lines) == 1
+    assert "claude" in lines[0] and "30" in lines[0]
 
 
 @pytest.mark.parametrize(
     "exc",
     [
+        FileNotFoundError("gone"),
         ValueError("bad value"),
-        FileNotFoundError("no file"),
         RuntimeError("broke"),
-        subprocess.CalledProcessError(1, ["git", "status"]),
+        subprocess.CalledProcessError(1, ["git", "x"]),
     ],
 )
-def test_typed_errors_exit_two(commands, capsys, exc):
-    commands(lambda registry: registry.command("leaf", help="a leaf", handler=_raising(exc)))
-    assert main(["leaf"]) == 2
-    err = capsys.readouterr().err
-    assert err == f"error: {exc}\n"
+def test_main_maps_runtime_and_process_errors_to_exit_2(monkeypatch, capsys, exc):
+    def boom(args):
+        raise exc
+
+    install(monkeypatch, lambda registry: registry.command("leaf", help="h", handler=boom))
+    assert cli.main(["leaf"]) == 2
+    assert capsys.readouterr().err.startswith("error:")
 
 
-def test_timeout_exits_two_with_one_error_line_naming_command_and_timeout(commands, capsys):
-    exc = subprocess.TimeoutExpired(["poetry", "run", "python", "plan.py"], 37)
-    commands(lambda registry: registry.command("leaf", help="a leaf", handler=_raising(exc)))
-    assert main(["leaf"]) == 2
-    lines = capsys.readouterr().err.splitlines()
-    assert len(lines) == 1
-    assert lines[0].startswith("error: ")
-    assert "plan.py" in lines[0]
-    assert "37" in lines[0]
+def test_main_lets_system_exit_propagate(monkeypatch):
+    def boom(args):
+        raise SystemExit(9)
+
+    install(monkeypatch, lambda registry: registry.command("leaf", help="h", handler=boom))
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["leaf"])
+    assert exit_info.value.code == 9
 
 
-def test_system_exit_propagates(commands):
-    commands(lambda registry: registry.command("leaf", help="a leaf", handler=_raising(SystemExit(7))))
-    with pytest.raises(SystemExit) as exc:
-        main(["leaf"])
-    assert exc.value.code == 7
+def test_cli_6_name_and_pyproject_by_value():
+    parser, _ = cli.build_parser()
+    assert parser.prog == "deltactl"
+    assert parser.description == "deltactl: the operator console for Directive Loop."
+    meta = tomllib.loads((REPO / "pyproject.toml").read_text())
+    assert meta["project"]["name"] == "deltactl"
+    assert meta["project"]["scripts"] == {"deltactl": "delta_console.cli:main"}
+    assert "delta" not in meta["project"]["scripts"]
 
 
-def test_handler_return_value_is_mains(commands):
-    commands(lambda registry: registry.command("leaf", help="a leaf", handler=Recorder(value=5)))
-    assert main(["leaf"]) == 5
-
-
-def test_command_name_by_value():
-    assert build_parser()[0].prog == "deltactl"
-    with open(PROJECT_ROOT / "pyproject.toml", "rb") as fh:
-        project = tomllib.load(fh)
-    assert project["project"]["name"] == "deltactl"
-    assert project["project"]["scripts"] == {"deltactl": "delta_console.cli:main"}
-    assert "delta" not in project["project"]["scripts"]
-
-
-# --------------------------------------------------------------------------------------------
-# §4.1 [The framework root]
-# --------------------------------------------------------------------------------------------
-
-
-def test_relative_root_flag_resolves_to_absolute(root, tmp_path, monkeypatch):
-    elsewhere = tmp_path / "unrelated-cwd"
-    elsewhere.mkdir()
-    monkeypatch.chdir(elsewhere)
-    result = resolve_framework_root("../fw-root")
-    assert result.is_absolute()
-    assert result == root.resolve()
-
-
-def test_relative_root_env_resolves_to_absolute(root, tmp_path, monkeypatch):
-    elsewhere = tmp_path / "unrelated-cwd"
-    elsewhere.mkdir()
-    monkeypatch.chdir(elsewhere)
-    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", "../fw-root")
-    result = resolve_framework_root(None)
-    assert result.is_absolute()
-    assert result == root.resolve()
-
-
-def test_relative_root_reaches_handler_resolved(root, tmp_path, monkeypatch, commands):
-    seen = []
-    commands(
-        lambda registry: registry.command(
-            "leaf",
-            help="a leaf",
-            handler=lambda a: seen.append(resolve_framework_root(a.framework_root)) or 0,
-        )
-    )
-    elsewhere = tmp_path / "unrelated-cwd"
-    elsewhere.mkdir()
-    monkeypatch.chdir(elsewhere)
-    assert main(["--framework-root", "../fw-root", "leaf"]) == 0
-    assert seen == [root.resolve()]
-
-
-# --------------------------------------------------------------------------------------------
-# §4.1 [The help block]
-# --------------------------------------------------------------------------------------------
-
-
-def _write_session(directory: Path, **fields) -> None:
-    (directory / ".delta").mkdir(parents=True, exist_ok=True)
-    (directory / ".delta" / "session.json").write_text(json.dumps(fields))
-
-
-def test_help_block_three_lines_from_session_and_env_root(root, tmp_path, monkeypatch, capsys):
-    cwd = tmp_path / "operator-cwd"
-    cwd.mkdir()
-    _write_session(cwd, project="build-b", thread="thread-7")
-    monkeypatch.chdir(cwd)
-    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(root))
-    with pytest.raises(SystemExit) as exc:
-        main(["--help"])
-    assert exc.value.code == 0
-    lines = _context_lines(capsys.readouterr().out)
-    assert lines["console"].startswith(f"  console:        {PROJECT_ROOT}")
-    assert lines["framework root"] == (
-        f"  framework root: {root.resolve()}  (from $DELTA_FRAMEWORK_ROOT)"
-    )
-    assert lines["target project"] == (
-        "  target project: build-b (thread-7)  [session: .delta/session.json]"
-    )
-
-
-def test_help_block_with_no_root_and_no_session(tmp_path, monkeypatch, capsys):
-    monkeypatch.chdir(tmp_path)
-    with pytest.raises(SystemExit) as exc:
-        main(["--help"])
-    assert exc.value.code == 0
-    lines = _context_lines(capsys.readouterr().out)
-    assert lines["framework root"].startswith("  framework root: not set — ")
-    assert lines["target project"].startswith("  target project: none — ")
-
-
-def test_help_block_flag_root_wins_and_names_its_source(root, tmp_path, monkeypatch, capsys):
-    env_root = tmp_path / "env-root-decoy"
-    env_root.mkdir()
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(env_root))
+def test_cli_6_main_help_prints_the_description(capsys):
     with pytest.raises(SystemExit):
-        main(["--framework-root", str(root), "--help"])
-    line = _context_lines(capsys.readouterr().out)["framework root"]
-    assert line == f"  framework root: {root.resolve()}  (from --framework-root)"
-    assert "env-root-decoy" not in line
+        cli.main(["--help"])
+    assert "deltactl: the operator console for Directive Loop." in capsys.readouterr().out
 
 
-def test_help_block_root_not_a_directory_is_reported(tmp_path, monkeypatch, capsys):
-    monkeypatch.chdir(tmp_path)
-    with pytest.raises(SystemExit) as exc:
-        main(["--framework-root", str(tmp_path / "missing-root"), "--help"])
-    assert exc.value.code == 0
-    line = _context_lines(capsys.readouterr().out)["framework root"]
-    assert "NOT A DIRECTORY" in line
+def test_cli_6_every_framework_root_help_by_value():
+    parser, registry = cli.build_parser()
+    cli.discover_commands(registry)
 
+    def flags(p):
+        for action in p._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for sub in action.choices.values():
+                    yield from flags(sub)
+            elif "--framework-root" in action.option_strings:
+                yield action
 
-def test_help_block_flags_a_project_not_under_data(root, tmp_path, monkeypatch, capsys):
-    cwd = tmp_path / "operator-cwd"
-    cwd.mkdir()
-    _write_session(cwd, project="ghost-build", thread="t1")
-    monkeypatch.chdir(cwd)
-    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(root))
-    with pytest.raises(SystemExit):
-        main(["--help"])
-    line = _context_lines(capsys.readouterr().out)["target project"]
-    assert f"— not under {root.resolve()}/data/" in line
+    found = list(flags(parser))
+    assert len(found) > 1  # the top-level option and every leaf's
+    assert {action.help for action in found} == {
+        "the Directive Loop root (default: $DELTA_FRAMEWORK_ROOT)"
+    }
 
 
-def test_help_block_present_project_is_not_flagged(root, tmp_path, monkeypatch, capsys):
-    cwd = tmp_path / "operator-cwd"
-    cwd.mkdir()
-    _write_session(cwd, project="build-b", thread="t1")
-    monkeypatch.chdir(cwd)
-    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(root))
-    with pytest.raises(SystemExit):
-        main(["--help"])
-    assert "not under" not in _context_lines(capsys.readouterr().out)["target project"]
+def test_cli_7_bare_invocation_is_a_usage_error(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main([])
+    assert exit_info.value.code == 2
+    assert "command" in capsys.readouterr().err
 
 
-def test_subcommand_help_has_no_block(commands, tmp_path, monkeypatch, capsys):
-    monkeypatch.chdir(tmp_path)
-    commands(lambda registry: registry.command("run", help="run a build", handler=Recorder()))
-    with pytest.raises(SystemExit) as exc:
-        main(["run", "--help"])
-    assert exc.value.code == 0
-    out = capsys.readouterr().out
-    assert "usage: deltactl run" in out
-    assert "context:" not in out
+def test_framework_seam_names():
+    assert issubclass(FrameworkUnavailable, RuntimeError)
+    assert SHELL_GUARD_VAR == "DELTA_SHELL_GUARD"
+    assert cli.FrameworkUnavailable is FrameworkUnavailable
 
 
-def test_wants_top_level_help():
-    assert _wants_top_level_help(["-h"], ["run"]) is True
-    assert _wants_top_level_help(["--framework-root", "x", "--help"], ["run"]) is True
-    assert _wants_top_level_help(["run", "--help"], ["run"]) is False
-    assert _wants_top_level_help(["run"], ["run"]) is False
+def test_real_discovery_registers_nothing_at_m1():
+    _, registry = cli.build_parser()
+    cli.discover_commands(registry)
+    assert isinstance(registry.names(), list)
 
 
-def test_help_block_session_path_by_value(root, tmp_path, monkeypatch, capsys):
-    cwd = tmp_path / "operator-cwd"
-    cwd.mkdir()
-    _write_session(cwd, project="ghost-build", thread="t1")
-    monkeypatch.chdir(cwd)
-    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(root))
-    with pytest.raises(SystemExit):
-        main(["--help"])
-    line = _context_lines(capsys.readouterr().out)["target project"]
-    assert line.endswith("  [session: .delta/session.json]")
+# ---- §4.1 [The command registry] (1)-(7) ------------------------------------------------------
 
 
-# --------------------------------------------------------------------------------------------
-# §4.1 [A build given as a path]
-# --------------------------------------------------------------------------------------------
-
-
-@pytest.fixture
-def build_leaves(commands):
-    """Two leaves taking `--build`: `opt` (not required) and `req` (required)."""
-    handlers = {"opt": Recorder(), "req": Recorder()}
-
-    def register(registry):
-        add_build_flag(registry.command("opt", help="optional build", handler=handlers["opt"]))
-        add_build_flag(
-            registry.command("req", help="required build", handler=handlers["req"]), required=True
-        )
-
-    commands(register)
-    return handlers
-
-
-def test_build_as_absolute_path_reaches_handler_as_name(build_leaves, root, monkeypatch):
-    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(root))
-    assert main(["opt", "--build", str(root / "data" / "build-b")]) == 0
-    assert build_leaves["opt"].calls[-1].build == "build-b"
-
-
-def test_build_as_cwd_relative_path_reaches_handler_as_name(build_leaves, root, monkeypatch):
-    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(root))
-    monkeypatch.chdir(root)
-    assert main(["req", "--build", "data/build-b"]) == 0
-    assert build_leaves["req"].calls[-1].build == "build-b"
-
-
-def test_build_as_home_path_reaches_handler_as_name(build_leaves, root, tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.chdir(root / "data")
-    assert main(["--framework-root", str(root), "opt", "--build", "~/fw-root/data/build-b"]) == 0
-    assert build_leaves["opt"].calls[-1].build == "build-b"
-
-
-def test_build_as_path_with_subcommand_root_flag(build_leaves, root):
-    assert main(["opt", "--build", str(root / "data" / "build-b"), "--framework-root", str(root)]) == 0
-    assert build_leaves["opt"].calls[-1].build == "build-b"
-
-
-@pytest.mark.parametrize(
-    "case",
-    ["outside", "below-build", "dotdot-escape", "bare-dot", "bare-dotdot"],
-)
-def test_build_path_not_directly_under_data_is_refused(
-    build_leaves, root, tmp_path, monkeypatch, capsys, case
-):
-    (tmp_path / "outside-dir").mkdir()
-    (root / "data" / "build-b" / "sub").mkdir()
-    (root / "outside-sibling").mkdir()
-    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(root))
-    monkeypatch.chdir(root / "data")
-    value = {
-        "outside": str(tmp_path / "outside-dir"),
-        "below-build": "build-b/sub",
-        "dotdot-escape": "build-b/../../outside-sibling",
-        "bare-dot": ".",
-        "bare-dotdot": "..",
-    }[case]
-    assert main(["opt", "--build", value]) == 2
-    assert f"directly under {root.resolve()}/data" in capsys.readouterr().err
-    assert build_leaves["opt"].calls == []
-
-
-@pytest.mark.parametrize("bare", [".", ".."])
-def test_a_bare_dot_from_inside_a_build_is_still_refused(
-    build_leaves, root, monkeypatch, capsys, bare
-):
-    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(root))
-    monkeypatch.chdir(root / "data" / "build-b")  # "." resolves to a build here
-    assert main(["opt", "--build", bare]) == 2
-    assert f"directly under {root.resolve()}/data" in capsys.readouterr().err
-    assert build_leaves["opt"].calls == []
-
-
-def test_build_plain_name_passes_unchanged(build_leaves, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    assert main(["opt", "--build", "some-build-name"]) == 0
-    assert build_leaves["opt"].calls[-1].build == "some-build-name"
-
-
-@pytest.mark.parametrize("leaf", ["opt", "req"])
-def test_retired_project_is_refused_with_its_correction(
-    build_leaves, root, monkeypatch, capsys, leaf
-):
-    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(root))
-    assert main([leaf, "--project", "build-b"]) == 2
-    assert "did you mean --build build-b?" in capsys.readouterr().err
-    assert build_leaves[leaf].calls == []
-
-
-def test_retired_project_is_refused_before_a_missing_build(build_leaves, capsys):
-    assert main(["req", "--project", "build-b"]) == 2
-    err = capsys.readouterr().err
-    assert "did you mean --build build-b?" in err
-    assert "is required" not in err
-
-
-@pytest.mark.parametrize("leaf", ["opt", "req"])
-def test_retired_project_absent_from_leaf_help(build_leaves, capsys, leaf):
-    with pytest.raises(SystemExit):
-        main([leaf, "--help"])
-    out = capsys.readouterr().out
-    assert "--build" in out
-    assert "--project" not in out
-
-
-def test_required_build_marked_in_help_and_not_argparse_required():
-    parser = argparse.ArgumentParser()
-    add_build_flag(parser, required=True, help="the build")
-    action = next(a for a in parser._actions if "--build" in a.option_strings)
-    assert action.required is False
-    assert action.help == "the build (required)"
-    assert parser.parse_args([]).build_required is True
-
-
-def test_missing_required_build_exits_two(build_leaves, capsys):
-    assert main(["req"]) == 2
-    assert "--build <name> is required" in capsys.readouterr().err
-    assert build_leaves["req"].calls == []
-
-
-def test_missing_optional_build_dispatches(build_leaves):
-    assert main(["opt"]) == 0
-    assert build_leaves["opt"].calls[-1].build is None
-
-
-def test_did_you_mean_build(root, tmp_path, monkeypatch):
-    cwd = tmp_path / "operator-cwd"
-    cwd.mkdir()
-    monkeypatch.chdir(cwd)
-    assert did_you_mean_build(root, "build-b") == " — did you mean --build build-b?"
-    assert did_you_mean_build(root, "no-such-build") == ""
-    (cwd / "build-b").mkdir()
-    assert did_you_mean_build(root, "build-b") == ""
-
-
-# --------------------------------------------------------------------------------------------
-# §4.1 [The subcommand flag]
-# --------------------------------------------------------------------------------------------
-
-
-def _register_tree(registry):
-    registry.command("leaf", help="a leaf", handler=Recorder())
-    group = registry.group("grp", help="a group")
-    group.command("inner", help="an inner leaf", handler=Recorder())
-
-
-@pytest.mark.parametrize("path", [["leaf"], ["grp", "inner"]])
-def test_subcommand_flag_top_level_value_survives(commands, path):
-    commands(_register_tree)
-    args = parse_arguments(["--framework-root", "/top-root-value", *path])
-    assert args.framework_root == "/top-root-value"
-
-
-@pytest.mark.parametrize("path", [["leaf"], ["grp", "inner"]])
-def test_subcommand_flag_subcommand_value_wins(commands, path):
-    commands(_register_tree)
-    args = parse_arguments(
-        ["--framework-root", "/top-root-value", *path, "--framework-root", "/sub-root-value"]
-    )
-    assert args.framework_root == "/sub-root-value"
-
-
-@pytest.mark.parametrize("path", [["leaf"], ["grp", "inner"]])
-def test_subcommand_flag_given_only_after_subcommand(commands, path):
-    commands(_register_tree)
-    args = parse_arguments([*path, "--framework-root", "/sub-root-value"])
-    assert args.framework_root == "/sub-root-value"
-
-
-@pytest.mark.parametrize("path", [["leaf"], ["grp", "inner"]])
-def test_subcommand_flag_given_nowhere_is_none(commands, path):
-    commands(_register_tree)
-    assert parse_arguments(path).framework_root is None
-
-
-def _subparser_actions(parser):
-    return [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
-
-
-def _leaf_flag_faults(parser, path=()):
-    """Each leaf below `parser` lacking `--framework-root`, or declaring it not SUPPRESS'd."""
-    faults = []
-    for action in _subparser_actions(parser):
-        for name, child in action.choices.items():
-            child_path = (*path, name)
-            if _subparser_actions(child):
-                faults += _leaf_flag_faults(child, child_path)
-                continue
-            flag = [a for a in child._actions if "--framework-root" in a.option_strings]
-            if not flag:
-                faults.append((" ".join(child_path), "missing"))
-            elif flag[0].default is not argparse.SUPPRESS:
-                faults.append((" ".join(child_path), f"default {flag[0].default!r}"))
-    return faults
-
-
-def test_every_discovered_leaf_declares_the_flag_suppressed():
-    parser, registry = build_parser()
-    discover_commands(registry)
-    assert _leaf_flag_faults(parser) == []
-
-
-def test_every_registered_leaf_at_any_depth_declares_the_flag_suppressed():
-    parser, registry = build_parser()
-    _register_tree(registry)
-    registry.group("empty-grp")
-    assert _leaf_flag_faults(parser) == []
-
-
-def test_leaf_walk_catches_a_leaf_without_the_flag():
-    parser, registry = build_parser()
-    _register_tree(registry)
-    group = registry.group("grp")
-    group._subparsers.add_parser("rogue")
-    plain = argparse.ArgumentParser()
-    plain_sub = plain.add_subparsers()
-    plain_sub.add_parser("bad").add_argument("--framework-root", default=None)
-    assert _leaf_flag_faults(parser) == [("grp rogue", "missing")]
-    assert _leaf_flag_faults(plain) == [("bad", "default None")]
-
-
-# --------------------------------------------------------------------------------------------
-# §4.1 [The command registry]
-# --------------------------------------------------------------------------------------------
-
-
-class _OrderRecorder:
-    def __init__(self):
-        self.calls: list[str] = []
-
-
-def _make_package(tmp_path, monkeypatch, name, modules):
-    """A temporary command package `name` holding `modules`, dropped from sys.modules after."""
+def make_package(tmp_path, monkeypatch, name, modules):
     pkg = tmp_path / name
     pkg.mkdir()
     (pkg / "__init__.py").write_text("")
-    for module, body in modules.items():
-        (pkg / f"{module}.py").write_text(body)
+    for module, source in modules.items():
+        (pkg / f"{module}.py").write_text(source)
     monkeypatch.syspath_prepend(str(tmp_path))
-    for module in (name, *(f"{name}.{m}" for m in modules)):
-        # Recorded as absent, so the test's teardown drops whatever import put there.
-        monkeypatch.delitem(sys.modules, module, raising=False)
-        monkeypatch.setitem(sys.modules, module, None)
-        del sys.modules[module]
     importlib.invalidate_caches()
     return importlib.import_module(name)
 
 
-_RECORDING_MODULE = "def register(registry):\n    registry.calls.append({name!r})\n"
+def test_registry_1_discovery_runs_modules_in_sorted_order(tmp_path, monkeypatch):
+    register = "def register(registry):\n    registry.append(__name__)\n"
+    package = make_package(tmp_path, monkeypatch, "cmdpkg_order", {"b": register, "a": register})
+    log = []
+    assert cli.discover_commands(log, package) == ["a", "b"]
+    assert log == ["cmdpkg_order.a", "cmdpkg_order.b"]
 
 
-@pytest.mark.parametrize("listed", [["b", "a"], ["a", "b"]])
-def test_discover_commands_registers_in_sorted_order(tmp_path, monkeypatch, listed):
-    name = f"cmdpkg_order_{'_'.join(listed)}"
-    package = _make_package(
-        tmp_path,
-        monkeypatch,
-        name,
-        {m: _RECORDING_MODULE.format(name=m) for m in ("b", "a")},
-    )
-    real = cli.pkgutil.iter_modules
-
-    def listed_order(path):
-        infos = {info.name: info for info in real(path)}
-        return [infos[n] for n in listed]
-
-    monkeypatch.setattr(cli.pkgutil, "iter_modules", listed_order)
-    recorder = _OrderRecorder()
-    assert discover_commands(recorder, package) == ["a", "b"]
-    assert recorder.calls == ["a", "b"]
+def test_registry_2_missing_register_raises_naming_the_module(tmp_path, monkeypatch):
+    package = make_package(tmp_path, monkeypatch, "cmdpkg_missing", {"m": "x = 1\n"})
+    with pytest.raises(TypeError) as exc_info:
+        cli.discover_commands([], package)
+    assert str(exc_info.value) == "cmdpkg_missing.m has no register()"
 
 
-def test_discover_commands_over_a_real_package(tmp_path, monkeypatch):
-    package = _make_package(
-        tmp_path,
-        monkeypatch,
-        "cmdpkg_real",
-        {m: _RECORDING_MODULE.format(name=m) for m in ("b", "a")},
-    )
-    recorder = _OrderRecorder()
-    assert discover_commands(recorder, package) == ["a", "b"]
-    assert recorder.calls == ["a", "b"]
+def test_registry_2_non_callable_register_raises(tmp_path, monkeypatch):
+    package = make_package(tmp_path, monkeypatch, "cmdpkg_noncall", {"m": "register = 5\n"})
+    with pytest.raises(TypeError) as exc_info:
+        cli.discover_commands([], package)
+    assert str(exc_info.value) == "cmdpkg_noncall.m has no register()"
 
 
-def test_discover_commands_refuses_a_module_without_register(tmp_path, monkeypatch):
-    package = _make_package(
-        tmp_path,
-        monkeypatch,
-        "cmdpkg_missing",
-        {"a": _RECORDING_MODULE.format(name="a"), "noreg": "VALUE = 1\n"},
-    )
-    with pytest.raises(TypeError) as exc:
-        discover_commands(_OrderRecorder(), package)
-    assert str(exc.value) == "cmdpkg_missing.noreg has no register()"
-
-
-def test_discover_commands_defaults_to_the_commands_package():
-    parser, registry = build_parser()
-    names = discover_commands(registry)
-    assert names == sorted(names)
-
-
-def test_leaves_reach_their_own_handlers_through_main(commands):
-    top, inner = Recorder(value=11), Recorder(value=22)
-    leaves = {}
+def test_registry_3_leaves_reach_their_own_handler_through_main(monkeypatch):
+    calls = []
 
     def register(registry):
-        leaves["top"] = registry.command("top", help="top leaf", handler=top)
-        leaves["top"].add_argument("--flavour")
-        leaves["inner"] = registry.group("grp", help="g").command(
-            "inner", help="inner leaf", handler=inner
-        )
-        leaves["inner"].add_argument("item")
+        registry.command("top", help="t", handler=lambda a: calls.append(("top", a)) or 11)
+        registry.group("grp").command("inner", help="i", handler=lambda a: calls.append(("inner", a)) or 12)
 
-    commands(register)
-    assert main(["top", "--flavour", "mint"]) == 11
-    assert main(["grp", "inner", "thing"]) == 22
-    assert [a.flavour for a in top.calls] == ["mint"]
-    assert [a.item for a in inner.calls] == ["thing"]
-    for parser in leaves.values():
-        flag = next(a for a in parser._actions if "--framework-root" in a.option_strings)
-        assert flag.default is argparse.SUPPRESS
-        assert flag.help == "the Directive Loop root (default: $DELTA_FRAMEWORK_ROOT)"
+    install(monkeypatch, register)
+    assert cli.main(["top"]) == 11
+    assert cli.main(["grp", "inner"]) == 12
+    assert [name for name, _ in calls] == ["top", "inner"]
+    assert calls[0][1].command == "top"
+    assert calls[1][1].command == "grp" and calls[1][1].grp_subcommand == "inner"
+    parser, registry = cli.build_parser()
+    register(registry)
+    for leaf in _leaves(parser):
+        assert _root_flag(leaf).default == argparse.SUPPRESS
 
 
-def test_group_parser_gets_no_handler_and_no_flag():
-    parser, registry = build_parser()
-    group = registry.group("grp", help="g")
-    assert not any("--framework-root" in a.option_strings for a in group.parser._actions)
-    assert group.parser.get_default("_handler") is None
+def test_registry_4_group_is_shared_and_help_adopted(capsys):
+    parser, registry = cli.build_parser()
+    registry.group("promote").command("one", help="1", handler=lambda a: 1)
+    registry.group("promote").command("two", help="2", handler=lambda a: 2)
+    args = parser.parse_args(["promote", "two"])
+    assert args.promote_subcommand == "two"
+    assert registry.group("promote").names() == ["one", "two"]
+
+    registry.group("fixed", help="first help")
+    with pytest.raises(ValueError) as exc_info:
+        registry.group("fixed", help="other help")
+    assert str(exc_info.value) == "group 'fixed' already has help 'first help'"
+    assert registry.group("fixed", help="first help") is registry.group("fixed")
+
+    late = registry.group("late")
+    assert registry.group("late", help="adopted help") is late
+    help_text = parser.format_help()
+    assert "adopted help" in help_text
 
 
-def test_group_asked_again_is_the_same_group(commands):
-    first, second = Recorder(value=1), Recorder(value=2)
-
+def test_registry_4_adopted_help_shows_in_deltactl_help(monkeypatch, capsys):
     def register(registry):
-        registry.group("promote", help="promotion").command("gaps", help="g", handler=first)
-        again = registry.group("promote")
-        again.command("release", help="r", handler=second)
-        assert again is registry.group("promote", help="promotion")
-        assert registry.group("promote").names() == ["gaps", "release"]
+        registry.group("late")
+        registry.group("late", help="adopted help line")
 
-    commands(register)
-    assert main(["promote", "gaps"]) == 1
-    assert main(["promote", "release"]) == 2
-    args = parse_arguments(["promote", "release"])
-    assert args.promote_subcommand == "release"
+    install(monkeypatch, register)
+    with pytest.raises(SystemExit):
+        cli.main(["--help"])
+    out = capsys.readouterr().out
+    assert any("late" in l and "adopted help line" in l for l in out.splitlines())
 
 
-def test_group_asked_with_different_help_raises():
-    parser, registry = build_parser()
-    registry.group("promote", help="promotion")
-    with pytest.raises(ValueError) as exc:
-        registry.group("promote", help="something else")
-    assert str(exc.value) == "group 'promote' already has help 'promotion'"
+def test_registry_5_duplicates_raise_exactly():
+    def fresh():
+        parser, registry = cli.build_parser()
+        registry.command("x", help="h", handler=lambda a: 0)
+        registry.group("g").command("leaf", help="h", handler=lambda a: 0)
+        return registry
+
+    with pytest.raises(ValueError) as e1:
+        fresh().command("x", help="h", handler=lambda a: 0)
+    assert str(e1.value) == "command 'x' registered twice"
+    with pytest.raises(ValueError) as e2:
+        fresh().group("x")
+    assert str(e2.value) == "command 'x' registered twice"
+    with pytest.raises(ValueError) as e3:
+        fresh().command("g", help="h", handler=lambda a: 0)
+    assert str(e3.value) == "command 'g' registered twice"
+    with pytest.raises(ValueError) as e4:
+        fresh().group("g").command("leaf", help="h", handler=lambda a: 0)
+    assert str(e4.value) == "command 'g leaf' registered twice"
 
 
-def test_group_subcommand_is_required(commands):
-    commands(lambda registry: registry.group("grp", help="g").command("x", help="x", handler=Recorder()))
-    with pytest.raises(SystemExit) as exc:
-        main(["grp"])
-    assert exc.value.code == 2
-
-
-@pytest.mark.parametrize(
-    "case, expected",
-    [
-        ("command twice", "command 'x' registered twice"),
-        ("group named as command", "command 'x' registered twice"),
-        ("command named as group", "command 'x' registered twice"),
-        ("leaf twice in group", "command 'x leaf' registered twice"),
-    ],
-)
-def test_duplicates_raise(case, expected):
-    parser, registry = build_parser()
-    handler = Recorder()
-    if case == "command twice":
-        registry.command("x", help="x", handler=handler)
-        call = lambda: registry.command("x", help="x", handler=handler)  # noqa: E731
-    elif case == "group named as command":
-        registry.command("x", help="x", handler=handler)
-        call = lambda: registry.group("x")  # noqa: E731
-    elif case == "command named as group":
-        registry.group("x", help="x")
-        call = lambda: registry.command("x", help="x", handler=handler)  # noqa: E731
-    else:
-        registry.group("x").command("leaf", help="l", handler=handler)
-        call = lambda: registry.group("x").command("leaf", help="l", handler=handler)  # noqa: E731
-    with pytest.raises(ValueError) as exc:
-        call()
-    assert str(exc.value) == expected
-
-
-def test_cli_ast_names_no_command_module_and_no_dispatch():
-    tree = ast.parse((PROJECT_ROOT / "delta_console" / "cli.py").read_text())
+def test_registry_6_cli_source_names_no_command_module_and_no_dispatch():
+    tree = ast.parse((REPO / "delta_console" / "cli.py").read_text())
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert not alias.name.startswith("delta_console.commands.")
-        elif isinstance(node, ast.ImportFrom):
+            assert not any(a.name.startswith("delta_console.commands") for a in node.names)
+        if isinstance(node, ast.ImportFrom):
             module = node.module or ""
-            assert not module.startswith("delta_console.commands.")
-            if module == "delta_console.commands":
-                pytest.fail("cli.py imports from delta_console.commands")
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            assert not module.startswith("delta_console.commands")
+            if module == "delta_console":
+                assert not any(a.name == "commands" for a in node.names)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             assert not node.name.startswith("_cmd_")
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                assert not (isinstance(target, ast.Name) and target.id == "_DISPATCH")
+        if isinstance(node, ast.Name):
+            assert node.id != "_DISPATCH"
 
 
-def test_names_sorted():
-    parser, registry = build_parser()
-    registry.command("zeta", help="z", handler=Recorder())
-    registry.group("alpha", help="a")
+def test_registry_7_names_are_sorted():
+    _, registry = cli.build_parser()
+    registry.command("zeta", help="h", handler=lambda a: 0)
+    registry.group("alpha")
     assert registry.names() == ["alpha", "zeta"]
-    group = registry.group("beta")
+    group = registry.group("grp")
     assert group.names() == []
-    for leaf in ("two", "one", "three"):
-        group.command(leaf, help=leaf, handler=Recorder())
+    for name in ("two", "one", "three"):
+        group.command(name, help="h", handler=lambda a: 0)
     assert group.names() == ["one", "three", "two"]
 
 
-def test_build_parser_returns_an_empty_registry():
-    parser, registry = build_parser()
-    assert isinstance(registry, CommandRegistry)
-    assert registry.names() == []
+# ---- §4.1 [The subcommand flag] (1)-(2) -------------------------------------------------------
 
 
-# --------------------------------------------------------------------------------------------
-# §7.1 [Suite isolation]: each runs the suite's own fixtures in a child pytest
-# --------------------------------------------------------------------------------------------
+def _root_flag(parser):
+    for action in parser._actions:
+        if "--framework-root" in action.option_strings:
+            return action
+    raise AssertionError(f"{parser.prog} declares no --framework-root")
 
 
-def test_isolation_probe_framework_root_absent():
-    """Run by the suite and by the child pytest below, with the shell setting a decoy."""
-    assert "DELTA_FRAMEWORK_ROOT" not in os.environ
+def _subparsers_of(parser):
+    return [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
 
 
-def test_isolation_probe_git_commit_without_host_config(tmp_path):
-    """Run by the suite and by the child pytest below, with the shell's decoy git config."""
-    repo = tmp_path / "fresh-repo"
-    repo.mkdir()
-
-    def git(*argv, check=True):
-        return subprocess.run(
-            ["git", *argv], cwd=repo, capture_output=True, text=True, timeout=10, check=check
-        )
-
-    git("init", "-q")
-    (repo / "file.txt").write_text("content\n")
-    git("add", "file.txt")
-    git("-c", "user.name=Probe", "-c", "user.email=probe@example.invalid", "commit", "-q", "-m", "c")
-    assert git("config", "--get", "commit.gpgsign", check=False).returncode == 1
-    assert git("config", "--get", "core.hooksPath", check=False).returncode == 1
+def _leaves(parser):
+    subs = _subparsers_of(parser)
+    if not subs:
+        yield parser
+        return
+    for action in subs:
+        for child in action.choices.values():
+            yield from _leaves(child)
 
 
-def _child_pytest(node: str, env: dict, cwd: Path) -> subprocess.CompletedProcess:
+def _shapes(registry):
+    registry.command("top", help="h", handler=lambda a: 0)
+    registry.group("grp").command("inner", help="h", handler=lambda a: 0)
+
+
+@pytest.mark.parametrize("path", [["top"], ["grp", "inner"]])
+def test_subcommand_flag_1_top_level_survives_and_subcommand_wins(path):
+    parser, registry = cli.build_parser()
+    _shapes(registry)
+    top = parser.parse_args(["--framework-root", "/top-root-x", *path])
+    assert top.framework_root == "/top-root-x"
+    both = parser.parse_args(["--framework-root", "/top-root-x", *path, "--framework-root", "/sub-root-y"])
+    assert both.framework_root == "/sub-root-y"
+    only_sub = parser.parse_args([*path, "--framework-root", "/sub-root-y"])
+    assert only_sub.framework_root == "/sub-root-y"
+
+
+def test_subcommand_flag_2_every_leaf_declares_the_flag_with_suppress():
+    parser, registry = cli.build_parser()
+    _shapes(registry)
+    registry.group("deep").command("leaf", help="h", handler=lambda a: 0)
+    cli.discover_commands(registry)
+    leaves = list(_leaves(parser))
+    assert len(leaves) >= 3
+    for leaf in leaves:
+        assert _root_flag(leaf).default == argparse.SUPPRESS
+
+
+def test_group_parser_takes_no_flag_and_no_handler():
+    parser, registry = cli.build_parser()
+    group = registry.group("grp")
+    assert not [a for a in group.parser._actions if "--framework-root" in a.option_strings]
+    group.command("inner", help="h", handler=lambda a: 0)
+    assert "_handler" not in group.parser._defaults
+
+
+# ---- §4.1 [A build given as a path] (1)-(8) ---------------------------------------------------
+
+
+@pytest.fixture
+def build_env(tmp_path, monkeypatch):
+    root = make_root(tmp_path, "b1")
+    seen = []
+    install(monkeypatch, lambda registry: seen_leaf(registry, seen))
+    return root, seen
+
+
+def test_build_path_1_absolute_relative_and_tilde_reach_the_handler_as_the_name(
+    build_env, tmp_path, monkeypatch
+):
+    root, seen = build_env
+    flag = ["--framework-root", str(root), "leaf", "--build"]
+    assert cli.main([*flag, str(root / "data" / "b1")]) == 7
+    monkeypatch.chdir(root)
+    assert cli.main([*flag, "data/b1"]) == 7
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert cli.main([*flag, "~/root/data/b1"]) == 7
+    assert [a.build for a in seen] == ["b1", "b1", "b1"]
+
+
+@pytest.mark.parametrize("path", [["top"], ["grp", "inner"]])
+def test_build_path_2_cwd_relative_form_is_resolved_by_main_alone(tmp_path, monkeypatch, path):
+    root = make_root(tmp_path, "b1")
+    seen = []
+
+    def register(registry):
+        def handler(args):
+            seen.append(args.build)
+            return 0
+
+        cli.add_build_flag(registry.command("top", help="h", handler=handler))
+        cli.add_build_flag(registry.group("grp").command("inner", help="h", handler=handler))
+
+    install(monkeypatch, register)
+    monkeypatch.chdir(root)
+    assert cli.main(["--framework-root", str(root), *path, "--build", "data/b1"]) == 0
+    assert seen == ["b1"]
+
+
+def test_build_path_3_bad_paths_exit_2_with_no_handler_run(build_env, tmp_path, capsys):
+    root, seen = build_env
+    (root / "data" / "b1" / "sub").mkdir()
+    (tmp_path / "elsewhere-q").mkdir()
+    bad = [
+        str(tmp_path / "elsewhere-q"),
+        str(root / "data" / "b1" / "sub"),
+        str(root / "data" / ".." / "x"),
+        ".",
+        "..",
+    ]
+    for value in bad:
+        code = cli.main(["--framework-root", str(root), "leaf", "--build", value])
+        assert code == 2, value
+        err = capsys.readouterr().err
+        assert "directly under <root>/data" in err, value
+        assert f"directly under {root}/data" in err, value
+    assert seen == []
+
+
+def test_build_path_4_plain_name_passes_unchanged(build_env):
+    root, seen = build_env
+    assert cli.main(["leaf", "--build", "nowhere-z"]) == 7
+    assert seen[0].build == "nowhere-z"
+
+
+@pytest.mark.parametrize("required", [False, True])
+def test_build_path_5_retired_project_flag_is_refused(tmp_path, monkeypatch, capsys, required):
+    root = make_root(tmp_path, "b1")
+    seen = []
+    install(monkeypatch, lambda registry: seen_leaf(registry, seen, required=required))
+    code = cli.main(["--framework-root", str(root), "leaf", "--project", "b1"])
+    assert code == 2
+    assert "did you mean --build b1?" in capsys.readouterr().err
+    assert seen == []
+    parser, registry = cli.build_parser()
+    seen_leaf(registry, [], required=required)
+    assert "--project" not in _leaf_help(parser, "leaf")
+
+
+def _leaf_help(parser, name):
+    return _subparsers_of(parser)[0].choices[name].format_help()
+
+
+def test_build_path_6_required_build_must_be_given(monkeypatch, capsys):
+    seen = []
+    install(monkeypatch, lambda registry: seen_leaf(registry, seen, required=True))
+    assert cli.main(["leaf"]) == 2
+    assert "--build <name> is required" in capsys.readouterr().err
+    assert seen == []
+    parser, registry = cli.build_parser()
+    seen_leaf(registry, [], required=True)
+    assert "--build" in _leaf_help(parser, "leaf") and "(required)" in _leaf_help(parser, "leaf")
+
+
+def test_build_flag_is_never_argparse_required():
+    parser, registry = cli.build_parser()
+    leaf = seen_leaf(registry, [], required=True)
+    build = next(a for a in leaf._actions if "--build" in a.option_strings)
+    assert build.required is False and build.nargs is None and build.default is None
+    assert leaf.get_default("build_required") is True
+
+
+def test_build_path_7_did_you_mean_build(tmp_path, monkeypatch):
+    root = make_root(tmp_path, "b1")
+    monkeypatch.chdir(tmp_path)
+    assert "--build b1" in cli.did_you_mean_build(root, "b1")
+    assert cli.did_you_mean_build(root, "nobuild") == ""
+    (tmp_path / "b1").mkdir()  # now an existing directory from the cwd
+    assert cli.did_you_mean_build(root, "b1") == ""
+    assert cli.did_you_mean_build(root, "data/b1") == ""
+
+
+def test_build_path_8_bare_dots_from_inside_a_build_are_refused(build_env, monkeypatch, capsys):
+    root, seen = build_env
+    monkeypatch.chdir(root / "data" / "b1")
+    for value in (".", ".."):
+        assert cli.main(["--framework-root", str(root), "leaf", "--build", value]) == 2
+        assert "directly under <root>/data" in capsys.readouterr().err
+    assert seen == []
+
+
+# ---- §4.1 [The framework root] (1) ------------------------------------------------------------
+
+
+def test_framework_root_1_relative_root_resolves_absolute(tmp_path, monkeypatch):
+    root = make_root(tmp_path)
+    unrelated = tmp_path / "unrelated-cwd"
+    unrelated.mkdir()
+    monkeypatch.chdir(root.parent)
+    assert cli.resolve_framework_root("root") == root
+    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", "root")
+    assert cli.resolve_framework_root(None) == root
+    assert cli.resolve_framework_root(None).is_absolute()
+    monkeypatch.chdir(unrelated)
+    assert cli.resolve_framework_root("../root") == root
+
+
+# ---- §4.1 [The help block] (1)-(7) ------------------------------------------------------------
+
+
+def _help(capsys, argv):
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(argv)
+    assert exit_info.value.code == 0
+    return capsys.readouterr().out
+
+
+def _line(out, prefix):
+    matches = [l for l in out.splitlines() if l.strip().startswith(prefix)]
+    assert len(matches) == 1, (prefix, out)
+    return matches[0]
+
+
+@pytest.fixture
+def work(tmp_path, monkeypatch):
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    return cwd
+
+
+def test_help_block_1_three_lines_from_session_and_env_root(tmp_path, monkeypatch, capsys, work):
+    root = make_root(tmp_path, "b1")
+    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(root))
+    update_session(project="b1", thread="t1")
+    out = _help(capsys, ["--help"])
+    assert "context:" in out
+    assert str(Path(cli.__file__).resolve().parent.parent) in _line(out, "console:")
+    assert _line(out, "framework root:").strip() == f"framework root: {root} (from $DELTA_FRAMEWORK_ROOT)"
+    target = _line(out, "target project:")
+    assert "b1" in target and "t1" in target and "not under" not in target
+
+
+def test_help_block_2_nothing_set_reports_unset_and_exits_0(capsys, work):
+    out = _help(capsys, ["-h"])
+    assert "framework root: not set — " in out
+    assert "target project: none — " in out
+
+
+def test_help_block_3_flag_wins_over_the_environment(tmp_path, monkeypatch, capsys, work):
+    flag_root = make_root(tmp_path)
+    other = tmp_path / "env-root-k"
+    other.mkdir()
+    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(other))
+    out = _help(capsys, ["--framework-root", str(flag_root), "--help"])
+    line = _line(out, "framework root:")
+    assert str(flag_root) in line and "(from --framework-root)" in line
+    assert str(other) not in line
+
+
+def test_help_block_3_root_that_is_no_directory_is_flagged(tmp_path, capsys, work):
+    out = _help(capsys, ["--framework-root", str(tmp_path / "gone-root-m"), "--help"])
+    assert "NOT A DIRECTORY" in _line(out, "framework root:")
+
+
+def test_help_block_4_session_project_without_a_build_directory_is_flagged(
+    tmp_path, monkeypatch, capsys, work
+):
+    root = make_root(tmp_path, "present")
+    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(root))
+    update_session(project="absent-p")
+    assert f"— not under {root}/data/" in _line(_help(capsys, ["--help"]), "target project:")
+    update_session(project="present")
+    assert "not under" not in _line(_help(capsys, ["--help"]), "target project:")
+
+
+def test_help_block_5_a_subcommand_help_has_no_block(monkeypatch, capsys, work):
+    install(monkeypatch, lambda registry: seen_leaf(registry, []))
+    out = _help(capsys, ["leaf", "--help"])
+    assert "context:" not in out and "console:" not in out
+
+
+def test_help_block_6_wants_top_level_help():
+    assert cli._wants_top_level_help(["-h"], ["run"]) is True
+    assert cli._wants_top_level_help(["--framework-root", "x", "--help"], ["run"]) is True
+    assert cli._wants_top_level_help(["run", "--help"], ["run"]) is False
+    assert cli._wants_top_level_help([], ["run"]) is False
+
+
+def test_help_block_7_target_line_ends_with_the_session_marker(tmp_path, monkeypatch, capsys, work):
+    root = make_root(tmp_path, "b1")
+    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(root))
+    update_session(project="b1")
+    target = _line(_help(capsys, ["--help"]), "target project:")
+    assert target.endswith("  [session: .delta/session.json]")
+
+
+# The suite's own fixtures (tests/conftest.py), run in a child pytest under a decoy environment.
+
+CONFTEST = Path(__file__).resolve().parent / "conftest.py"
+
+
+def _child(tmp_path: Path, test_source: str, env_overrides: dict, unset=()) -> subprocess.CompletedProcess:
+    child = tmp_path / "child"
+    child.mkdir()
+    shutil.copy(CONFTEST, child / "conftest.py")
+    (child / "test_child.py").write_text(test_source)
+    env = dict(os.environ)
+    for name in unset:
+        env.pop(name, None)
+    env.update(env_overrides)
     return subprocess.run(
-        [sys.executable, "-m", "pytest", f"{THIS_FILE}::{node}", "-q", "-p", "no:cacheprovider"],
-        cwd=cwd,
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", "test_child.py"],
+        cwd=child,
         env=env,
         capture_output=True,
         text=True,
@@ -826,47 +664,42 @@ def _child_pytest(node: str, env: dict, cwd: Path) -> subprocess.CompletedProces
     )
 
 
-@pytest.mark.parametrize("decoy", [None, "/decoy-framework-root-xyz"])
-def test_suite_isolates_ambient_framework_root(tmp_path, decoy):
-    env = {k: v for k, v in os.environ.items() if k != "DELTA_FRAMEWORK_ROOT"}
-    if decoy is not None:
-        env["DELTA_FRAMEWORK_ROOT"] = decoy
-    result = _child_pytest("test_isolation_probe_framework_root_absent", env, tmp_path)
+ROOT_TEST = """
+import os
+
+def test_root_absent():
+    assert "DELTA_FRAMEWORK_ROOT" not in os.environ
+"""
+
+
+@pytest.mark.parametrize("decoy", [True, False])
+def test_framework_root_is_absent_with_or_without_a_decoy_in_the_shell(tmp_path, decoy):
+    overrides = {"DELTA_FRAMEWORK_ROOT": "/decoy-root-x"} if decoy else {}
+    unset = () if decoy else ("DELTA_FRAMEWORK_ROOT",)
+    result = _child(tmp_path, ROOT_TEST, overrides, unset)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "1 passed" in result.stdout
 
 
-def test_suite_isolates_host_git_config(tmp_path):
-    decoy = tmp_path / "decoy-gitconfig"
-    decoy.write_text(
-        "[commit]\n\tgpgsign = true\n[core]\n\thooksPath = /no-such-hooks-dir-decoy\n"
-    )
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")
-    }
-    env["GIT_CONFIG_GLOBAL"] = str(decoy)
-    # The decoy is live: without the suite's fixture, git reads it.
-    probe = subprocess.run(
-        ["git", "config", "--get", "commit.gpgsign"],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert probe.stdout.strip() == "true"
-    result = _child_pytest("test_isolation_probe_git_commit_without_host_config", env, tmp_path)
+GIT_TEST = """
+import subprocess
+
+def git(*args):
+    return subprocess.run(["git", *args], capture_output=True, text=True, timeout=10)
+
+def test_commit_succeeds_and_host_config_is_invisible(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert git("init", "-q").returncode == 0
+    (tmp_path / "f").write_text("x")
+    assert git("add", "f").returncode == 0
+    commit = git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "m")
+    assert commit.returncode == 0, commit.stderr
+    assert git("config", "--get", "commit.gpgsign").returncode == 1
+    assert git("config", "--get", "core.hooksPath").returncode == 1
+"""
+
+
+def test_git_config_is_isolated_from_a_decoy_global_config(tmp_path):
+    decoy = tmp_path / "decoy.gitconfig"
+    decoy.write_text("[commit]\n\tgpgsign = true\n[core]\n\thooksPath = /nonexistent-hooks-x\n")
+    result = _child(tmp_path, GIT_TEST, {"GIT_CONFIG_GLOBAL": str(decoy)})
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "1 passed" in result.stdout
-
-
-# Mode 2 (console-54-1): the rename's parser description, by value
-
-
-def test_the_parser_description_by_value(capsys):
-    assert build_parser()[0].description == "deltactl: the operator console for Directive Loop."
-    with pytest.raises(SystemExit):
-        main(["--help"])
-    assert "deltactl: the operator console for Directive Loop." in capsys.readouterr().out

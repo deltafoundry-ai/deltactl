@@ -83,7 +83,7 @@ reads.)
    none, output and record are as before. Do NOT bring back `eval carry` or
    `carry.py`: `eval carry` must not parse. Tests (one test per case, every fixture by value): §4.5's REQUIRED tests and §4.7's, each its
    own test, and §5.2's `~/x` case:
-   *Carry:* §4.5 (1)–(19); §4.7 1–3
+   *Carry:* §4.5 (1)–(20); §4.7 1–3
    *Carry:* §8.2 1
 
 2. **M2 - Golden Value Carry `eval anchors --golden` (Covers Contract §4.6 + §5.3).** Author
@@ -196,7 +196,7 @@ break); a typed signature carries its shorthand: one line holds `name(`, every i
    Core's `workflows.NEXT_REPORT = next_report`: `plan` ends with the report
    in place of `Next: deltactl run`, and `run` after a foreman exit 0 or 2, not 1; NEVER edit Core's
    `workflows.py` to import `cycle`. Each step carries its stage, and
-   every Framework Architect step's command is `deltactl session architect --build <build>` (a factory
+   every Framework Architect step's command before the closed step is `deltactl session architect --build <build>` (a factory
    build's plan review: `deltactl session reviewer --plan <build>`), the operator-review pause's
    included: `deltactl run --build <build>` is in its action, NEVER its command.
    The gates step's action is `the §7.2 gate span (preflight, every directive's gate, cleanup)`.
@@ -206,7 +206,7 @@ break); a typed signature carries its shorthand: one line holds `name(`, every i
    the gates stage reads not done with that evidence, and `next` still exits 0, NEVER a crash.
    Tests (one test per case, every fixture by value): the twenty-five properties of Contract §4.1 and
    §4.4's 1, by property (names are not prescribed), each lettered sub-item its own case.
-   *Carry:* §4.1 1–25; §4.4 1
+   *Carry:* §4.1 1–27; §4.4 1
    *Carry:* §8.2 1
    `@produces: DeltaConsole/cycle.next_step` `@produces: DeltaConsole/commands.cycle_next`
 
@@ -220,7 +220,7 @@ break); a typed signature carries its shorthand: one line holds `name(`, every i
    `preconditions_path`, `missing_review_givens` and `missing_satellite_givens` from M3's `cycle.py`,
    NEVER defining its own: the review's preconditions are `<root>/.ai/reports/PRECONDITIONS_<build>.md`.
    The architect of a satellite: NO `console` role (`deltactl session console` refused as an open role with no `--project`); `session_satellite(root, role, *, build, project)` (`session`'s `--project` is a checkout PATH, for the architect and an open role only, NEVER a build name: every other built-in role is refused it, and a `--project` naming no directory where `<root>/data/<it>` exists is refused with Core's `did_you_mean_build` hint; Core's resolver NEVER touches `--project`, so it reaches `_cmd_session` as given, `~` included, and this milestone NEVER edits Core's resolver; `--build` → the build's `satellite_root`; both → `ValueError` `not both`), and a `satellite=None` parameter on `persona_path` (`<satellite>/blueprints/personas/PROJECT_<ROLE>.md`, the architect's `PROJECT_ARCHITECT.md`), `session_argv` (missing persona → `FileNotFoundError` naming it and the roles the checkout offers) and `session_cwd` (the satellite); `architect --build` starts only when the next owner is `PROJECT_ARCHITECT` on a satellite build, `ARCHITECT` otherwise; bare `architect` stays the Framework Architect; before any session starts and after every refusal (`_cmd_session` computes `session_satellite`, `session_cwd`, `session_argv` and `session_stage_prompt` FIRST, so a refused session prints no banner), `architect` ALONE prints to stderr `Framework Architect (framework) — <cwd>` or, routed to a satellite, `Project Architect (satellite) — <cwd>` (the home written `~`), and with NEITHER flag a second line, `For a satellite's Project Architect: --project <satellite checkout>, or --build <satellite build>`.
-   An open role (a name NOT in `SESSION_PERSONAS`; the `role` argument is NO argparse `choices` list, and the console NAMES no open role): `OPEN_ROLE_FORM` is checked BEFORE any path is built; an open role NEVER gets `DELTA_SHELL_GUARD=off`, a stage prompt, a banner or `--build`; a built-in name NEVER resolves to a checkout's `PROJECT_<ROLE>.md`.
+   An open role (a name NOT in `SESSION_PERSONAS`; the `role` argument is NO argparse `choices` list, and the console NAMES no open role): `OPEN_ROLE_FORM` is checked BEFORE any path is built and before the `--project`-names-a-build refusal, which comes before every other; an open role NEVER gets `DELTA_SHELL_GUARD=off`, a stage prompt, a banner or `--build`; a built-in name NEVER resolves to a checkout's `PROJECT_<ROLE>.md`.
    The stages a session starts for:
    `--plan <build>` and `--build <build>` mutually exclusive (argparse), and `--ad-hoc` NEVER with `--plan`, nor with `--build` for the reviewer or the architect (each a `ValueError`, `--ad-hoc starts no stage`): `--plan <build>` (reviewer only; refused with no plan, then once the build has
    started, then, on a satellite build, while `review_brief` is absent; a satellite build's prompt is
@@ -233,11 +233,12 @@ break); a typed signature carries its shorthand: one line holds `name(`, every i
    <build>` runs in the build and starts only on the gates step (the same `step_prompt`), and `--ad-hoc` starts it bare. A refusal on another owner's step (architect `--build`, factory or satellite, and `integration --build`) is `the next step on <build> is not the <Framework Architect|Project Architect|Integration Engineer>'s:` then `render(cycle)[-2:]` each indented two spaces (`Next — <owner>: <action>` and the command), integration's then `For other integration work, pass --ad-hoc.`: owner, ACTION and command, NEVER the owner and command alone. `integration` and `coding` take `--build <build>` as where they run (`session_cwd(root, role, build, satellite)`; `coding --build --ad-hoc` and `integration --build --ad-hoc` start bare). `_cmd_session` passes `build=args.build` and `ad_hoc` to `session_stage_prompt`, and appends a non-None prompt as the last argv element. Every review prompt names the
    report to write, `<prefix>_<build>.md` or the first free `_r<n>` (n ≥ 2), never an existing one,
    under the satellite for a satellite build.
-   Tests (one test per case, every fixture by value): §4.2's (1)–(11) and 12–26 and §4.4's 2, by
+   `coding --build <build>` appends the BUILD's `blueprints/personas/CLAUDE_CODING_AGENT.md` (the file the Foreman appends), refused when the build lacks it; bare `coding` the root's.
+   Tests (one test per case, every fixture by value): §4.2's (1)–(11) and 12–30 and §4.4's 2, by
    property (names are not prescribed), each lettered sub-item its own case; each role helper
    defined in `delta_console.roles` (a callable's `__module__`) and none in `cli.py`, `session.py`
    or `delta_console.commands.cycle`, where `_cmd_session` is defined.
-   *Carry:* §4.2 (1)–(11); §4.2 12–26; §4.2 [A checkout's own role (an open role).] 1–4; §4.4 2
+   *Carry:* §4.2 (1)–(11); §4.2 12–30; §4.2 [A checkout's own role (an open role).] 1–4; §4.4 2
    *Carry:* §8.2 1
    `@produces: DeltaConsole/commands.cycle_session_stage`
 
