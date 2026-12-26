@@ -185,13 +185,17 @@ build (the committed files, never the working tree), every blob `.ai/milestones/
 under `.ai/milestones/` and `.ai/RETROSPECTIVE.md` (a link, a nested file or another suffix is no
 record), each with its bytes (`git cat-file blob`), as `<RECORDS_DIR>/<build>/<name>`, sorted, each
 written `0o100644`. It refuses, before any write:
-- **a published destination:** a destination whose first matching rule of the manifest is not
-  `promote = "carry"`, `source = "parent"`, `publish = false` (or no rule): `the records of
-  <build> would not stay private: the first rule of hard-assets.toml for <paths> is not promote =
-  "carry", source = "parent", publish = false`;
+- **a published destination:** a destination no rule of the manifest classifies, or whose first
+  matching rule is not `promote = "carry"`, `source = "parent"`, `publish = false`: `the records
+  of <build> would not stay private: the first rule of hard-assets.toml for <paths> is not promote
+  = "carry", source = "parent", publish = false`. A destination under no rule is refused here, at
+  plan time, never committed for `promote release` to refuse later;
 - **a destination with other bytes:** a path the repository's working tree holds that is not a
   regular file with the same bytes: `<repo> already holds other bytes at <paths>: a build's
   records are never rewritten`.
+
+In each, `<paths>` is every destination the refusal holds, sorted, joined with `, `, never the
+first alone; the first refusal is checked over every record before the second.
 
 A destination holding the same bytes and tracked is `unchanged`; every other record is `added`.
 `BuildRecords.summary()` is `none` when the build has no record, else `<a> file(s) under
@@ -372,7 +376,9 @@ reference in it to something the published tree does not hold. A default `README
 published at `C` adds `README.md: not in the published tree of <C, 12>; no claims read` to
 `claims_unread`, never a refusal. `Claim(file, line, token, kind)`, frozen, with `render()` =
 `<file>:<line>: <token> (<kind>)`; one per token and kind, in the order of the file's lines and,
-within a line, of the tokens.
+within a line, of where each token starts. A `CLAIM_HOME` claim takes its place by where its
+reported token starts, never after the line's other claims; a token that is both a path claim and
+a tag claim lists the path claim first.
 - **Tokens** (`claim_tokens(line)`): each whitespace-separated word of a backtick span, and each
   Markdown link target, inline (`](<target> …)`) or a reference definition (`[x]: <target>`), each
   normalized: a URL (holding `://`, or starting `mailto:`) is no token, whole; otherwise a
@@ -517,6 +523,11 @@ for:
   release_remote in hard-assets.toml)`;
 - a repository with no remote (`has no remote: the Operator adds the release remote …; the
   console never does`), or no remote `<remote>` (naming the remotes it has);
+- **a remote pushed to another address,** before any remote is read: `git remote get-url --push
+  --all <remote>` is not exactly the one line `git remote get-url <remote>` gives (a push URL, a
+  second URL or a `pushInsteadOf`), `<remote> is read at <url> but pushed to <push urls, joined by
+  ", ">: the checks would not be of the repository published to; give it one URL (git remote -v
+  shows them)`. Never compared as repositories: two spellings of one address are refused too;
 - no release branch, or no tag `<tag>`;
 - **a tag off the release branch:** the tag's commit (peeled) is not the release tip or in its
   history (`is not on <release>`);
@@ -545,7 +556,10 @@ the tip"; every comparison with the remote's tag, `published` and the read-back 
 closed, its output streamed to the Operator and `_PUSH_TIMEOUT`. A non-zero exit raises
 `RuntimeError` (`nothing published (the push is atomic)`). It then reads both refs back with
 `ls-remote`, raises `RuntimeError` when either differs from what was pushed, and returns each
-ref's old and new value.
+ref's old and new value. A read-back that fails (a non-zero exit, a timeout, an `OSError`) is a
+`RuntimeError` that says the push was made: `the push to <remote> succeeded, but reading it back
+failed: <error>; check it with `` `git ls-remote <remote> <each ref pushed>` `` (a second promote
+publish pushes nothing once the remote holds them)`.
 
 **The command** prints the tag, repository and remote (`Remote: <remote> (<remote_url>)`), the release tip and the remote's published
 branch (`now <sha or absent>`), and the tag's object and the remote's (`absent` when it has none).
@@ -655,9 +669,10 @@ framework_root, build) -> SatellitePromotion` raises before any write, in this o
   (`A` added; `M` and `T` replaced; `D` deleted), read with `git diff --cached --name-status
   --no-renames -z`, so a moved file is one added and one deleted entry, never an `R`; `unchanged`
   is the build-owned files present after, minus the added and replaced. Nothing else is staged: an untracked file under a
-  repository-owned path stays untracked. Before committing, it reads the index: a staged path
-  outside the paths it staged (one staged by hand before `--resume-from seal:commit`) raises
-  `ValueError` naming each such path, sorted, and nothing is committed.
+  repository-owned path stays untracked. Before committing, it reads the index (`git diff --cached
+  --name-only --no-renames -z`, so a hand-run `git mv` lists the path it removed as well as the one
+  it added): a staged path outside the paths it staged (one staged by hand before `--resume-from
+  seal:commit`) raises `ValueError` naming each such path, sorted, and nothing is committed.
 
 `promote_framework(framework_root, build, plan, *, dry_run=False, stop_after=None,
 resume_from=None, on_step=None) -> RunResult`. It runs the plan it is given, and plans only when
@@ -679,8 +694,8 @@ a framework build.
 **The command:** without `--resume-from` it plans, then prints the build, root and branch, the
 threshold, the build's HEAD and the close packet, the plan source line, the triage list, the untracked files left and
 `carry: <summary>`, as §4.2's command does; with it, one line saying the plan and the refusals are
-not re-read. A live run asks `Promote <build> into <root>? [y/N]` unless `-y`, refusing as §4.2's
-does: without `-y` in a non-interactive environment it raises `ValueError("Refusing to promote in
+not re-read. A live run asks `Promote <build> into <root>? [y/N]` unless `-y`, a resumed live run
+as well as a planned one, refusing as §4.2's does: without `-y` in a non-interactive environment it raises `ValueError("Refusing to promote in
 a non-interactive environment without -y")`, and a declined prompt raises `ValueError("Aborted by
 user")`, each reaching `main` (§5.2), never a return of 2 from the handler. Each step prints its
 status and detail.
@@ -823,7 +838,9 @@ never as markup. REQUIRED test: §7.1's literal-rendering bullet.
      path given for a name, no source record, another source, no close packet, a superseded
      build, another branch, a modified tracked file, a staged new file under a repository-owned
      path, an untracked file under a build-owned path, an untracked file no rule classifies, a
-     dirty build, and an unclassified path in the build and one in the repository.
+     dirty build, and an unclassified path in the build and one in the repository. Refusal 4's lists
+     are each joined with `, `, two paths in each: ` M README.md,  M hard-assets.toml`,
+     `delta_console/loose_a.py, delta_console/loose_b.py` and `stray-a.txt, stray-b.txt`.
   9. A live run without `-y` in a non-interactive environment exits 2 and writes nothing.
   10. `apply_promotion` succeeds with the build deleted after planning. With every `delta_console`
       module removed from `sys.modules` and its import refused from `apply_promotion` on, the
@@ -927,14 +944,18 @@ never as markup. REQUIRED test: §7.1's literal-rendering bullet.
       `…/RETROSPECTIVE.md`; after the promotion they are the only `.ai/` paths of HEAD's tree,
       each byte for byte the build's, and the message holds `Records: 3 file(s) under
       .ai/reports/builds/<build>.`; (b) with a first rule `.ai/reports/builds/**` published, the
-      plan is refused, `would not stay private`, naming `…/MILESTONE_1.md`, the repository
-      unchanged; (c) with the repository holding `…/MILESTONE_1.md` as `other\n`, it is refused,
-      `already holds other bytes at`, naming that path alone; (d) with `…/MILESTONE_1.md` committed
+      plan is refused, `would not stay private`, naming `…/MILESTONE_1.md, …/MILESTONE_PLAN_Alpha.md,
+      …/RETROSPECTIVE.md`, the repository unchanged; (c) with the repository holding
+      `…/MILESTONE_1.md` as `other\n`, it is refused, `already holds other bytes at`, naming that
+      path alone, and with `…/RETROSPECTIVE.md` also `other\n`, naming `…/MILESTONE_1.md,
+      …/RETROSPECTIVE.md`; (d) with `…/MILESTONE_1.md` committed
       with the build's bytes and an untracked `…/RETROSPECTIVE.md` with the build's, the first is
       `unchanged`, the other two are added, the untracked one is not in `untracked`, and the
       message holds `Records: 2 file(s) under .ai/reports/builds/<build>, 1 already there.`; (e)
       the command's dry run prints `Records: 1 file(s) under .ai/reports/builds/<build>` and
-      `  record .ai/reports/builds/<build>/RETROSPECTIVE.md`.
+      `  record .ai/reports/builds/<build>/RETROSPECTIVE.md`; (f) with a manifest that has no rule
+      over `.ai/reports/builds/**`, `plan_promotion` and `plan_records` are each refused, `would not
+      stay private`, naming all three records, the repository unchanged.
   81. **`promote records`,** each lettered item its own case: (a) with another file staged, it
       commits exactly the three records on the working branch's tip, the message `Add the
       milestones and retrospective of <build>`, and the other file is still staged; (b) a rerun is
@@ -949,7 +970,9 @@ never as markup. REQUIRED test: §7.1's literal-rendering bullet.
       `Promotion-Commit: <P>` and `Release-Source: <P>`; the release branch is on it and an
       annotated tag names it; HEAD, status and index are unchanged. A commit laid out as
       `promote build`'s carry commit (subject, counts line, a bulleted section, then
-      `Promoted-Build: <build>`) is found as `P`, naming its build.
+      `Promoted-Build: <build>`) is found as `P`, naming its build. `P` is found by its trailer,
+      never by its subject: a commit `promote: b2's build-owned paths` with no trailer, after `P`,
+      leaves `P` the promotion, and alone it is refused with `no promotion behind`.
   12. A repository-owned change after `P` is released under a second tag: its parent is the first
       release, its tree holds the change, and it carries `Promotion-Commit: <P>` and
       `Release-Source: <C>`.
@@ -986,7 +1009,9 @@ never as markup. REQUIRED test: §7.1's literal-rendering bullet.
       (tag not on the release branch)`), and the tag of an earlier release is not. A path under
       a `HOME` set by the test is listed as `home path` from anywhere in a line, without its
       trailing comma, while a sibling sharing the home's prefix, a `~/` path and a `/Users/<you>/`
-      placeholder are not. The kinds are §4.1's constants, each by value: `CLAIM_PATH = "unpublished
+      placeholder are not. A line holding `<home>/first`, then the backtick span `older`, then
+      `<home>/last`, with the tag `older` unreleased, lists `<home>/first (home path)`, `older (tag
+      not on the release branch)` and `<home>/last (home path)`, in that order. The kinds are §4.1's constants, each by value: `CLAIM_PATH = "unpublished
       path"`, `CLAIM_TAG = "tag not on the release branch"` and `CLAIM_HOME = "home path"`; they
       and `_DEFAULT_CLAIMS = ("README.md",)` are defined once, in `satellite.py`, and the release
       reuses them, never redefining one. A clean `README.md` prints `no references outside the published tree`; a listed claim
@@ -1019,7 +1044,8 @@ never as markup. REQUIRED test: §7.1's literal-rendering bullet.
       it carries `Docs-Source: <C>` and neither `Release-Source` nor `Promotion-Commit`, no tag is
       made, and HEAD, status and the index are unchanged; (c) its `changes` render `changed
       README.md (+1 -0)`, `added assets/new.svg (+1 -0)`, `deleted assets/old.png (binary)`, in
-      that order, and `held` is `["LICENSE", "pkg/keep.py"]`.
+      that order, and `held` is `["LICENSE", "pkg/keep.py"]`; (d) with `LICENSE` under a `publish =
+      "plan"` rule instead, the tip still holding it, `held` is `["pkg/keep.py"]`.
   71. Each refusal of `plan_docs_release` its own case, every ref unchanged: (a) no release branch;
       (b) a release branch at the promotion, a commit carrying neither trailer; (c) a `C` behind a
       later tagged release's `Release-Source`; (d) a manifest with no `docs` rule; (e) a commit
@@ -1095,6 +1121,15 @@ never as markup. REQUIRED test: §7.1's literal-rendering bullet.
       origin is not this repository's release remote public`, neither repository's refs moved,
       and `plan_publish(repo, "v1", "public")` gives `remote_url` the remote's URL; the dry run
       prints `Remote: origin (<url>)`.
+  84. **A read-back that fails says the push was made.** With `ls-remote` failing after the push,
+      by an exit of 128 (stderr `host unreachable`), a `TimeoutExpired` and an `OSError`, each its
+      own case, `apply_publish` raises `RuntimeError` with §4.4's message by value, naming the
+      error and `` `git ls-remote origin refs/heads/release refs/tags/v1` ``, and a new plan is
+      `published`.
+  85. **A remote pushed to another address is refused,** with `v1` and with no tag, each of these
+      its own case: a push URL set to a second bare repository, that repository added as a second
+      URL, and a `url.<other>.pushInsteadOf`; the message is §4.4's by value and the remote is never
+      read. A push URL equal to the fetch URL is planned.
 - **`promote framework` (§4.5): REQUIRED tests, by PROPERTY, not by name,** on a framework
   repository: a git repository with a satellite manifest, ignoring `data/` and `.env`, holding a
   `.env` of its own, and a closed factory build in its `data/`:
@@ -1131,12 +1166,16 @@ never as markup. REQUIRED test: §7.1's literal-rendering bullet.
   25. The command's dry run prints the triage (`replace <path>`, `delete  <path>`) and every step
       `PLANNED`, and writes nothing; a live run without `-y` in a non-interactive environment
       exits 2, writes nothing and prints `Refusing to promote in a non-interactive environment
-      without -y` on stderr.
+      without -y` on stderr. So does a resumed one: after `-y --stop-after` the last wire step,
+      `--resume-from seal:commit` without `-y`, off a terminal, exits 2 with the same stderr, and
+      HEAD is still the close packet, with no `Promoted-Build` commit.
   43. `seal:commit` stages only build-owned paths: with the build tracking `docs/notes.md`, which
       the root's manifest makes repository-owned, and the root holding its own untracked
       `docs/notes.md`, the plan lists it in `untracked`, the promotion succeeds, and
       `docs/notes.md` is not among the commit's files, is still untracked (the only entry `git status
-      --porcelain --untracked-files=all` lists) and holds the root's bytes.
+      --porcelain --untracked-files=all` lists) and holds the root's bytes. Nor does it stage a
+      `.env` the root tracks under a build-owned rule: edited after the last wire step, before
+      `--resume-from seal:commit`, it is not among the commit's files, and HEAD's copy is unchanged.
   44. The plan the Operator confirmed is the plan that runs. Each lettered item is a case of its
       own:
       (a) through the command, live, with the prompt answered `y` after a commit in the build that
@@ -1154,7 +1193,9 @@ never as markup. REQUIRED test: §7.1's literal-rendering bullet.
   69. §4.5's first refusals come in their order: a satellite build, in a root with no `.git`,
       whose build has no `docker-compose.yml`, is refused with `is a satellite build`; the same
       build with its `.ai/source_root` removed is refused with `not a git repository`, never the
-      source check's; no wire step runs.
+      source check's; no wire step runs. The plan source is read last: with no close packet, an
+      unclassified build path and a hand-edit recording a `Source-Commit` the root does not hold,
+      the refusal is refusal 5's; with the packet, refusal 7's; with the path gone, refusal 8's.
   76. **The framework promotion's gates are the build's.** With `GATE_SD01_OPERATOR_PASS.md`
       (`PASS`) and `GATE_SD03a_OPERATOR_PASS.md` (`FAIL`, with `**Accepted by the Operator:** fixed
       at promotion`) in the build's `.ai/reports/`, beside a `GATE_SD02_NOTES.md` there and a
@@ -1193,7 +1234,8 @@ never as markup. REQUIRED test: §7.1's literal-rendering bullet.
       `plan_release`, naming it, with every ref unchanged.
   29. A build with a second plan commit recording no `Source-Commit` is promoted with no
       `Plan-Source`; its release publishes the directive as the promotion holds it, prints the
-      `plan_note` line, and carries no `Plan-Source`.
+      `plan_note` line, by value `the promotion <P, 12> records no Plan-Source: the publish = "plan"
+      paths are published as it holds them`, and carries no `Plan-Source`.
   30. A framework repository's in-place promotion (§4.5) carries `Plan-Source` from its build's
       plan commit, and a release from it publishes a directive amended after the plan as planned.
   31. `plan_source` moves the source along hand-edits that form one line, and gives `None` with
@@ -1222,7 +1264,10 @@ never as markup. REQUIRED test: §7.1's literal-rendering bullet.
       `release`, `publish` and `framework`, and no other group or top-level command (read through `registry.names()` and `registry.group(<name>).names()`, DeltaConsoleCore §4.1); (b) on a registry where
       the test created the `promote` group first, with a help of its own, it adds the same five
       and leaves that help as the test gave it; (c) each of the five
-      parses `--framework-root`, from the registry, and dispatches to its own handler.
+      parses `--framework-root`, from the registry, and dispatches to its own handler; (d) with
+      every command module registered through DeltaConsoleCore's `discover_commands(registry)`, the
+      `promote` group's leaves are exactly `assets`, `build`, `check`, `framework`, `gaps`,
+      `publish`, `records`, `refs`, `release`, `satellite` and `tests`.
   83. The `promote` group's help, formatted with `COLUMNS=300`, holds `promote a closed framework
       build in place into the framework root and commit it once`, and never `factory`.
 
@@ -1284,7 +1329,7 @@ tests/test_commands_release.py      # §7.1  properties 36–38, 41, 74, 75 (e),
    ```text
    from delta_console.cli import main, parse_arguments  # DeltaConsoleCore DeltaConsole/cli.main
    from delta_console.cli import resolve_framework_root  # DeltaConsoleCore DeltaConsole/cli.framework_root
-   from delta_console.cli import CommandRegistry, build_parser  # DeltaConsoleCore DeltaConsole/cli.registry
+   from delta_console.cli import CommandRegistry, build_parser, discover_commands  # DeltaConsoleCore DeltaConsole/cli.registry
    from delta_console.build_records import CLOSE_PACKET_TRAILER, SUPERSEDED_BY_TRAILER, accepted_fail, gate_result, satellite_root  # DeltaConsoleCore DeltaConsole/build_records.readers
    from delta_console.layout import read_layout  # DeltaConsoleCore DeltaConsole/layout.declarations
    from delta_console.layout import read_contracts, tracked_files, coverage_violations, boundary_violations  # DeltaConsoleCore DeltaConsole/layout.check

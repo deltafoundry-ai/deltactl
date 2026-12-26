@@ -1,4 +1,4 @@
-"""Local session state, persisted at `<cwd>/.delta/session.json`."""
+"""Session state: the operator's current project, thread and directive, in `.delta/session.json`."""
 
 import json
 from pathlib import Path
@@ -13,7 +13,7 @@ def _defaults() -> dict:
 
 
 def load_session() -> dict:
-    """The stored session over the all-None defaults; never raises."""
+    """The stored session over all-None defaults; never raises on a missing or malformed file."""
     try:
         stored = json.loads(_session_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -30,7 +30,7 @@ def save_session(data: dict) -> None:
 
 
 def update_session(**fields) -> dict:
-    data = load_session()
-    data.update(fields)
-    save_session(data)
-    return data
+    session = load_session()
+    session.update(fields)
+    save_session(session)
+    return session

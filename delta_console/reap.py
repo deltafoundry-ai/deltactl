@@ -1,20 +1,19 @@
-"""`reap`: find the framework's dangling Docker Compose stacks and remove them.
+"""`deltactl reap`: remove the Docker stacks a framework's finished builds left on the daemon.
 
-A stack is a Compose project whose containers mount a `<root>/modules` tree. Only the daemon's
-containers, networks and images are removed: no tree on disk is ever touched.
+A stack is the containers, compose networks and project image of one compose project. Every
+listing goes through `gate._docker_lines` (DEVNULL, 30 s) and `gate.docker_container_mounts`; every
+removal runs here with DEVNULL and 60 s. Nothing on disk is ever removed.
 """
 
 import re
 import subprocess
 import sys
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TextIO
 
 from delta_console import gate
 
-_GATE_SUBJECT_RE = re.compile(r"/data/[^/]+/data/[^/]+/modules$")
+_GATE_SUBJECT = re.compile(r"/data/[^/]+/data/[^/]+/modules$")
 _REMOVAL_TIMEOUT_S = 60
 
 
@@ -28,21 +27,21 @@ class Stack:
     image: str | None
 
 
-def framework_stacks(run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> list[Stack]:
-    """The daemon's framework stacks, grouped by Compose project and sorted by project."""
+def framework_stacks(run=subprocess.run) -> list[Stack]:
+    """The compose stacks on the daemon whose containers mount a framework's `modules`."""
     groups: dict[str, list[gate.ContainerMount]] = {}
     for mount in gate.docker_container_mounts(run):
         if not mount.project:
             continue
         if not mount.modules_source.endswith("/modules"):
             continue
-        if _GATE_SUBJECT_RE.search(mount.modules_source):
+        if _GATE_SUBJECT.search(mount.modules_source):
             continue
         groups.setdefault(mount.project, []).append(mount)
 
     stacks = []
-    for project in sorted(groups):
-        members = groups[project]
+    for project, mounts in groups.items():
+        root = mounts[0].modules_source[: -len("/modules")]
         networks = gate._docker_lines(
             run,
             "network",
@@ -53,22 +52,22 @@ def framework_stacks(run: Callable[..., subprocess.CompletedProcess] = subproces
             "{{.Name}}",
         )
         image_name = f"{project}-delta"
-        images = gate._docker_lines(run, "image", "ls", "-q", image_name)
+        has_image = bool(gate._docker_lines(run, "image", "ls", "-q", image_name))
         stacks.append(
             Stack(
                 project=project,
-                root=members[0].modules_source[: -len("/modules")],
-                containers=sorted(m.name for m in members),
-                running=any(m.state == "running" for m in members),
+                root=root,
+                containers=sorted(m.name.lstrip("/") for m in mounts),
+                running=any(m.state == "running" for m in mounts),
                 networks=sorted(networks),
-                image=image_name if images else None,
+                image=image_name if has_image else None,
             )
         )
-    return stacks
+    return sorted(stacks, key=lambda s: s.project)
 
 
 def keep_reason(stack: Stack, framework_root: Path) -> str | None:
-    """Why a stack is kept, or None when it is reapable."""
+    """Why a stack must be kept, in priority order, or None when it may be reaped."""
     root = Path(stack.root).resolve()
     framework = Path(framework_root).resolve()
     if root == framework:
@@ -80,18 +79,18 @@ def keep_reason(stack: Stack, framework_root: Path) -> str | None:
     return None
 
 
-def reap_stack(stack: Stack, run: Callable[..., subprocess.CompletedProcess]) -> list[str]:
-    """Remove a stack's containers, networks and image; return one line per failed removal."""
+def reap_stack(stack: Stack, run) -> list[str]:
+    """Remove a stack's containers, then networks, then image; return each failure."""
     argvs = [["rm", "-f", name] for name in stack.containers]
     argvs += [["network", "rm", name] for name in stack.networks]
     if stack.image is not None:
         argvs.append(["image", "rm", stack.image])
-    errors = []
-    for args in argvs:
-        label = " ".join(args)
+    errors: list[str] = []
+    for argv in argvs:
+        label = " ".join(argv)
         try:
             result = run(
-                ["docker", *args],
+                ["docker", *argv],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -105,47 +104,33 @@ def reap_stack(stack: Stack, run: Callable[..., subprocess.CompletedProcess]) ->
     return errors
 
 
-def _describe(stack: Stack) -> str:
-    return (
-        f"{stack.project}  {stack.root}  containers {len(stack.containers)}, "
-        f"networks {len(stack.networks)}, image {stack.image or '—'}"
-    )
-
-
 def cmd_reap(
-    framework_root: Path,
-    *,
-    yes: bool = False,
-    out: TextIO | None = None,
-    run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    framework_root: Path, *, yes: bool = False, out=None, run=subprocess.run
 ) -> int:
-    stream = out if out is not None else sys.stdout
-
-    def emit(text: str) -> None:
-        print(text, file=stream)
-
-    emit(f"=== deltactl reap (framework root {framework_root})")
-    reapable = []
-    for stack in framework_stacks(run=run):
+    out = sys.stdout if out is None else out
+    stacks = framework_stacks(run=run)
+    out.write(f"=== deltactl reap (framework root {framework_root})\n")
+    reapable: list[Stack] = []
+    for stack in stacks:
         reason = keep_reason(stack, framework_root)
+        prefix = "[reap]" if reason is None else f"[keep ({reason})]"
         if reason is None:
             reapable.append(stack)
-            emit(f"[reap] {_describe(stack)}")
-        else:
-            emit(f"[keep ({reason})] {_describe(stack)}")
-
+        out.write(
+            f"{prefix} {stack.project}  {stack.root}  containers {len(stack.containers)}, "
+            f"networks {len(stack.networks)}, image {stack.image or '—'}\n"
+        )
     if not yes:
-        emit(f"=== {len(reapable)} stack(s) to reap; pass --yes to remove them")
+        out.write(f"=== {len(reapable)} stack(s) to reap; pass --yes to remove them\n")
         return 0
-
     failed = 0
     for stack in reapable:
-        for error in reap_stack(stack, run=run):
+        for error in reap_stack(stack, run):
             failed += 1
-            emit(f"[FAILED] {stack.project}: {error}")
-    networks = gate._docker_lines(run, "network", "ls", "-q")
-    emit(
+            out.write(f"[FAILED] {stack.project}: {error}\n")
+    remaining = len(gate._docker_lines(run, "network", "ls", "-q"))
+    out.write(
         f"=== reaped {len(reapable)} stack(s), {failed} removal(s) failed; "
-        f"{len(networks)} networks on the daemon"
+        f"{remaining} networks on the daemon\n"
     )
     return 1 if failed else 0

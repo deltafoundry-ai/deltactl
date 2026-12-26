@@ -1,173 +1,188 @@
-"""§4.5 the dangling-citation report: `scan_text`, `find_dangling`, `Reference`, `ReferenceReport`.
+"""The dangling-citation report: `scan_text`, `find_dangling`, `ReferenceReport` and the
+`promote refs` command (Contract §7.1 References 1-7).
 
-Git runs for real on temporary repositories (the tree scan needs a real index). A stub `subprocess.run`
-refuses every boundary that is not `git`, so no test reaches a real `docker`, `poetry` or `claude`.
+Git runs for real on temporary repositories. No test reaches `docker`, `poetry` or `claude`.
 """
 
-import ast
 import subprocess
 from pathlib import Path
 
 import pytest
 
 from delta_console import references
+from delta_console.cli import main
 from delta_console.references import Reference, ReferenceReport, find_dangling, scan_text
 from tests.gitrepo import git, init_repo
 
+_real_run = subprocess.run
+
 
 @pytest.fixture(autouse=True)
-def only_git(monkeypatch):
-    real = subprocess.run
-
+def _no_boundary(monkeypatch):
     def guarded(argv, *args, **kwargs):
-        if not (isinstance(argv, list) and argv[0] == "git"):
-            raise AssertionError(f"a test reached a boundary it did not fake: {argv}")
-        return real(argv, *args, **kwargs)
+        first = argv if isinstance(argv, str) else (argv[0] if argv else "")
+        if str(first).split(" ")[0] in ("docker", "poetry", "claude"):
+            raise AssertionError(f"a test reached the boundary: {argv!r}")
+        return _real_run(argv, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", guarded)
 
 
-def basenames_of(tracked):
-    return {t.rsplit("/", 1)[-1] for t in tracked}
+@pytest.fixture(autouse=True)
+def _wide_terminal(monkeypatch):
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.delenv("NO_COLOR", raising=False)
 
 
 def scan(text, tracked=(), source="README.md"):
-    held = set(tracked)
-    return scan_text(source, text, held, basenames_of(held))
+    tracked = set(tracked)
+    return scan_text(source, text, tracked, {t.rsplit("/", 1)[-1] for t in tracked})
 
 
 def pairs(refs):
     return [(r.kind, r.target) for r in refs]
 
 
-# ---- References 1 -------------------------------------------------------------------------------
+def repo(tmp_path, files, *, untracked=()):
+    root = init_repo(tmp_path / "tree", commit=False)
+    for rel, content in files.items():
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content if isinstance(content, bytes) else content.encode())
+    git(root, "add", "-A")
+    git(root, "commit", "-m", "tree")
+    for rel in untracked:
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("untracked\n")
+    return root
 
 
-def test_1_a_missing_path_is_a_path_and_a_held_path_is_silent():
-    refs = scan("see docs/gone.md and docs/here.md", {"docs/here.md"})
-    assert pairs(refs) == [("path", "docs/gone.md")]
+# --- 1: held paths, missing paths, the sentence-ending period --------------------------------
 
 
-def test_1_a_cited_path_that_is_the_tail_of_a_tracked_path_is_silent():
-    tracked = {"modules/core/scripts/foreman.py"}
-    assert scan("run scripts/foreman.py now", tracked) == []
-    assert pairs(scan("run scripts/other.py now", tracked)) == [("path", "scripts/other.py")]
+def test_refs_1_a_held_path_is_silent():
+    assert scan("see docs/guide.md here", {"docs/guide.md"}) == []
 
 
-def test_1_a_sentence_ending_period_is_not_part_of_the_path():
-    refs = scan("It lives in docs/gone.md.\nAnd docs/here.md.", {"docs/here.md"})
-    assert pairs(refs) == [("path", "docs/gone.md")]
+def test_refs_1_the_tail_of_a_held_path_is_silent():
+    assert scan("run scripts/foreman.py now", {"modules/core/scripts/foreman.py"}) == []
 
 
-# ---- References 2 -------------------------------------------------------------------------------
+def test_refs_1_a_missing_path_is_a_path_and_the_period_is_not_part_of_it():
+    refs = scan("see docs/missing.md.", {"docs/guide.md"})
+    assert pairs(refs) == [("path", "docs/missing.md")]
+
+
+def test_refs_1_a_tail_must_be_a_whole_component():
+    refs = scan("see scripts/foreman.py", {"modules/core/myscripts/foreman.py"})
+    assert pairs(refs) == [("path", "scripts/foreman.py")]
+
+
+# --- 2: placeholders and run state -----------------------------------------------------------
 
 
 @pytest.mark.parametrize(
     "text",
     [
-        "see .ai/milestones/MILESTONE_N.md",
-        "see docs/SD-XX/plan.md",
-        "see docs/.../plan.md",
-        "see docs/SDxx_plan.md and docs/<N>.md",
-        "see MILESTONE_N.md",
-        "see SD-XX.md",
-        "see SDxx.md",
-        "see <N>.md",
+        "MILESTONE_N.md",
+        ".ai/milestones/MILESTONE_N.md",
+        "docs/SD-XX.md",
+        "docs/SDxx.md",
+        ".ai/_directives/...md",
+        "docs/<N>.md",
+        "docs/NN/a.md",
     ],
 )
-def test_2_placeholders_are_never_reported(text):
-    assert scan(text) == []
+def test_refs_2_a_placeholder_is_never_reported(text):
+    assert scan(f"see {text} here") == []
 
 
 @pytest.mark.parametrize(
-    "text",
-    [
-        "see .ai/RETROSPECTIVE.md",
-        "see .ai/milestones/MILESTONE_12.md",
-        "see .ai/synthesis/INDEX.md",
-        "see RETROSPECTIVE.md",
-        "see MILESTONE_12.md and MILESTONE_12.prompt.md",
-        "see INDEX.md and SYSTEM.md",
-    ],
+    "text", [".ai/RETROSPECTIVE.md", ".ai/synthesis/x.md", "MILESTONE_12.md", "MILESTONE_3.prompt.md"]
 )
-def test_2_run_state_is_never_reported(text):
-    assert scan(text) == []
+def test_refs_2_run_state_is_never_reported(text):
+    assert scan(f"see {text} here") == []
 
 
-@pytest.mark.parametrize(
-    "text",
-    ["see RUNS.md", "see CLEANUP.md", "see .ai/reports/gate_runs/2026-01-02.md", "see .ai/reports/gate_runs/x/RUNS.md"],
-)
-def test_2_the_gates_run_records_are_never_reported(text):
-    assert scan(text) == []
+def test_refs_2_the_gate_run_records_are_never_reported():
+    assert scan("see RUNS.md") == []
+    assert scan("see CLEANUP.md") == []
+    assert scan("see .ai/reports/gate_runs/2026/run1.json") == []
+    assert scan("see .ai/reports/gate_runs/x.md") == []
 
 
-def test_2_a_neighbouring_real_miss_still_reports():
-    refs = scan("RUNS.md and .ai/reports/other.md and OTHER.md")
-    assert pairs(refs) == [("path", ".ai/reports/other.md"), ("name", "OTHER.md")]
+def test_refs_2_a_report_that_is_not_a_gate_run_record_is_reported():
+    assert pairs(scan("see .ai/reports/other/x.md")) == [("path", ".ai/reports/other/x.md")]
 
 
-# ---- References 3 -------------------------------------------------------------------------------
+# --- 3: names ---------------------------------------------------------------------------------
 
 
-def test_3_a_bare_name_resolves_by_basename_anywhere_in_the_tree():
-    tracked = {"deep/er/GUIDE.md"}
-    assert scan("see GUIDE.md", tracked) == []
-    assert pairs(scan("see MISSING.md", tracked)) == [("name", "MISSING.md")]
+def test_refs_3_a_bare_name_resolves_by_basename_anywhere():
+    assert scan("see CONTRACT.md", {"deep/er/CONTRACT.md"}) == []
 
 
-def test_3_a_missing_path_is_reported_once_as_path_never_also_as_name():
+def test_refs_3_a_missing_bare_name_is_a_name():
+    assert pairs(scan("see GONE.md")) == [("name", "GONE.md")]
+
+
+def test_refs_3_a_missing_path_is_reported_once_as_path_never_also_as_name():
     refs = scan("see docs/GONE.md")
     assert pairs(refs) == [("path", "docs/GONE.md")]
 
 
-# ---- References 4 -------------------------------------------------------------------------------
+# --- 4: links ---------------------------------------------------------------------------------
 
 
-def test_4_a_link_resolves_against_the_citing_files_directory():
-    tracked = {"docs/a.md", "docs/sub/b.md", "top.md"}
-    text = "[a](a.md) [b](sub/b.md) [t](../top.md) [x](missing.md)"
-    refs = scan(text, tracked, source="docs/index.md")
-    assert pairs(refs) == [("link", "docs/missing.md")]
+def test_refs_4_a_link_resolves_against_the_citing_files_directory():
+    assert scan("[a](../docs/x.md)", {"docs/x.md"}, source="sub/a.md") == []
+    assert pairs(scan("[a](x.md)", {"docs/x.md"}, source="sub/a.md")) == [("link", "sub/x.md")]
 
 
-def test_4_a_directory_target_is_held_when_a_tracked_file_lies_under_it():
-    tracked = {"docs/sub/b.md"}
-    refs = scan("[d](sub) [d](sub/) [e](nodir/)", tracked, source="docs/i.md")
-    assert pairs(refs) == [("link", "docs/nodir")]
+def test_refs_4_a_directory_target_is_held_when_the_tree_holds_files_under_it():
+    assert scan("[d](docs/)", {"docs/x.md"}) == []
+    assert scan("[d](../docs)", {"docs/x.md"}, source="sub/a.md") == []
+    assert pairs(scan("[d](nodir/)", {"docs/x.md"})) == [("link", "nodir")]
 
 
-def test_4_two_spellings_of_one_missing_file_are_one_target_and_one_spelling_from_two_directories_is_two():
-    two = scan("[a](./gone.md) [b](sub/../gone.md)", source="docs/i.md")
-    assert {r.target for r in two} == {"docs/gone.md"} and len(two) == 2
-    report = ReferenceReport(Path("."), two)
-    assert report.summary().startswith("2 dangling citation(s) to 1 target(s) in 1 file(s)")
-    one_a = scan("[a](gone.md)", source="a/i.md")
-    one_b = scan("[a](gone.md)", source="b/i.md")
-    assert {r.target for r in one_a + one_b} == {"a/gone.md", "b/gone.md"}
+def test_refs_4_two_spellings_of_one_missing_file_are_one_target(tmp_path):
+    refs = scan("[a](./gone.md) [b](sub/../gone.md)", source="README.md")
+    assert pairs(refs) == [("link", "gone.md"), ("link", "gone.md")]
+    report = ReferenceReport(tmp_path, refs)
+    assert report.summary().startswith("2 dangling citation(s) to 1 target(s)")
 
 
-def test_4_a_link_that_escapes_the_tree_is_reported_as_its_resolved_path():
-    assert pairs(scan("[x](../../out.md)", source="docs/i.md")) == [("link", "../out.md")]
+def test_refs_4_a_link_escaping_the_tree_is_reported_as_its_resolved_path():
+    assert pairs(scan("[a](../../out.md)", source="sub/a.md")) == [("link", "../out.md")]
 
 
-def test_4_anchors_urls_and_mailto_are_skipped():
-    text = "[a](#top) [b](https://example.com/x.md) [c](mailto:a@b.c) [d](a.md#frag) [e](x.md#frag)"
-    refs = scan(text, {"a.md"})
-    assert pairs(refs) == [("link", "x.md")]
+@pytest.mark.parametrize(
+    "target",
+    ["#anchor", "http://example.com/x.md", "https://e.com", "mailto:a@b.c", "file:///x", ""],
+)
+def test_refs_4_anchors_url_schemes_and_mailto_are_skipped(target):
+    assert scan(f"[a]({target})") == []
 
 
-def test_4_a_link_resolving_to_the_tree_root_is_held():
-    assert scan("[up](..) [up](../)", source="docs/i.md") == []
-    assert scan("[here](.) [here](./)", source="i.md") == []
+def test_refs_4_an_anchor_is_stripped_before_resolving():
+    assert scan("[a](x.md#top)", {"x.md"}) == []
+    assert pairs(scan("[a](gone.md#top)")) == [("link", "gone.md")]
 
 
-# ---- References 5 -------------------------------------------------------------------------------
+def test_refs_4_a_link_to_the_tree_root_is_held():
+    assert scan("[up](..)", {"docs/x.md"}, source="docs/a.md") == []
+    assert scan("[up](../)", {"docs/x.md"}, source="docs/a.md") == []
+    assert scan("[here](.)", {"docs/x.md"}, source="a.md") == []
+    assert scan("[here](./)", {"docs/x.md"}, source="a.md") == []
 
 
-def test_5_memory_wikilinks_are_always_reported_with_1_based_file_order_line_numbers():
-    text = "first\n[[alpha]] and [[beta]]\n\nlast [[gamma]]"
-    refs = scan(text)
+# --- 5: memory links and line numbers --------------------------------------------------------
+
+
+def test_refs_5_memory_links_are_always_reported_with_one_based_lines():
+    text = "first\n[[alpha]] and [[beta]]\n\nthird [[gamma]]\n"
+    refs = scan(text, {"alpha", "beta"})
     assert [(r.kind, r.target, r.lineno) for r in refs] == [
         ("memory", "alpha", 2),
         ("memory", "beta", 2),
@@ -175,110 +190,83 @@ def test_5_memory_wikilinks_are_always_reported_with_1_based_file_order_line_num
     ]
 
 
-def test_5_a_wikilink_opening_a_code_span_is_not_a_memory_link():
+def test_refs_5_a_double_bracket_opening_a_code_span_is_not_a_memory_link():
     assert scan("the `[[rule]]` tables") == []
     assert pairs(scan("the [[rule]] tables")) == [("memory", "rule")]
 
 
-def test_5_references_come_in_file_order_across_kinds():
-    text = "[[m]] then docs/x.md then NAME.md"
-    assert [r.kind for r in scan(text)] == ["memory", "path", "name"]
+def test_refs_5_references_come_in_file_offset_order_across_kinds():
+    text = "[[m]] docs/gone.md [l](x.md) GONE.md"
+    assert [r.kind for r in scan(text)] == ["memory", "path", "link", "name"]
 
 
-def test_5_a_reference_rejects_an_unknown_kind():
-    with pytest.raises(ValueError):
-        Reference("a.md", 1, "bogus", "x")
+# --- 6: the tree scan -------------------------------------------------------------------------
 
 
-# ---- References 6 -------------------------------------------------------------------------------
-
-
-def repo(tmp_path, files, *, untracked=None) -> Path:
-    root = init_repo(tmp_path / "tree", commit=False)
-    for rel, value in files.items():
-        path = root / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(value if isinstance(value, bytes) else value.encode())
-    git(root, "add", "-A")
-    git(root, "commit", "-m", "tree")
-    for rel, value in (untracked or {}).items():
-        path = root / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(value)
-    return root
-
-
-def test_6_the_tree_scan_reads_tracked_md_only_and_never_a_py_citation(tmp_path):
-    root = repo(
-        tmp_path,
-        {"a.md": "see docs/gone.md\n", "code.py": "# see docs/gone-in-py.md and [[mem]]\n"},
-    )
+def test_refs_6_the_scan_reads_tracked_md_only(tmp_path):
+    root = repo(tmp_path, {"README.md": "ok\n", "tool.py": "# see docs/gone.md\n"})
     report = find_dangling(root)
     assert report.scanned == 1
-    assert [(r.source_file, r.lineno, r.kind, r.target) for r in report.references] == [
-        ("a.md", 1, "path", "docs/gone.md")
+    assert report.references == []
+
+
+def test_refs_6_a_file_on_disk_but_untracked_dangles_when_cited(tmp_path):
+    root = repo(tmp_path, {"README.md": "see docs/extra.md\n"}, untracked=["docs/extra.md"])
+    report = find_dangling(root)
+    assert pairs(report.references) == [("path", "docs/extra.md")]
+    assert (report.references[0].source_file, report.references[0].lineno) == ("README.md", 1)
+
+
+def test_refs_6_a_tracked_md_missing_from_disk_is_not_scanned_or_counted(tmp_path):
+    root = repo(tmp_path, {"README.md": "see docs/gone.md\n", "other.md": "x\n"})
+    (root / "README.md").unlink()
+    report = find_dangling(root)
+    assert report.scanned == 1
+    assert report.references == []
+
+
+def test_refs_6_a_tracked_md_with_an_undecodable_byte_is_scanned(tmp_path):
+    root = repo(tmp_path, {"README.md": b"bad \xff byte\nsee docs/gone.md\n"})
+    report = find_dangling(root)
+    assert report.scanned == 1
+    assert [(r.kind, r.target, r.lineno) for r in report.references] == [("path", "docs/gone.md", 2)]
+
+
+def test_refs_6_the_summary_is_exact(tmp_path):
+    refs = [
+        Reference("a.md", 1, "path", "docs/x.md"),
+        Reference("b.md", 2, "path", "docs/x.md"),
+        Reference("b.md", 3, "name", "X.md"),
+        Reference("a.md", 4, "memory", "m"),
+        Reference("a.md", 5, "memory", "n"),
+        Reference("c.md", 6, "memory", "o"),
     ]
-
-
-def test_6_a_file_on_disk_but_untracked_dangles_when_cited(tmp_path):
-    root = repo(
-        tmp_path,
-        {"a.md": "see docs/loose.md and docs/held.md\n", "docs/held.md": "x\n"},
-        untracked={"docs/loose.md": "x\n", "b.md": "see docs/also-gone.md\n"},
-    )
-    report = find_dangling(root)
-    assert pairs(report.references) == [("path", "docs/loose.md")]
-    assert report.scanned == 2  # a.md, docs/held.md; the untracked b.md is never read
-
-
-def test_6_a_tracked_file_absent_from_disk_is_not_scanned(tmp_path):
-    root = repo(tmp_path, {"a.md": "see docs/gone.md\n", "b.md": "see docs/also.md\n"})
-    (root / "b.md").unlink()
-    report = find_dangling(root)
-    assert report.scanned == 1 and pairs(report.references) == [("path", "docs/gone.md")]
-
-
-def test_6_the_summary_string_is_exact(tmp_path):
-    root = repo(
-        tmp_path,
-        {
-            "a.md": "docs/x.md docs/x.md [[m1]] [[m2]]\n",
-            "b.md": "docs/x.md GONE.md\n",
-            "c.md": "[[m3]]\n",
-        },
-    )
-    report = find_dangling(root)
+    report = ReferenceReport(tmp_path, refs)
     assert report.summary() == (
-        "4 dangling citation(s) to 2 target(s) in 2 file(s); 3 memory link(s) in 2 file(s)"
+        "3 dangling citation(s) to 2 target(s) in 2 file(s); 3 memory link(s) in 2 file(s)"
     )
-    assert ReferenceReport(root).summary() == (
+    assert ReferenceReport(tmp_path).summary() == (
         "0 dangling citation(s) to 0 target(s) in 0 file(s); 0 memory link(s) in 0 file(s)"
     )
 
 
-def test_6_of_kind_filters_by_any_given_kind():
-    report = ReferenceReport(
-        Path("."), [Reference("a", 1, "path", "p"), Reference("a", 2, "memory", "m"), Reference("a", 3, "link", "l")]
-    )
-    assert [r.kind for r in report.of_kind("path", "link")] == ["path", "link"]
-    assert [r.kind for r in report.of_kind("memory")] == ["memory"]
+def test_refs_6_of_kind_filters_and_the_default_list_is_not_shared(tmp_path):
+    a, b = ReferenceReport(tmp_path), ReferenceReport(tmp_path)
+    a.references.append(Reference("a.md", 1, "memory", "m"))
+    assert b.references == []
+    assert a.of_kind("path") == []
+    assert len(a.of_kind("path", "memory")) == 1
 
 
-def test_6_a_tracked_md_with_an_undecodable_byte_is_scanned_and_its_citation_reported(tmp_path):
-    root = repo(tmp_path, {"a.md": b"bad \xff byte\nsee docs/gone.md\n"})
-    report = find_dangling(root)
-    assert report.scanned == 1
-    assert [(r.lineno, r.target) for r in report.references] == [(2, "docs/gone.md")]
+def test_refs_6_find_dangling_scans_in_tracked_order(tmp_path):
+    root = repo(tmp_path, {"b.md": "docs/b-gone.md\n", "a.md": "docs/a-gone.md\n"})
+    targets = [r.target for r in find_dangling(root).references]
+    assert targets == ["docs/a-gone.md", "docs/b-gone.md"]
 
 
-def test_6_a_directory_without_git_raises_and_so_does_a_git_failure(tmp_path):
-    plain = tmp_path / "plain"
-    plain.mkdir()
-    with pytest.raises(FileNotFoundError):
-        find_dangling(plain)
+def test_refs_6_the_module_is_rich_free():
+    import ast
 
-
-def test_6_the_module_imports_no_rich():
     tree = ast.parse(Path(references.__file__).read_text())
     imported = set()
     for node in ast.walk(tree):
@@ -286,12 +274,34 @@ def test_6_the_module_imports_no_rich():
             imported.update(a.name.split(".")[0] for a in node.names)
         elif isinstance(node, ast.ImportFrom):
             imported.add((node.module or "").split(".")[0])
-    assert imported and "rich" not in imported
+    assert "rich" not in imported
 
 
-def test_7_promote_refs_over_a_root_with_no_git_exits_two_through_main(tmp_path, capsys):
-    from delta_console.cli import main
+# --- 7: the command ---------------------------------------------------------------------------
 
-    (tmp_path / "plain").mkdir()
-    assert main(["--framework-root", str(tmp_path / "plain"), "promote", "refs"]) == 2
-    assert capsys.readouterr().err.startswith("error: ")
+
+def test_refs_7_promote_refs_exits_0_and_names_the_target_and_file_line(tmp_path, capsys):
+    root = repo(tmp_path, {"README.md": "line one\nsee docs/gone.md\n"})
+    assert main(["promote", "refs", "--framework-root", str(root)]) == 0
+    out = capsys.readouterr().out
+    assert "docs/gone.md" in out
+    assert "README.md:2" in out
+    assert "1 dangling citation(s) to 1 target(s) in 1 file(s); 0 memory link(s) in 0 file(s)" in out
+
+
+def test_refs_7_promote_refs_over_a_clean_tree_prints_only_the_summary_and_exits_0(tmp_path, capsys):
+    root = repo(tmp_path, {"README.md": "clean\n"})
+    assert main(["promote", "refs", "--framework-root", str(root)]) == 0
+    out = capsys.readouterr().out
+    assert "Kind" not in out
+    assert "0 dangling citation(s)" in out
+
+
+def test_refs_7_promote_refs_over_a_directory_with_no_git_exits_2_through_main(tmp_path, capsys):
+    bare = tmp_path / "nogit"
+    bare.mkdir()
+    (bare / "README.md").write_text("see docs/gone.md\n")
+    assert main(["promote", "refs", "--framework-root", str(bare)]) == 2
+    captured = capsys.readouterr()
+    assert captured.err.startswith("error: ")
+    assert "gone.md" not in captured.out

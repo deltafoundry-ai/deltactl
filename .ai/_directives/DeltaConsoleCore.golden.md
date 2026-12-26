@@ -60,7 +60,8 @@ declares items other sections prescribe, and is mapped to no milestone.)
    the single shell-into-the-factory seam (no factory Python imported). `SCRIPTS` registry
    (init/plan/foreman → `modules/orchestrator/scripts/*.py`), `class FrameworkUnavailable(RuntimeError)`,
    `SHELL_GUARD_VAR = "DELTA_SHELL_GUARD"`, `is_claude_session_var(name)` (`CLAUDECODE`,
-   `CLAUDE_PID`, `CLAUDE_EFFORT`, any `CLAUDE_CODE_*`), `agent_env()` (`os.environ` without
+   `CLAUDE_PID`, `CLAUDE_EFFORT`, any `CLAUDE_CODE_*`, but NEVER a name in `CLAUDE_LOGIN_VARS`,
+   `CLAUDE_CODE_OAUTH_TOKEN`: the user's login reaches every child), `agent_env()` (`os.environ` without
    `SHELL_GUARD_VAR` and the session variables; every other variable kept),
    `_framework_env()` (start from `agent_env()`, **pop `VIRTUAL_ENV` and `POETRY_ACTIVE`**),
    `_factory_env(root)` (`_framework_env()` + `DELTA_FRAMEWORK_ROOT=str(root.resolve())`: the
@@ -84,7 +85,7 @@ declares items other sections prescribe, and is mapped to no milestone.)
    child still running when the stream ends early: never orphan it. `_stream` splits lines on `\n`
    itself, so a line past 64 KiB is one line, NEVER the `StreamReader`'s `async for`, which
    raises on it. Tests (one test per case, every fixture by value):
-   *Carry:* §7.1 [Framework] 1–14; §7.1 [The installers] 1–6
+   *Carry:* §7.1 [Framework] 1–16; §7.1 [The installers] 1–6
    Then `delta_console/build_records.py` (§4.2.1), pure readers importing no later directive's
    module: `CLOSE_PACKET_TRAILER`, `SUPERSEDED_BY_TRAILER`, `gate_result`, `accepted_fail`,
    `planned_stems` (under `.ai/milestones`, NEVER the build root), `satellite_gate_report` and
@@ -109,8 +110,8 @@ declares items other sections prescribe, and is mapped to no milestone.)
    only one is forwarded; else `ValueError`, with neither `preflight` nor the script run). `scaffold/console/` is an input no
    milestone authors, edits or tests: NEVER write a test that reads `scaffold/`. `plan --directive --build` → plan script with `["--directive", d, <flag>, name]`, `<flag>` from `preflight_flag(root, "plan")` (NEVER a hardcoded `--project` or `--build`: an older framework root's scripts take `--project`), and the line collector scans for `Thread:
    <uuid>` and calls `update_session(project=name, directive=d, thread=<uuid>)`, by keyword; `run --build [--thread]
-   [--phase1-model] [--phase1-model-map] [--model] [--effort] [--phase1-effort]` → thread from arg
-   else session, `ValueError` if neither, then `<flag> = preflight_flag(root, "foreman")` BEFORE any bring-up, then `compose_up(<root>/data/<name>, …)` on demand (return
+   [--phase1-model] [--phase1-model-map] [--model] [--effort] [--phase1-effort]` → thread from arg,
+   else the session's ONLY when its `project` is this build (NEVER another build's thread), `ValueError` if neither, then `<flag> = preflight_flag(root, "foreman")` BEFORE any bring-up, then `compose_up(<root>/data/<name>, …)` on demand (return
    its code without running foreman if non-zero), then foreman script. The foreman argv is
    `["--thread", thread, <flag>, name]` with the Phase-1 routing flags **appended only when
    set** (`--phase1-model <v>` iff `phase1_model is not None`; `--phase1-model-map <p>` iff
@@ -126,7 +127,7 @@ declares items other sections prescribe, and is mapped to no milestone.)
    in place of the fixed next command when it is set, and `run` after a foreman exit 0 or 2, NOT 1;
    a None reporter prints nothing (DeltaConsoleCycle sets it): NEVER import `cycle` from Core.
    Tests (one test per case, every fixture by value; this milestone HAS a Tests section, its ACs are not one):
-   *Carry:* §7.1 [Workflows] 1–8, 10–13; §4.3 1–7
+   *Carry:* §7.1 [Workflows] 1–8, 10–14; §4.3 1–7
    `@produces: DeltaConsole/commands.core_init` `@produces: DeltaConsole/commands.core_plan` `@produces: DeltaConsole/commands.core_run` `@produces: DeltaConsole/workflows.next_report` `@produces: DeltaConsole/plan.thread_capture` `@produces: DeltaConsole/workflows.seed_env` `@produces: DeltaConsole/workflows.run_compose_up` `@produces: DeltaConsole/run.phase1_routing_passthrough`
 
 4. **M4 - Live Build Feed `follow` (Covers Contract §4.4).** Author
@@ -181,12 +182,12 @@ declares items other sections prescribe, and is mapped to no milestone.)
    REVISE the §4.3 handlers, keeping `cmd_plan(directives: list[str], name, framework_root)` and
    `cmd_run(name, thread, framework_root, …)` in that argument order: `plan` takes `--directive nargs="+"` — call `preflight_flag(root, "plan")` FIRST (Do NOT cut the
    branch before it: a broken factory would leave an empty delta branch) → `ensure_on_main_clean` →
+   `locate_directive` on every directive (a satellite build's bare name is `<satellite>/.ai/_directives/<name>.md`, its relative path `<satellite>/<path>`, NEVER the framework root's or the cwd's; a missing front door is `FileNotFoundError` before any branch, NEVER `commit it`) →
    per directive with a golden sidecar (`Path(d).with_suffix(".golden.md")`, relative to the root)
    the factory's carry check, `run_script(root, "check_carry", ["--directive", d], echo)` with its
    lines streamed, a non-zero exit returned at once with NO branch and NO planner run; a directive
    with no golden runs NO check, printing `[deltactl plan] carry check skipped for <stem>: no golden
-   sidecar`, and is planned → `create_delta_branch` once → per directive shell `plan` with the directive as given, never
-   resolved (capture Thread into session) + `git add -A`+`commit -m "plan: <stem>"` (RuntimeError
+   sidecar`, and is planned → `create_delta_branch` once → per directive shell `plan` with the directive as located (a factory build's relative one as given, NEVER resolved) (capture Thread into session) + `git add -A`+`commit -m "plan: <stem>"` (RuntimeError
    naming git's stderr when either fails); the commit adds a second `-m`
    `Source-Commit: <full sha>`, the source's HEAD read before and after the planner, the source
    being a satellite build's satellite (M2's `satellite_root(project_dir)`, a pre-record console
@@ -199,7 +200,9 @@ declares items other sections prescribe, and is mapped to no milestone.)
    during the plan of <stem>`; a directive outside its source, and a factory build whose root is
    not its own repository, get no trailer and no refusal; a non-zero
    plan exit returns its code at once, with no commit and no later directive; `run`'s `--build` is optional (`add_build_flag`, not required, NO `nargs`: a bare `--build` stays an argparse error), defaulting from
-   `load_session().get("project")` (ValueError if neither); the revision keeps §4.3's `` ValueError("no thread — run `deltactl plan` first or pass --thread") ``, NEVER a shorter message, and the project's error says `no project`. Add CLI subcommands `abort --build`
+   `load_session().get("project")` (ValueError if neither); each plan commit also records `Plan-Thread: <thread>`, the last its planner printed, in the same trailer
+   paragraph, and `run`'s thread is `--thread`, else `planned_thread(<root>/data/<name>)` (None with no `<build>/.git`),
+   else the session's as §4.3 says; the revision keeps §4.3's `ValueError(f"no thread recorded for {name} — plan it first or pass --thread")`, NEVER a shorter message, and the project's error says `no project`. Add CLI subcommands `abort --build`
    (→ `abort_to_main`, exit 0) and `finish --build` (→ `require_delta_branch(…, "finish")`, so finish NEVER
    merges a non-delta branch, `merge_to_main`, exit 0); a refusal is exit 2; both never
    prompt/bill; `abort` and `finish` each get `--framework-root` from the registry, as every leaf does, NEVER from a second `_add_framework_root` call. `init` calls `scaffold_commit` only when `data/<name>/.git` is a directory, after the
@@ -208,7 +211,7 @@ declares items other sections prescribe, and is mapped to no milestone.)
    Author `tests/gitrepo.py`, §7.1's test helper (`git`, `init_repo`, `commit_file`, `head`, `status`, `branch_of`, `log`, `snapshot`), imported ONLY as
    `from tests.gitrepo import …`, never `from gitrepo import …`.
    Tests (one test per case, every fixture by value, all on synthetic git repos / stubs):
-   *Carry:* §7.1 [Gitflow] 1–17; §4.5 (1)–(26); §4.5 [Scaffold commit tests] (1)–(9)
+   *Carry:* §7.1 [Gitflow] 1–18; §4.5 (1)–(29); §4.5 [Scaffold commit tests] (1)–(9)
    *Carry:* §7.1 [Workflows] 9; §7.1 [Session] 3
    `@produces: DeltaConsole/tests.gitrepo` `@produces: DeltaConsole/gitflow.helpers` `@produces: DeltaConsole/gitflow.lifecycle` `@produces: DeltaConsole/commands.core_workflow_git` `@produces: DeltaConsole/commands.core_abort_finish`
 
@@ -225,8 +228,8 @@ declares items other sections prescribe, and is mapped to no milestone.)
    root for a satellite build's scripts (below);
    tee each line (read as bytes, decoded with `errors="replace"`) to the terminal and to `.ai/reports/gate_runs/<script stem>_<stamp>.log`; append ONE
    row per run to `.ai/reports/gate_runs/RUNS.md` with its attempt number (rows already recorded for
-   that script + 1), outcome (`exit <rc>` or `interrupted`), its archive (`—` when `--no-archive` or nothing moved: NEVER a label naming no archive) and the script's sha256. `cmd_gate_run`'s `clock` defaults to a zero-argument callable returning the UTC now (`lambda: datetime.now(timezone.utc)`), NEVER a naive `datetime.now`: the stamp ends `Z` and the column reads `started (UTC)`. An interruption is recorded and stops
-   the sequence (return 130), and the summary prints `not run` for each script after it; a script
+   that script + 1), outcome (`exit <rc>` or `interrupted`), its archive (`—` when `--no-archive` or nothing moved: NEVER a label naming no archive), the script's sha256 and the mode (`operator` when `DELTA_GATE_OPERATOR` is `1`, else `—`; an older index gains the header, NEVER its rows). `operator_run_ended(build_dir, stem) -> datetime | None` is the END (start plus duration) of the newest `operator` run of `verify_<snake_case(stem)>.py`, whatever its outcome; an unparsable row is passed over, NEVER raised. `cmd_gate_run`'s `clock` defaults to a zero-argument callable returning the UTC now (`lambda: datetime.now(timezone.utc)`), NEVER a naive `datetime.now`: the stamp ends `Z` and the column reads `started (UTC)`. An interruption is recorded and stops
+   the sequence (return 130), and the summary prints `<script file name>: not run` for each script after it; a script
    that exits non-zero does NOT stop it, and the next script runs; otherwise 0 iff every script
    exited 0, else 1. M6's `cmd_gate_run` takes NO `layout` or `carried` keyword: M8 adds
    `layout=check_layout` and M9 `carried=check_carried`, each defaulting to the real check, NEVER
@@ -278,18 +281,20 @@ declares items other sections prescribe, and is mapped to no milestone.)
    whitespace: an empty mount source is a field.
    Every gate run's log and output begin with `[deltactl gate] calling-session variables stripped:
    <sorted names or none>`, names only. Do NOT remove a subject, `data/.gate-archive/`,
-   `data/threads.db`, the runtime container, or anything another build's container uses; do NOT
+   `data/threads.db` (`staged_inputs` skips it by name, whatever its bytes), the runtime container, or anything another build's container uses; do NOT
    force an image removal. A satellite build's gates (M2's `satellite_root` and `planned_stems`: `verify_<snake_case stem>.py`, its no-scripts line `no gate scripts (scripts/verify_<snake_case stem>.py) in <build>` in `gate status` and the same pattern in `gate run`'s refusal, NEVER `verify_sd*.py`, where `snake_case` splits camel
    case: `DeltaConsoleCore` → `scripts/verify_delta_console_core.py`, Do NOT merely lowercase;
    REQUIRED 38's fixture uses that camel-case stem by value; `DELTA_FRAMEWORK_ROOT` the
    framework root resolved (`str(framework_root.resolve())`: the script's cwd is the build) for a
    satellite script ONLY (`script.stem` set), a factory script keeping the build's root even
    through `cmd_gate_run`; a
-   five-check preflight running no docker or poetry, its `tools` probing all four `PREFLIGHT_TOOLS`,
+   five-check preflight running no docker or poetry, its `tools` probing all four `PREFLIGHT_TOOLS`, or
+   `HOST_DIRECT_TOOLS` (`claude`, `git`) when the build has no `docker-compose.yml`: for that build, unless a gate subject in `data/` or the archive
+   has a compose file (`uses_docker`), `gate run`'s archive and `gate cleanup` run NO docker command, while cleanup still removes stubs and staged inputs;
    its host venv needing
    executable `.venv/bin/python` and `pytest`).
    REQUIRED tests (one test per case, every fixture by value; names are not prescribed):
-   *Carry:* §4.6 1–45
+   *Carry:* §4.6 1–48
    `@produces: DeltaConsole/gate.discovery` `@produces: DeltaConsole/gate.subject_archive` `@produces: DeltaConsole/gate.run_record` `@produces: DeltaConsole/gate.preflight` `@produces: DeltaConsole/gate.cleanup` `@produces: DeltaConsole/commands.core_gate`
 
 7. **M7 - Framework Stack Reaping `reap` (Covers Contract §4.7).** Author `delta_console/reap.py`
@@ -380,5 +385,5 @@ declares items other sections prescribe, and is mapped to no milestone.)
    it.
    REQUIRED tests (one test per case, every fixture by value, on git repositories the test makes;
    names are not prescribed):
-   *Carry:* §4.9 1–24
+   *Carry:* §4.9 1–25
    `@produces: DeltaConsole/seed.seed` `@produces: DeltaConsole/seed.carried` `@produces: DeltaConsole/scope.check`

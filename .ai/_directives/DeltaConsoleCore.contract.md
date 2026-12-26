@@ -138,8 +138,8 @@ directive's command.
 operator can see what a command would act on before running it: `console` — the checkout this
 `deltactl` runs from (`Path(__file__).resolve().parent.parent`) with `(git <short sha>)` when it is a
 repo; `framework root` — resolved with `resolve_framework_root`'s precedence (`--framework-root`
-> `$DELTA_FRAMEWORK_ROOT`) and its source named, `<root>  (from $DELTA_FRAMEWORK_ROOT)` or `(from
---framework-root)`, but REPORTED, never exiting (`not set — …`, or
+> `$DELTA_FRAMEWORK_ROOT`) and its source named after it, `(from $DELTA_FRAMEWORK_ROOT)` or `(from
+--framework-root)` (the spacing before it is the builder's), but REPORTED, never exiting (`not set — …`, or
 `— NOT A DIRECTORY`); `target project` — the session's `project` and `thread` (what `run` falls back
 to without `--build`), flagged `— not under <framework root>/data/` when absent, followed by the
 cwd-relative session-file path, `  [session: .delta/session.json]` (the session is per-directory,
@@ -247,10 +247,11 @@ every `gate` subcommand and `reap`, so no command that resolves a root rejects t
 
 - **The subcommand flag, REQUIRED tests, by property:**
   (1) for each Core subcommand that takes the flag, parametrized by name over `init`, `plan`,
-      `run`, `follow`, `abort`, `finish`, every `gate` subcommand and `reap`, a top-level value
-      survives, a subcommand value wins over it, and neither leaves `None` (Promote's, Release's
-      and Cycle's subcommands take the same three cases, each directive
-      testing its own);
+      `run`, `follow`, `abort`, `finish`, every `gate` subcommand and `reap`, four cases, each by
+      value: a value given only before the subcommand survives; one given in both places, the
+      subcommand's wins; one given only after the subcommand is the value; and given nowhere,
+      `framework_root` is `None`, present and never a missing attribute (Promote's, Release's and
+      Cycle's subcommands take the same four cases, each directive testing its own);
   (2) walking every subparser at any depth, each leaf (a subparser with no subcommands of its own)
       declares the flag, and none declares it with a default other than SUPPRESS.
 
@@ -261,7 +262,8 @@ dict, never raises; an object's keys, unknown ones included, are returned over t
 defaults, `{"project": None, "thread": None, "directive": None, **stored}`, so a partial object
 still holds all three fields),
 `save_session(data: dict) -> None` (creates `.delta/` if absent), `update_session(**fields) ->
-dict` (merge + save + return). Session lets `run` reuse the `thread` a prior `plan` produced.
+dict` (merge + save + return). Session lets `run` leave out `--build` after a `plan` in the same
+directory; the thread it holds serves only the build it names (§4.3).
 `session.py` holds these three functions only; the role constants and helpers are
 DeltaConsoleCycle §4.2's (`roles.py`).
 
@@ -287,7 +289,9 @@ The single seam that shells into the factory. No factory Python is imported.
   "modules/orchestrator/scripts/check_carry.py"}`.
 - `class FrameworkUnavailable(RuntimeError)` — operator-facing; the CLI maps it to exit 3.
 - `SHELL_GUARD_VAR = "DELTA_SHELL_GUARD"`. `is_claude_session_var(name) -> bool` is True for
-  `CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_EFFORT` and every name starting `CLAUDE_CODE_`.
+  `CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_EFFORT` and every name starting `CLAUDE_CODE_`, except a name
+  in `CLAUDE_LOGIN_VARS: tuple[str, ...] = ("CLAUDE_CODE_OAUTH_TOKEN",)`: a login the user sets
+  (`claude setup-token`), not the calling session's, so every child keeps it, its value unchanged.
   `agent_env() -> dict` is `os.environ` without `SHELL_GUARD_VAR` and without every Claude Code
   session variable; any other variable, `CLAUDE_`-prefixed ones included, passes through.
 - `_framework_env() -> dict` starts from `agent_env()` and **pops `VIRTUAL_ENV` and `POETRY_ACTIVE`** so
@@ -505,13 +509,16 @@ dispatcher, and never resolve the root themselves. Streamed factory lines are ec
   directive, <flag>, name], collector)`, `<flag>` being `preflight_flag(root, "plan")` (§4.2). The collector echoes each line, and a line that
   starts with `Thread: ` gives the rest of the line as the thread, unvalidated: it calls
   `update_session(project=name, directive=directive, thread=<rest>)`, so a later such line
-  overwrites an earlier one. (`plan.py` prints exactly `Thread: <uuid>` on success.) `plan` needs no container.
+  overwrites an earlier one. §4.5's revision first locates the directive, and passes on what
+  `locate_directive` returns. §4.5 also records the thread with the build. (`plan.py` prints exactly `Thread: <uuid>` on success.) `plan` needs no container.
 - **`run --build <name> [--thread <uuid>] [--phase1-model <name>] [--phase1-model-map <path>]`**
   → `cmd_run(name: str | None, thread: str | None, framework_root: Path, phase1_model=None,
   phase1_model_map=None, model=None, effort=None, phase1_effort=None) -> int`, positional in that
   order through §4.5's revision: the thread is the `--thread` argument if given,
-  else `load_session()["thread"]`; if neither, raise `` ValueError("no thread — run `deltactl plan`
-  first or pass --thread") ``. Then `<flag> = preflight_flag(root, "foreman")`, BEFORE the runtime bring-up, so
+  else the one the build's own plan recorded (`planned_thread`, §4.5, from that revision on), else
+  `load_session()["thread"]` only when the session's `project` is this build; if none, raise
+  `ValueError(f"no thread recorded for {name} — plan it first or pass --thread")`. A session naming
+  another build, or none, lends no thread: the foreman would run this build on another's thread. Then `<flag> = preflight_flag(root, "foreman")`, BEFORE the runtime bring-up, so
   a broken factory fails before any `compose_up`. Then, because `run` is the only Core command that needs the
   container (the target's tests execute via `docker compose exec`), bring the runtime up on demand:
   `up_rc = await compose_up(root / "data" / name, echo)` (§4.2); if `up_rc != 0`, return it WITHOUT
@@ -789,24 +796,41 @@ runtime deps**. These commands are `$0`.
 `str`. Handler order: (0) `<flag> = preflight_flag(root, "plan")` (§4.2, §4.3), BEFORE the guard and the branch, so a
 broken factory leaves the target on `main` with no empty delta branch; (1)
 `ensure_on_main_clean(project_dir)` — refuse a dirty tree or non-`main` branch BEFORE any synthesis;
-(1a) refuse a directive its source's HEAD does not hold (below), still BEFORE the
+(1') locate every directive of the batch (below), refusing one whose front door does not exist;
+(1a) refuse a directive its source's HEAD does not hold (below), both still BEFORE the
 branch; (1b) on a seeded build, §4.9's scope check, built after this section, still BEFORE the
 branch, its record written right after (2); (1c) the factory's carry check on each directive, still
 BEFORE the branch (below); (2) `create_delta_branch(project_dir, project)` ONCE; (3) for EACH directive, shell the `plan` script
-with §4.3's argv, the directive as given (never resolved to an absolute path), and the §4.3 collector still capturing `Thread: <uuid>` into the session; a non-zero exit
+with §4.3's argv, the directive as located (below), and the §4.3 collector still capturing `Thread: <uuid>` into the session; a non-zero exit
 returns that code at once, with no `plan:` commit and no later directive; on exit 0 commit that
 plan onto the delta branch with `_git(project_dir, ["add", "-A"])` + `_git(project_dir, ["commit",
-"-m", f"plan: {Path(directive).stem}"])`, a directive with a source adding `"-m", f"Source-Commit:
-{sha}"` (below), either one exiting non-zero raising `RuntimeError(f"git <step> failed in
+"-m", f"plan: {Path(directive).stem}"])`, plus one more `-m` paragraph of trailers, one per line,
+when there is any: `Source-Commit: {sha}` for a directive with a source, then `Plan-Thread:
+{thread}` when the planner printed one (both below), either one exiting non-zero raising `RuntimeError(f"git <step> failed in
 <project_dir>: <reason>")`, `<step>` being `add -A` or `commit`. The whole span lands on the one branch. Finish by printing the
 milestone directory, then `print_next(root, <build>)` when `workflows.NEXT_REPORT` is set (§4.3),
 else the fixed next command, the line `Next: deltactl run --build <name>` (§4.3).
 
+**Locating a directive.** `locate_directive(framework_root, project_dir, directive) -> str`
+(`gitflow.py`) returns what every later step takes as the directive: the argv, the carry check, the
+source check, the session and the commit's stem. An absolute path is returned as given. On a factory
+build a relative one is too, its front door read against the framework root, the planner's cwd. On a
+satellite build (`satellite_root(project_dir)`, §4.2.1, is `<satellite>`):
+- a bare name, one path component not ending `.md` (`SD_01_Web`), is
+  `<satellite>/.ai/_directives/SD_01_Web.md`;
+- any other relative path is `<satellite>/<path>`.
+Each is returned as that absolute path, never looked up in the framework root or the console's cwd.
+A front door that is no file raises `FileNotFoundError` (exit 2), before the source check, the carry
+check and the branch, with nothing written to the build. The file is missing, so the message never
+says `commit it`. By value: `no directive file <path>: nothing planned (a relative --directive
+resolves against the framework root <root>)`, or on a satellite build `… (a relative --directive
+resolves against the satellite <satellite>, and a bare name against its .ai/_directives/)`.
+
 **The carry check.** At (1c), `cmd_plan` runs the factory's carry check once per directive that
 has a golden sidecar, in order: `run_script(root, "check_carry", ["--directive", directive],
-echo)`, the directive as given, each line the check prints streamed as it arrives. The sidecar is
-`Path(directive).with_suffix(".golden.md")`, the directive as given, resolved against the root
-when relative, as the planner reads it. A directive with no golden sidecar runs no check: `cmd_plan`
+echo)`, the directive as located, each line the check prints streamed as it arrives. The sidecar is
+`Path(directive).with_suffix(".golden.md")`, resolved against the root when relative, as the
+planner reads it. A directive with no golden sidecar runs no check: `cmd_plan`
 prints `[deltactl plan] carry check skipped for <stem>: no golden sidecar` and goes on, and the
 planner plans it as it plans any directive without a golden. The check resolves the golden's
 `*Carry:*` lines with the planning engine's own resolver (§9.1), so an unresolvable reference
@@ -815,17 +839,26 @@ returns that code at once, after `[deltactl plan] carry check failed for <stem> 
 made, no planner run`, with the target on `main` and no `delta/*` branch. An exit of 0 lets the
 plan go on, warnings included. The console parses none of the check's output.
 
+**The thread a plan ran on.** Each `plan: <stem>` commit records the last thread its planner
+printed (§4.3's collector) as the trailer `Plan-Thread: <thread>` (`PLAN_THREAD_TRAILER`), so the
+build names its own thread wherever the Operator stands. `planned_thread(project_dir: Path) -> str
+| None` (`gitflow.py`) reads the newest one: the first non-blank value of `git log
+--format=%(trailers:key=Plan-Thread,valueonly) HEAD`. It is `None` when the log exits non-zero,
+when no commit carries the trailer (a build planned before it), and when `<project_dir>/.git` does
+not exist, checked first: git would read an enclosing repository's log. A `plan:` hand-edit
+carries none and hides none. An `abort` leaves the plan's branch, and its thread with it.
+
 **The commit a plan was planned from.** The planner reads a directive from the working tree of
 the repository that holds it, its **source**, so each `plan: <stem>` commit records the source
-commit the planner read, as the trailer `Source-Commit: <full sha>`: the commit's second `-m`
+commit the planner read, as the trailer `Source-Commit: <full sha>`, in the commit's second `-m`
 paragraph, the subject unchanged. A satellite build's source (`satellite_root(project_dir)`, §4.2.1,
 is not `None`) is its satellite. A factory build's source is the framework root, when the root is
 its own git repository (`<root>/.git` exists).
 - `planned_source(framework_root, project_dir, directive) -> tuple[Path, list[str]] | None`: the
   source, and the directive's files `<stem>.md`, `<stem>.contract.md` and `<stem>.golden.md` in
-  the directive's folder, relative to the source. A relative directive is located against the
-  framework root, the planner's cwd, whatever the console's cwd; the argv still carries it as
-  given. `None` for a directive outside its source, and for a factory build whose root is not its
+  the directive's folder, relative to the source. It takes the directive as located: a relative
+  one, a factory build's, is read against the framework root, the planner's cwd, whatever the
+  console's cwd. `None` for a directive outside its source, and for a factory build whose root is not its
   own git repository: such a directive is planned with no check and no trailer.
 - `source_commit(source, files) -> str | None`: the source's `git rev-parse HEAD` when `git
   status --porcelain --untracked-files=all --ignored -- <files>` exits 0 and prints nothing, and
@@ -833,7 +866,8 @@ its own git repository (`<root>/.git` exists).
   else `None`. Only the directive's own files count, never the rest of the source's tree; a
   modified, staged, untracked, ignored or deleted one each makes it `None`, and so does a front
   door that neither the tree nor HEAD holds, which the porcelain alone does not show. An ignored
-  file is in no commit, as an untracked one is not. A sidecar that neither the tree nor HEAD holds
+  file is in no commit, as an untracked one is not. A front door in a submodule is one the porcelain
+  prints nothing for and HEAD does not hold. A sidecar that neither the tree nor HEAD holds
   is no sidecar, and makes nothing `None`.
 - **The refusal (1a).** Every directive of the batch with a source is checked before the branch is
   cut. One whose `source_commit` is `None` raises `RuntimeError` naming the directive, the source
@@ -851,8 +885,10 @@ its own git repository (`<root>/.git` exists).
 (`add_build_flag(run, help=…)`, not required, with no `nargs`: a bare `--build` with no value stays
 argparse's `expected one argument`, never a silent fall-back to the session); when omitted it
 resolves from `load_session().get("project")` (raise `ValueError` if the build is neither passed
-nor in the session). An empty `--build` or `--thread` counts as omitted and falls back to the
-session, as an empty `--framework-root` does (§4.1). The project resolves before the thread, so
+nor in the session). An empty `--build` or `--thread` counts as omitted and falls back as the
+omitted flag does, as an empty `--framework-root` does (§4.1). The thread resolves in §4.3's
+order: `--thread`, then `planned_thread(<root>/data/<name>)`, then the session's when the session
+names this build. The project resolves before the thread, so
 with neither one the error is `no project`. The foreman loop is otherwise unchanged — **no QA step** (QA is a future,
 separate command).
 
@@ -905,17 +941,18 @@ prescribed):
     empty stdout, `is_clean` is `False` and `ensure_on_main_clean` raises;
 (13) on a satellite build of two committed directives, with an uncommitted file elsewhere in the
     satellite, each `plan: <stem>` commit's `Source-Commit` trailer is the satellite's HEAD, its
-    subject unchanged, and the planner's argv carries each directive as given;
+    subject unchanged, and the planner's argv carries each absolute directive as given;
 (14) a satellite build planned from a directive outside its satellite, a factory build whose
     framework root is not its own git repository, and a factory build planned from a directive
     outside the framework root are not refused and commit with no trailer;
-(15) a relative directive is located against the framework root, with the console's cwd elsewhere,
+(15) a factory build's relative directive is located against the framework root, with the console's cwd elsewhere,
     and its commit carries the trailer;
 (16) a modified front door, a staged contract, an untracked golden or a deleted golden of the
     batch's second directive raises naming that file, with no planner run and the build on `main`,
-    clean, with no `delta/*` branch; so does a second directive whose front door exists neither in
-    the source's tree nor in its HEAD, its message naming `HEAD holds no <front door>` and ending
-    `commit it before planning`, while a directive whose golden exists in neither is planned;
+    clean, with no `delta/*` branch; so does a second directive whose front door is in a submodule of
+    the source, its message naming `HEAD holds no <front door>`, and one whose source is a directory
+    that is no repository, its message naming `git found no commit there`, each ending `commit it
+    before planning`, while a directive whose golden exists in neither tree nor HEAD is planned;
 (17) a satellite that gets a new commit, or an uncommitted edit to the planning directive's
     contract, while the first of two directives plans: that plan is committed with no trailer and
     the printed line names its stem, and the second directive's commit carries the satellite's HEAD
@@ -948,6 +985,21 @@ prescribed):
     "d.golden.md"])`: a `.git` that exists, file or directory, makes the root the source.
 (26) `source_commit(<a directory that is no git repository>, ["d.md"])`, where `git status`
     exits non-zero with nothing on stdout, is `None`, never `""`.
+(27) a satellite build planned from a bare name, `SD_01_Web`, and from the relative
+    `.ai/_directives/SD_01_Web.md`, each its own case, beside a second bare or absolute directive,
+    with a decoy of each spelling in the framework root and in the cwd: `check_carry` and the
+    planner each receive `<satellite>/.ai/_directives/SD_01_Web.md`, no `carry check skipped` line
+    prints, and the commit is `plan: SD_01_Web` with the satellite's HEAD as `Source-Commit`;
+(28) on a satellite build, a batch whose second directive is `SD_09_None`, `SD_09_None.md`, `docs/x.md`
+    or a directory (`.ai/_directives`), each its own case, raises `FileNotFoundError` with the
+    message above by value, `<path>` being `<satellite>/.ai/_directives/SD_09_None.md` for the bare
+    name and `<satellite>/<as given>` for the others; no script runs, and the build is on `main`,
+    clean, with no `delta/*` branch; a missing absolute path is refused the same way;
+(29) on a factory build, with the framework root its own repository and with it none, each its own
+    case, `deltactl plan --directive SD_01_Core --build b1`, where no such file exists, exits `2` with
+    exactly `error: no directive file <root>/SD_01_Core: nothing planned (a relative --directive
+    resolves against the framework root <root>)`, no `carry check` line, no script run, and the
+    build on `main`, clean, with no `delta/*` branch.
 
 `@produces: DeltaConsole/gitflow.helpers`
 `@produces: DeltaConsole/gitflow.lifecycle`
@@ -965,7 +1017,8 @@ gate step itself.
   `ARCHIVE_DIR = ".gate-archive"`.
 - `@dataclass(frozen=True) GateScript(path, num, suffix)` with `sd_id` →
   `f"SD{num:02d}{suffix}"` (the stem's case: `SD03a`, as the IE persona defines `{SD_ID}`) and
-  `report_name` → `f"GATE_{sd_id}_OPERATOR_PASS.md"` (the IE's report filename).
+  `report_name` → `f"GATE_{sd_id}_OPERATOR_PASS.md"` (the IE's report filename), read at
+  `<build>/.ai/reports/<report_name>`, the build's own reports beside `gate_runs/`.
 - `discover_gate_scripts(build_dir) -> list[GateScript]`: the files in `<build>/scripts/` matching
   `GATE_SCRIPT_RE`, sorted by `(num, suffix)`; `verify.py` and the template never match.
 - `select_gate_scripts(scripts, directives)`: all when `directives` is empty or None; otherwise each
@@ -1026,14 +1079,22 @@ gate step itself.
   `archive_subjects(build, f"{stamp}_{script stem}")` unless `archive` is False; the log
   `RUNS_DIR/<script stem>_<stamp>.log`; the sha256 of the script's bytes, read before the run; the run; then ONE row appended to
   `RUNS.md` (created with its header on first use): `` | <started UTC> | `<script>` | <attempt> | exit <rc>
-  or interrupted | <seconds>s | `<log>` | `<archive>` or — | `<sha256>` | ``, the archive cell `—`
+  or interrupted | <seconds>s | `<log>` | `<archive>` or — | `<sha256>` | operator or — | ``, the
+  last cell the run's mode, `operator` when `DELTA_GATE_OPERATOR` (`OPERATOR_RUN_VAR`) is exactly
+  `1` in the console's environment, the archive cell `—`
   when `archive` is False or nothing moved (`archive_subjects` returned None, no archive made), so it
   never names an archive that does not exist. An index whose column header
-  lacks `script sha256` has that header line and its separator replaced; its rows are never rewritten. An interrupted run is recorded and no later script
-  starts. Prints a summary (each script's attempt, outcome and duration; `not run` for the rest)
+  lacks `script sha256` or `mode` (`_LATER_COLUMNS`, in that order) has that header line and its
+  separator replaced; its rows are never rewritten. An interrupted run is recorded and no later script
+  starts. Prints a summary (each script's attempt, outcome and duration; `<script file name>: not
+  run` for the rest)
   and returns 0 when every script exited 0, 130 after an interruption, else 1. Before its first
   script, `cmd_gate_run` runs §4.8's layout check, then §4.9's carried check; each step, its lines
   and its refusal are its own section's, built after this section.
+- `operator_run_ended(build_dir, stem) -> datetime | None`: when the newest `operator` run of
+  `verify_<snake_case(stem)>.py` in `RUNS.md` ended (its start plus its duration, UTC), whatever its
+  outcome, an interrupted one included; None with none. A row with no mode cell, or whose start or
+  duration does not parse, is no such run and never raises.
 - `cmd_gate_status(framework_root, project, *, out=None) -> int`: one line per discovered script:
   its `sd_id`, the runs `RUNS.md` records, the last row's started/script/attempt/outcome (or
   `never run`), and `report: yes` or `report: MISSING` for `.ai/reports/<report_name>`; a build with no gate script prints `no gate scripts (scripts/verify_sd*.py) in <build>` instead of nothing. Returns 0.
@@ -1057,7 +1118,8 @@ gate step itself.
     `HOST_PROJECT_ROOT` as anything but the build's root, an empty value included; `environ`
     defaults to `os.environ`.
   - `tools` STOPs naming each of `PREFLIGHT_TOOLS = ("claude", "poetry",
-    "git", "docker")` that `which` does not find.
+    "git", "docker")` that `which` does not find, in that order (a host-direct satellite build's
+    list is shorter, below); a PASS's detail is the list probed, joined `, `.
   - `host venv` runs `poetry env info -p` through `run` with `cwd=build_dir`
     and `env=_framework_env()`. A non-zero exit, empty output, a path that is not a directory, or
     `FileNotFoundError`/`TimeoutExpired` is a FAIL with remedy `poetry install (from the build root)`.
@@ -1117,7 +1179,8 @@ gate step itself.
     own subject containers, sorted: `network`, each network the argv `["docker", "network", "ls",
     "--filter", f"label=com.docker.compose.project={p}", "--format", "{{.Name}}"]` lists (an argv,
     so no shell quotes reach `docker`), by `docker network rm`; then `image`, `<p>-delta`
-    when `docker image ls -q` lists it, by `docker image rm`. A network or image is planned only
+    when the argv `["docker", "image", "ls", "-q", f"{p}-delta"]` prints any line (docker prints
+    image IDs there, never names), by `docker image rm`. A network or image is planned only
     when every container that uses it, in any state (`docker ps -a --filter network=<n> --format
     {{.Names}}` / `docker ps -a --filter ancestor=<image> --format {{.Names}}`, each an argv), is
     one of the own subject containers. Every `docker` listing the plan runs goes through
@@ -1126,8 +1189,9 @@ gate step itself.
     `RuntimeError` naming the listing (§4.7's `reap` reuses it).
   - `stub`: each `gate-stub*` entry in `tmp_root`, sorted.
   - `staged input`: each of `staged_inputs(build_dir, run)`, the top-level files of `<build>/data/`
-    that are non-empty, not themselves listed by `git -C <build> ls-files -z`, and byte-identical to
-    a file it lists, under any name. A non-zero `ls-files` exit raises `RuntimeError`.
+    other than `threads.db`, which it skips by name whatever its bytes, that are non-empty, not
+    themselves listed by `git -C <build> ls-files -z`, and byte-identical to a file it lists, under
+    any name. A non-zero `ls-files` exit raises `RuntimeError`.
 
   Cleanup lists with `docker_container_mounts(run)` and plans with `plan_cleanup` before it prints
   anything. A failed listing propagates: a `RuntimeError` from `docker_container_mounts` (before the plan or
@@ -1198,10 +1262,26 @@ no-scripts messages name `scripts/verify_<snake_case stem>.py`, never the factor
 the same pattern. `gate preflight` runs five
 checks, `.env`, `shell`, `tools`, `host venv` and `stubs`, and no docker or poetry command (no
 runtime container, no gate subjects of its own). Its `.env`, `shell`, `tools` and `stubs` are
-this section's own checks, `tools` probing every `PREFLIGHT_TOOLS` name; its `host venv` is `check_build_venv`,
+this section's own checks, `tools` probing every `PREFLIGHT_TOOLS` name, or `HOST_DIRECT_TOOLS`
+alone on a host-direct one (below); its `host venv` is `check_build_venv`,
 `.venv/bin/python` and `.venv/bin/pytest` in the build, each a file the user can execute
 (`os.access(…, os.X_OK)`), else a FAIL with remedy `python3 -m venv
 .venv && .venv/bin/pip install -e '.[dev]' (from the build root)`.
+
+**A host-direct satellite build needs no Docker.** `host_direct_satellite(build_dir) -> bool` is
+True for a satellite build with no `docker-compose.yml` (§4.2's `host_direct`): it runs in its own
+`.venv/` and starts no container, so its host may have neither Docker nor Poetry. Its preflight's
+`tools` probes `HOST_DIRECT_TOOLS = ("claude", "git")`. `uses_docker(build_dir) -> bool` is False for
+such a build, unless a directory of `data/`, or of a `data/.gate-archive/<run>/`, holds a
+`docker-compose.yml`: a gate that made a compose subject used Docker, and cleanup must look for it.
+Where it is False:
+- `gate run` archives without reading the running containers (`docker ps`), `running` never called;
+- `gate cleanup` runs no `docker` command. It prints `no docker-compose.yml: a host-direct build, no
+  docker command run` right after its heading, removes the stubs and staged inputs as any cleanup
+  does, and its record reads `subject containers remaining: not listed (a host-direct build)`,
+  never `none`.
+A satellite build with a `docker-compose.yml`, and a factory build with or without one, change
+nothing: a factory build is scaffolded with a compose file, so one without it is broken.
 
 REQUIRED tests, each specified by the property it asserts (names are not prescribed):
 1. Discovery orders `sd01, sd02, sd03a, sd03b, sd10` and ignores `verify.py`, `verify_template.py`
@@ -1224,7 +1304,7 @@ REQUIRED tests, each specified by the property it asserts (names are not prescri
    own path, not its target; `~/venv/bin/python` has `~` expanded; a bare `python3.12` is kept.
 5. Two scripts where the first creates `data/dummy-target` and the second reports whether it exists:
    the second sees it absent (archived between runs); `RUNS.md` holds two rows with attempt 1 and
-   `exit 0` / `exit 1`, each ending with its script's sha256; a later run of the first, edited between
+   `exit 0` / `exit 1`, each ending with its script's sha256 and mode; a later run of the first, edited between
    runs, is attempt 2 in its row with the edited bytes' sha256. Two runs of one script under a
    clock fixed at one second, each with a subject in `data/`, keep two logs and two archives, the
    second's stamp `<stamp>-2`, and each `RUNS.md` row names its own log; a stamp whose archive
@@ -1234,8 +1314,8 @@ REQUIRED tests, each specified by the property it asserts (names are not prescri
    run with archiving on whose `data/` holds no subject directory (no archive made).
 8. `gate status` shows runs, the last outcome and `report: MISSING` for an absent report, `never run` for a script `RUNS.md` has no row for, and says so when the build has no gate script.
 9. `main(["gate", "status", ...])` on a missing build exits 2 naming it.
-10. An index written before the sha256 column gains the column header, keeps its rows byte-identical,
-   and counts them for the next attempt.
+10. An index written before the sha256 column, and one written before the mode column, each gains the
+   column headers it lacks, keeps its rows byte-identical, and counts them for the next attempt.
 11. Preflight, with a fake `run` answering by argv: a ready build (a `.env` with both keys, a running
    `<project>-delta-1` mounting its `modules/`, a venv directory, free networks, no stubs) prints
    nine PASS lines and returns 0, and no probe network remains.
@@ -1252,7 +1332,10 @@ REQUIRED tests, each specified by the property it asserts (names are not prescri
    `docker` command runs; without `docker`, a stale `gate-stub*` still FAILs `stubs`.
 15. `host venv` runs `poetry env info -p` in the build without `VIRTUAL_ENV` and with stdin `DEVNULL`;
    a path that does not exist, a non-zero exit, and a `run` that raises `FileNotFoundError` (no
-   `poetry` on the host) each FAIL with the `poetry install` remedy, never an `error:` line.
+   `poetry` on the host) each FAIL with the `poetry install` remedy, never an `error:` line. So
+   does each of these, its own case: a `run` that raises `TimeoutExpired`; an exit of 0 with only a
+   newline on stdout, never read as the directory `.`; and a non-zero exit whose stdout names a
+   directory that exists.
 16. `runtime` passes only for a running `<project>-delta-1` mounting the build's `modules/`; an absent
    container, an exited one and one mounting another tree each FAIL.
 17. Subjects are classified by mount source: this build's subject is a FAIL naming it, with the
@@ -1283,7 +1366,8 @@ REQUIRED tests, each specified by the property it asserts (names are not prescri
    from an own container's label is.
 25. Stub entries are planned, sorted; of the top-level `data/` files, one byte-identical to a tracked
    file under another name is planned; an edited copy, `threads.db`, an empty file and a file git
-   tracks itself are not.
+   tracks itself are not. The `threads.db` is byte-identical to a tracked `fixtures/threads.db`, so
+   only its name keeps it out of the plan.
 26. A dry run prints `[would remove]` lines, returns 0, runs no `rm`, `network rm` or `image rm`, and
    leaves every stub and staged input in place.
 27. A run removes in plan order (container, then each project's network and image), returns 0 and
@@ -1358,8 +1442,9 @@ REQUIRED tests, each specified by the property it asserts (names are not prescri
     `<satellite>/.ai/reports/GATE_<stem>_<build>.md` exists.
 40. A satellite build's preflight fails its host venv without `.venv/bin/python` and `pytest`, with
     the quoted `'.[dev]'` remedy, and while they are present but not executable; passes with them
-    executable, and runs no docker or poetry command. Its `tools` check STOPs naming `docker` when
-    only `docker` is absent.
+    executable, and runs no docker or poetry command. With `docker` and `poetry` absent its `tools`
+    check still passes, by value `[PASS] tools claude, git`, and STOPs naming `git` when that is
+    absent; once the build holds a `docker-compose.yml`, it STOPs `not on PATH: poetry, docker`.
 41. The run lock, each a case of its own: (a) a lock holding a live pid makes `cmd_gate_run` raise
     `RuntimeError` naming the pid, with no script run, no directory under `data/` archived, no
     `RUNS.md` and the lock unchanged; (b) through `main`, exit 2 naming it; (c) a lock holding a dead
@@ -1372,12 +1457,15 @@ REQUIRED tests, each specified by the property it asserts (names are not prescri
     §4.9 REQUIRED 17 (M9), never here, since this milestone's `cmd_gate_run` has neither keyword.
 42. A failing script does not stop the run: of two scripts, the first exiting 1, the second still
     runs, `RUNS.md` gets both rows and the run returns 1; the first interrupted, the second does not
-    start, the summary prints `<script>: not run` for it and the run returns 130.
+    start, the summary prints `<script>: not run` for it, `<script>` the script's file name
+    (`verify_sd02_b.py: not run`), as in `RUNS.md` and the interrupted line, never its stem, and the
+    run returns 130.
 43. The child's argv is `[python, <script path relative to build_dir>]` with `cwd=build_dir`: a
     script at `<build>/scripts/verify_sd01_x.py` runs as `scripts/verify_sd01_x.py`, never as its
     absolute path.
 44. With `CLAUDECODE` and `CLAUDE_PID` in the environment, the first line, to `out` and to the log,
-    is exactly `[deltactl gate] calling-session variables stripped: CLAUDECODE, CLAUDE_PID`.
+    is exactly `[deltactl gate] calling-session variables stripped: CLAUDECODE, CLAUDE_PID`, and
+    still exactly that with `CLAUDE_CODE_OAUTH_TOKEN` set, whose value the script receives.
 45. The printed commands and headings, each by value, for build `b1`, each lettered item a case of
     its own:
     (a) `cmd_gate_run` prints the heading `=== deltactl gate run: b1`;
@@ -1392,6 +1480,20 @@ REQUIRED tests, each specified by the property it asserts (names are not prescri
         `the operator cleans them up from their own build (deltactl gate cleanup --build <that build>)`;
     (h) the networks check's remedy, when too few probe networks are created, is
         `the operator runs deltactl reap, then deltactl reap --yes`.
+46. A host-direct satellite build, each lettered item a case of its own: (a) with a `run` that
+    refuses every argv but `git`'s, a stale `gate-stub*` and a staged input, a dry run's second line
+    is the host-direct line by value, and a cleanup returns 0 having removed both, its record
+    holding `- subject containers remaining: not listed (a host-direct build)`; (b) with a
+    `docker-compose.yml` in `data/subj/`, and in `data/.gate-archive/run1/subj/`, each alone,
+    cleanup lists the containers: a failing `docker ps -aq` raises `RuntimeError` with the stub left
+    in place; (c) `cmd_gate_run` whose `running` raises archives `data/gate-x` and returns 0, and,
+    once `data/subj/` holds a compose file, propagates the error with `data/subj/` in place.
+47. A run's row ends `| operator |` with `DELTA_GATE_OPERATOR=1`, and `| — |` with it `0`, empty or
+    unset, each its own case.
+48. `operator_run_ended` for `SD_01_WebUi`: None with no index, and None with an index holding only a
+    later `—` run, a row with no mode cell, another script's `operator` run
+    (`verify_sd_01_web.py`), and `operator` rows whose duration is `soon`, `inf` or `nan` or whose start does not
+    parse; with an `interrupted` `operator` run of 90.5 s and an older one listed after it, the newest one's start plus 90.5 s.
 
 `@produces: DeltaConsole/gate.discovery`
 `@produces: DeltaConsole/gate.subject_archive`
@@ -1416,7 +1518,9 @@ lists them and, with `--yes`, removes those of finished trees. It never deletes 
   never re-sorted); `containers` are the sorted names; `running` is True when any is `running`;
   `networks` are the sorted names the argv `["docker", "network", "ls", "--filter",
   f"label=com.docker.compose.project={p}", "--format", "{{.Name}}"]` lists (an argv, so no shell
-  quotes reach `docker`); `image` is `<p>-delta` when `docker image ls -q` lists it, else None.
+  quotes reach `docker`); `image` is `<p>-delta` when the argv `["docker", "image", "ls", "-q",
+  f"{p}-delta"]` prints any line, else None: docker prints image IDs there, never names, so the name
+  is the argument, never looked for in the output.
   Every `docker` listing `reap` runs, these two and the closing network count included, goes
   through §4.6's `_docker_lines` (`stdin=DEVNULL`, `timeout=30`), and one exiting non-zero raises
   `RuntimeError` naming it.
@@ -1448,7 +1552,8 @@ REQUIRED tests, each specified by the property it asserts (names are not prescri
 daemon:
 1. Stacks group by project with their root, containers, networks and image; a gate subject, a
    container without a `/app/modules` mount and one without a compose project are in no stack; an
-   absent image is None; a stack whose containers mount different trees takes its root from the
+   absent image is None, the fake daemon answering `image ls -q <name>` as docker does, with an
+   image's ID and never its name; a stack whose containers mount different trees takes its root from the
    container the daemon lists first, whose name does not sort first. A daemon with no container
    gives `[]`.
 2. The current root's stack, a build of it, and a stack with a running container are kept with
@@ -1518,7 +1623,9 @@ directive's module, and it changes nothing: it reads files and runs `git`.
   component, with a trailing `/`, of every owned path holding a `/` (`delta_console/`, `tests/`).
 - `read_layout(contracts: dict[str, str]) -> Layout` takes stem → contract text and reads each in
   sorted stem order. A path that two stems own, or a path under a directory another stem owns, raises
-  `ValueError(f"{path} is owned by both {first} and {second}")`, `first` the stem read first. A
+  `ValueError(f"{path} is owned by both {first} and {second}")`, `first` the stem read first and
+  `path` the contested file, never the directory: in either order of the two stems, a file
+  `a/b.py` under another stem's `a/` is named as `a/b.py`. A
   contract with no §8.1 owns nothing, and its §8.2, when it has one, is still read.
 
 **The checks.** Both take the build's tracked files, `tracked_files(tree) -> list[str]`: `git ls-files
@@ -1621,7 +1728,8 @@ module that reaches no tracked file as a violation.
    `x = 1`, and a line `from .a import f`, each raise the message with its line number.
 4. `read_layout` raises naming the path and both stems for one path in two contracts, and for a
    file under a directory another contract owns; a contract with no §8.1 owns nothing and its §8.2
-   is still read.
+   is still read. With `X` owning `delta_console/x.py` and `Y` owning `delta_console/`, and again
+   with the two swapped, the message is exactly `delta_console/x.py is owned by both X and Y`.
 5. Coverage, on a git repository the test makes: a tracked `delta_console/x.py` no contract owns is
    reported; the same file untracked is not; a tracked `README.md` is not; a file under an owned
    directory path is owned. The violations are sorted by path, never in the order given: over
@@ -1650,7 +1758,8 @@ module that reaches no tracked file as a violation.
    read, and the result's `source` names `<s>`'s first twelve characters; with no such commit it
    reads the working tree and says so. `plan_source_commit` on a directory outside any repository
    raises `RuntimeError` naming git's stderr (`not a git repository`). A reader's error reaches
-   `check_layout`'s caller: `read_contracts(<repo>, <forty zeros>)` raises `RuntimeError`, and
+   `check_layout`'s caller: `read_contracts(<repo>, <forty zeros>)` raises `RuntimeError`, so does
+   `check_layout` on a satellite build whose plan commit records that `Source-Commit`, and
    `check_layout` over contracts `X` owning `delta_console/x.py` and `Y` owning `delta_console/`
    raises the `ValueError` naming `is owned by both X and Y`, never an empty layout.
 10. Through `cmd_gate_run` with an injected `layout`: one violation prints the violation line and
@@ -1958,8 +2067,8 @@ do NOT edit any other part of `cmd_init`, `cmd_plan` or `cmd_gate_run`.
     unchanged since `<p>`, lists that stem in `changed`: the golden now is read from the working
     tree, never at `<p>`.
 19. In `plan`, §4.3's refusal (1a) comes before the scope check: with a `scope` that would refuse
-    and a batch holding a directive its source's HEAD does not hold, `cmd_plan` raises (1a)'s
-    `RuntimeError` (`HEAD holds no <path>`, ending `commit it before planning`), `scope` is never
+    and a batch holding an uncommitted directive, `cmd_plan` raises (1a)'s
+    `RuntimeError` (its porcelain line `?? <path>`, ending `commit it before planning`), `scope` is never
     called, and the build stays on `main` with no delta branch and no planner run.
 20. `gates_rerun` counts a `§7.2` present at one end only, by value: with no `Plan-Source`
     reachable, a checkout whose contracts A–D each hold a §7.2 gives `gates_rerun == ["A", "B",
@@ -1980,6 +2089,9 @@ do NOT edit any other part of `cmd_init`, `cmd_plan` or `cmd_gate_run`.
     continuation line `` `   2. indented (Covers Contract §4.4)` ``, and a fenced block after the
     bullets holding `3. **M3 - Fenced (Covers Contract §4.5).**` and `**Global sections:** §4.3`,
     `routed_text` is unchanged when §4.3, §4.4 or §4.5 changes, and changes when §4.2 does.
+25. A contract the source holds now and not at `<p>` is changed: on the checkout of 8, with a fifth
+    contract E written after `<p>` and a build seeded for `E`, `scope_check` gives `changed` and
+    `minimal` `["E"]` and `consumers` `[]`.
 
 `@produces: DeltaConsole/seed.seed`
 `@produces: DeltaConsole/seed.carried`
@@ -2024,7 +2136,8 @@ file; it is never resolved through a symlink (a venv's interpreter finds its ven
 link), and a bare name stays a `PATH` lookup. Each directive's section states its own arguments.
 A path the console forwards to a factory script (`plan --directive`, §4.3; `run
 --phase1-model-map`, §4.3, read by the Foreman with the root as its cwd) is passed as given;
-`plan` locates a satellite directive against the root (§4.5) but forwards it unchanged.
+`plan --directive` is passed as §4.5's `locate_directive` returns it, a relative one unchanged on a
+factory build and absolute on a satellite build.
 
 ## 6. Anti-Patterns (binary proscriptions)
 
@@ -2089,7 +2202,10 @@ A path the console forwards to a factory script (`plan --directive`, §4.3; `run
   2. In a fresh repository a test's commit succeeds and `git config --get` finds neither
      `commit.gpgsign` nor `core.hooksPath`, while the shell running the suite points
      `GIT_CONFIG_GLOBAL` at a decoy holding `commit.gpgsign = true` and a `core.hooksPath` that
-     does not exist.
+     does not exist, and `GIT_CONFIG_SYSTEM` at one holding `decoy.system = seen`, which `git config
+     --get decoy.system` does not find; and that shell setting no `GIT_CONFIG_NOSYSTEM` and no identity
+     variable, a commit passing `-c user.name=t -c user.email=t@example.com` reads `t
+     <t@example.com>` as author and as committer.
 - **The test helper `tests/gitrepo.py`** (authored with §4.5's tests, M5) makes real repositories
   under `tmp_path` for any directive's tests: `git(cwd: Path, *args: str, check: bool = True) ->
   subprocess.CompletedProcess` (`["git", *args]`, `cwd`, captured text, `timeout=10`; with `check`, a
@@ -2119,7 +2235,9 @@ A path the console forwards to a factory script (`plan --directive`, §4.3; `run
      repository's `pyproject.toml`, read with `tomllib`, has `[project] name = "deltactl"` and
      `[project.scripts]` equal to `{"deltactl": "delta_console.cli:main"}`, with no `delta` key;
      and `build_parser()[0].description` is `deltactl: the operator console for Directive Loop.`,
-     which `main(["--help"])` prints.
+     which `main(["--help"])` prints; with every command discovered, the `--framework-root`
+     option of the top-level parser and of every leaf has the help `the Directive Loop root
+     (default: $DELTA_FRAMEWORK_ROOT)`, by value.
   7. A bare `deltactl` is argparse's usage error (`subparsers(dest="command", required=True)`):
      `main([])` exits `2` at parsing, and its stderr says `command` is required.
 - **Session (§4.1):**
@@ -2133,7 +2251,7 @@ A path the console forwards to a factory script (`plan --directive`, §4.3; `run
 - **Framework (§4.2):**
   1. `_framework_env()` drops `VIRTUAL_ENV`/`POETRY_ACTIVE`, `DELTA_SHELL_GUARD` and each Claude
      Code session variable (`CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_EFFORT`, `CLAUDE_CODE_*` names),
-     and keeps `CLAUDE_API_KEY` and `CLAUDE_CONFIG_DIR`.
+     and keeps `CLAUDE_API_KEY`, `CLAUDE_CONFIG_DIR` and `CLAUDE_CODE_OAUTH_TOKEN`.
   2. **With an ambient `DELTA_FRAMEWORK_ROOT=<decoy>`, the child of `preflight` and of
      `run_script` each carries `DELTA_FRAMEWORK_ROOT` = the resolved root passed to it**
      (REQUIRED, one case per call).
@@ -2159,8 +2277,12 @@ A path the console forwards to a factory script (`plan --directive`, §4.3; `run
   11. `script_build_flag` with neither row raises `FrameworkUnavailable` naming the script and
      `neither --build nor --project`.
   12. **`preflight_flag` runs `--help` once** and returns the flag its stdout declares, for an
-     old and for a new help (REQUIRED). With no `poetry` on `PATH`, `preflight_flag` raises
-     `FrameworkUnavailable` naming `poetry not found on PATH`.
+     old and for a new help (REQUIRED). Each arm of `_probe` reaches `preflight_flag`, each its own
+     case: with no `poetry` on `PATH`, `preflight_flag` raises `FrameworkUnavailable` naming
+     `poetry not found on PATH`; with a child exiting 1, stderr `boom` and a stdout that declares
+     `--build`, it raises `FrameworkUnavailable` naming `boom` and `poetry install`, never returning
+     the flag; with a run that times out, it raises exactly ``framework environment unresponsive —
+     try `poetry install` ``.
   13. A real child (`sys.executable`) writing the bytes `e\xff\n` to its stderr reaches
      `on_line` through `_stream` as exactly one line, `e\ufffd`: stderr is merged into the stream,
      and a byte that is not UTF-8 is U+FFFD, never dropped (REQUIRED).
@@ -2169,6 +2291,15 @@ A path the console forwards to a factory script (`plan --directive`, §4.3; `run
      <root>/modules/orchestrator/scripts/foreman.py`; `preflight` whose run raises
      `subprocess.TimeoutExpired` raises one whose text is exactly ``framework environment
      unresponsive — try `poetry install` ``. Neither says `factory`.
+  15. **The user's Claude login reaches every child (REQUIRED):** with `DELTA_SHELL_GUARD`,
+     `CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_EFFORT`, three other `CLAUDE_CODE_*` names,
+     `CLAUDE_API_KEY`, `CLAUDE_CONFIG_DIR` and `CLAUDE_CODE_OAUTH_TOKEN` exported, `agent_env()`,
+     `_framework_env()` and `_factory_env(root)`, each its own case, hold none of the first seven
+     and the last three with their values. The exception is the exact name:
+     `is_claude_session_var("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR")` is True.
+  16. **`_stream` splits on `\n` alone (REQUIRED):** a real child writing the bytes
+     `10%\r90%\r\nend\r` reaches `on_line` as exactly two lines, `10%\r90%\r` and `end\r`: every
+     `\r` is kept, and none ends a line.
 - **The installers (§4.2), REQUIRED cases, one test each:**
   1. (H1) `host_install` spawns `poetry install --no-interaction` with `cwd=target_dir`,
      `stdin=DEVNULL` and an environment holding neither `VIRTUAL_ENV`, `POETRY_ACTIVE` nor a
@@ -2194,7 +2325,8 @@ A path the console forwards to a factory script (`plan --directive`, §4.3; `run
      session's thread unset.
   4. `run` calls `preflight` BEFORE `compose_up(<root>/data/<name>, …)` (that argument asserted)
      and `compose_up` BEFORE foreman (assert ordering via one spy) and, when `compose_up` returns non-zero, returns that
-     code WITHOUT invoking foreman; `run` with no thread and empty session raises `ValueError`.
+     code WITHOUT invoking foreman; `run` with no thread and empty session raises `ValueError`; a
+     session naming this build lends its thread, and `--thread` beats it.
   5. **Phase-1 routing passthrough:** with `phase1_model` set, the foreman argv contains
      `--phase1-model <value>`; with `phase1_model_map` set, it contains
      `--phase1-model-map <path>`; with BOTH set, both flag/value pairs are present; with NEITHER
@@ -2221,19 +2353,24 @@ A path the console forwards to a factory script (`plan --directive`, §4.3; `run
      and without `Next: deltactl plan`; `run` starts the foreman and never calls `compose_up`.
   9. **The session default (§4.5):** with an empty session and neither a project nor a thread,
      `run`'s error names the project (`no project`); an empty project and an empty thread each
-     resolve from the session.
+     resolve from a session naming the build.
   10. **The build flag (§4.2):** `plan` passes `["--directive", d, <flag>, name]` and `run`
      passes `["--thread", t, <flag>, name, …]` with the flag `preflight_flag` returned, for
      `--build` and for `--project`, from one probe each (REQUIRED).
   11. **One directive at least (§4.3):** a `--directive` given no value,
      `parse_arguments(["plan", "--directive", "--build", "b1"])`, exits `2` at parsing, naming
-     `--directive`.
+     `--directive`; so does `parse_arguments(["plan", "--build", "b1"])`, with no `--directive`
+     at all.
   12. **The no-thread message, by value:** `deltactl run --build <b>` with an empty session and no
      `--thread` exits `2` and writes exactly this line to stderr:
-     ``error: no thread — run `deltactl plan` first or pass --thread``
+     `error: no thread recorded for <b> — plan it first or pass --thread`
   13. **The framework root is no source:** `--source` naming the framework root, and a symlink
      to it, is each refused with `<root, resolved> is the framework root: a framework build takes
      no --source; omit it`, with neither `preflight` nor the script called.
+  14. **Another build's thread is never used:** `cmd_run("b1", None, root)` over a session
+     `{"project": "other", "thread": "someone-elses"}`, and over one with the thread and no
+     project, each raises `ValueError` whose text is exactly `no thread recorded for b1 — plan it
+     first or pass --thread`, with no boundary called (REQUIRED).
 - **Follow (§4.4):** on synthetic lifecycle + CLI-events lines, every CLI-events fixture keyed
   `type` and `tool_name`, as the factory's hook writes them, and every lifecycle one `event_type`,
   flat (no `payload` key):
@@ -2287,7 +2424,7 @@ A path the console forwards to a factory script (`plan --directive`, §4.3; `run
      `10:00:00Z` on a line whose first two words are `15:30:00` and `M1`, and a `tool_use` at
      `10:01:07Z` on one opening `15:31:07` and `M1`; neither `10:00:00` nor `10:01:07` appears.
      The clock is local, and a host in UTC cannot pass by luck.
-- **Gitflow (§4.5):** on a synthetic target git repo, the cases G1–G17, each its own test:
+- **Gitflow (§4.5):** on a synthetic target git repo, the cases G1–G18, each its own test:
   1. G1 `delta_branch_name("p", now=<fixed>)` is deterministic (`delta/<ts>-p`); with no `now`,
     its stamp is the current UTC time, within a minute of `datetime.now(timezone.utc)`;
   2. G2 `ensure_on_main_clean` raises on a non-`main` branch, on a dirty tree and when `git status`
@@ -2298,7 +2435,7 @@ A path the console forwards to a factory script (`plan --directive`, §4.3; `run
   4. G4 `plan` on a dirty target, and on a target on another branch, raises before any branch is
     cut: still on its branch, no `delta/*` branch, the `plan` script never run;
   5. G5 `plan` with two directives cuts one branch and makes one `plan: <stem>` commit per
-    directive (stub the `plan` script), each directive passed as given;
+    directive (stub the `plan` script), each directive passed as located (§4.5);
   6. G6 a `plan` whose preflight raises leaves the target on `main` with no delta branch;
   7. G7 a `plan` script exiting non-zero on the first of two directives returns its code with no
     `plan:` commit and no second run;
@@ -2315,10 +2452,10 @@ A path the console forwards to a factory script (`plan --directive`, §4.3; `run
   12. G12 `abort_to_main` stops on a failed WIP `add` or `commit` with `HEAD` on the branch;
   13. G13 `deltactl finish` off a delta branch exits 2 with `main` unchanged;
   14. G14 `run` resolves `--build` from the session when omitted (raises if neither); a given
-    `--build b1` wins over a session naming the project `other`: the foreman's argv is
-    `["--thread", <t>, "--build", "b1"]`.
-  15. G15 `ensure_on_main_clean`'s two messages, by value, for a target `<p>` named `b1`, each its
-    own case: on branch `feature`,
+    `--build b1` with `--thread <t>` wins over a session naming the project `other` and its
+    thread: the foreman's argv is `["--thread", <t>, "--build", "b1"]`.
+  15. G15 `ensure_on_main_clean`'s two messages, by value, for a target at path `<p>` (the path as
+    given, never its name) whose directory is `b1`, each its own case: on branch `feature`,
     ``<p> is on feature, not main: finish it or run `deltactl abort --build b1` to return to main``;
     on a dirty `main`,
     ``<p> has uncommitted changes on main (or git status failed): commit or clean them first; a delta branch's work returns with `deltactl abort --build b1` ``.
@@ -2332,8 +2469,16 @@ A path the console forwards to a factory script (`plan --directive`, §4.3; `run
     present) and `git merge --abort` failing with `cannot abort` on stderr, the message is exactly
     `git merge failed: CONFLICT in x; git merge --abort failed too, so main is mid-merge: cannot
     abort`.
+  18. G18 the build's own thread (REQUIRED), each its own case: (a) a `plan` of `b1` whose planner
+    prints `Thread: t-first` then `Thread: t-b1` makes a commit whose whole message is
+    `plan: d\n\nPlan-Thread: t-b1`, tree clean; after a further `plan:` hand-edit, and from a
+    directory other than the plan's, `run --build b1` passes the foreman `t-b1` with no session
+    file, with one naming `other` and its thread, and with one naming `b1` and a stale thread,
+    while `--thread t-given` still wins; (b) a plan of two directives leaves the second's thread;
+    (c) a `data/b1` with no `.git`, inside a root repository whose newest commit carries
+    `Plan-Thread`, gives `None`; (d) a repository with no such trailer gives `None`.
 - **Build records (§4.2.1):** the four REQUIRED properties listed in §4.2.1.
-- **Gate (§4.6):** the forty-five REQUIRED properties listed in §4.6.
+- **Gate (§4.6):** the forty-eight REQUIRED properties listed in §4.6.
 - **Reap (§4.7):** the eight REQUIRED properties listed in §4.7.
 
 ### 7.2 Functional Gate (operator)
@@ -2509,7 +2654,7 @@ item amends together with this table. `R` is the framework root (§4.1); `B` is 
 | each script's `--help` | the preflight probe before every run; for `plan.py` and `foreman.py`, its option rows (two-space-indented argparse rows, `_OPTION_ROW`) name the build flag | Core §4.2 |
 | `B/scripts/verify_sd<n><x>_<title>.py` | a gate script, run as `<the console's interpreter> scripts/<file>`, cwd `B` | Core §4.6 |
 | `poetry install --no-interaction`, `poetry env info -p` | in `B` (`init`'s host install, gate preflight) | Core §4.3, §4.6 |
-| `docker compose up -d --build`; containers labelled `com.docker.compose.project`; image `<project>-delta` | in `B` (`run`), and the stacks `gate cleanup` and `reap` find | Core §4.2, §4.6, §4.7 |
+| `docker compose up -d --build`; containers labelled `com.docker.compose.project`; image `<project>-delta` | in `B` (`run`), and the stacks `gate cleanup` and `reap` find; none for a host-direct satellite build (§4.6) | Core §4.2, §4.6, §4.7 |
 
 ### 9.2 Paths under the framework root
 
@@ -2546,7 +2691,7 @@ item amends together with this table. `R` is the framework root (§4.1); `B` is 
 | `B/.claude/claude_code_events.jsonl`: `user_prompt_submit`, `tool_use`, `tool_result` | `follow` | Core §4.4 |
 | `B`'s tracked files (`git ls-files`) minus run state, with their bytes, executable bits and links; `B`'s HEAD; `git status --porcelain --untracked-files=no` in `B` | `promote satellite` carries a satellite build's build-owned paths | Promote §4.2.2; Release §4.2 |
 | `B/.ai/reports/GATE_<sd_id>_OPERATOR_PASS.md`: `**Overall Result:** <WORD>` | the gates stage; `promote framework`'s `Gates:` line, every such report in `B/.ai/reports/` | Core §4.2.1, §4.6; Cycle §4.1; Release §4.5 |
-| `B/.ai/reports/gate_runs/` (`RUNS.md`, `CLEANUP.md`, the run lock `RUNNING`), `B/data/.gate-archive/` | written by `gate` | Core §4.6 |
+| `B/.ai/reports/gate_runs/` (`RUNS.md`, `CLEANUP.md`, the run lock `RUNNING`), `B/data/.gate-archive/` | written by `gate`; `next` reads `RUNS.md`'s `operator` runs through `operator_run_ended` | Core §4.6; Cycle §4.1 |
 | `B/.env`: `GOOGLE_API_KEY`, `HOST_PROJECT_ROOT`; `B/docker-compose.yml`: `name:` | gate preflight | Core §4.6 |
 | `B/docker-compose.yml` absent | a host-direct build: `init` installs a venv, `run` starts no container | Core §4.2, §4.3 |
 | `B/.ai/RETROSPECTIVE.md`: `## Milestone <n> - <title>`, `### Assumptions & Spec Gaps`, `### Future Improvements`, `### Operator Review Requested` | `harvest`; run state the carve leaves out; `promote satellite` and `promote records` copy it, as committed, to the satellite's `.ai/reports/builds/<build>/` | Cycle §4.3; Promote §4.2; Release §4.2 |
@@ -2564,7 +2709,7 @@ item amends together with this table. `R` is the framework root (§4.1); `B` is 
 | `PYTHONUNBUFFERED=1` | set for a gate run | Core §4.6 |
 | `PYENV_VERSION`, `PYENV_DIR` | removed for a gate run | Core §4.6 |
 | `DELTA_SHELL_GUARD` | removed for every child; set to `off` for a parent-role session | Core §4.2; Cycle §4.2 |
-| `CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_EFFORT`, `CLAUDE_CODE_*` | removed for every child; `CLAUDE_API_KEY` and `CLAUDE_CONFIG_DIR` kept | Core §4.2 |
+| `CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_EFFORT`, `CLAUDE_CODE_*` | removed for every child; `CLAUDE_API_KEY`, `CLAUDE_CONFIG_DIR` and the login `CLAUDE_CODE_OAUTH_TOKEN` kept | Core §4.2 |
 | `VIRTUAL_ENV`, `POETRY_ACTIVE` | removed for a factory script | Core §4.2 |
 
 ### 9.5 Commits
@@ -2579,5 +2724,6 @@ item amends together with this table. `R` is the framework root (§4.1); `B` is 
 | trailer `Plan-Source: <sha>` on a promotion commit (`promote satellite`'s, or `promote framework`'s in `R`), and on a release commit | written when every `plan: <stem>` commit of the build records the same `Source-Commit`, moved to each hand-edit's `Source-Commit` that descends from it (Release §4.2); `promote release` publishes the `publish = "plan"` paths at it, refusing one that is not an ancestor of the promotion; `plan`'s scope check takes the newest one reachable from a seed's `Seed-Source` as its base. The console writes and reads it, on a commit the console makes; no factory item | Release §4.2, §4.3, §4.5; Core §4.9 |
 | `B` subject `plan: <stem>` (synthesis) and any other `plan: ` subject (a hand-edit) | the plan-review stage; the plan source | Core §4.5; Cycle §4.1; Release §4.2 |
 | `B` trailer `Source-Commit: <sha>` on a `plan: <stem>` commit, and on a hand-edit `plan:` commit (written by the architect; the console reads it); `git status --porcelain --untracked-files=all --ignored -- <directive files>` and `git rev-parse HEAD` in the source (a satellite, or `R` for a factory build when `R/.git` exists) | written by `plan` for every build whose directive is in its source: the commit the plan read; `promote satellite`'s `Planned from`. A factory build's value is `R`'s HEAD. On a synthesis commit the console writes and reads it, no factory item; on a factory build's hand-edit the Framework Architect writes it (`FRAMEWORK_ARCHITECT.md`), a factory item | Core §4.5; Release §4.2 |
+| `B` trailer `Plan-Thread: <thread>` on a `plan: <stem>` commit | written by `plan`: the last `Thread: <uuid>` line its planner printed; `run` with no `--thread` takes the newest one on `B`'s `HEAD`. The console writes and reads it; no factory item | Core §4.5 |
 | `B` subject `chore: initial project scaffold` | `init` leaves the build committed | Core §4.5 |
 | `B` subject `seed: carry <n> file(s) for <Stem,…>` with trailers `Seed-Source: <40-hex>` and `Seed-Scope: <Stem>,…` | written by `init --scope`, the one commit that carries the out-of-scope directives' files; `plan`'s scope check finds the build's seed by it. The console writes and reads it; no factory item | Core §4.9 |

@@ -405,9 +405,10 @@ helpers above, `MANIFEST_FILENAME` (§4.3), and the shared runner `run` and the 
 `poll_container_up(dest)`, which DeltaConsoleRelease's tests replace. Every other module-level
 helper stays private.
 
-**Every `docker compose` call runs with `_compose_env(dest)`:** the caller's environment with
-`HOST_PROJECT_ROOT` set to the destination, resolved. This covers `wire:docker_rebuild`'s `down` and
-`up`, the `wire:container_poetry_*` and `wire:verify_container_import` execs, and §4.4's
+**Every `docker compose` call runs in the destination (`cwd=dest`), with `_compose_env(dest)`:** the
+caller's environment with `HOST_PROJECT_ROOT` set to the destination, resolved. Compose finds its
+file from the cwd, so a call made elsewhere would act on another tree's stack. This covers
+`wire:docker_rebuild`'s `down` and `up`, the `wire:container_poetry_*` and `wire:verify_container_import` execs, and §4.4's
 `carry:restart_container` restart and exec. Compose reads `${HOST_PROJECT_ROOT}` from the process
 before the destination's `.env`, so with the caller's value the new parent's container would mount
 another tree at `/app`, and its installs and imports would pass against the old parent. Core's
@@ -1024,6 +1025,9 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
      absent from the prose and its constant gates.
   3. `load_suppressions` returns `{}` when the file is absent, parses a valid `[allow]` table, and
      raises on a blank or non-string reason or a non-table `[allow]`.
+  4. REQUIRED, each its own case: `load_suppressions` raises `ValueError` naming the key on an
+     `[allowed]` table alone (`allowed`), on a bare top-level `_A = "ok"` (`_A`), and on an
+     `[extra]` table beside a valid `[allow]` (`extra`).
 - **Detector + the self-validation flip (§4.1) — the signature AC:**
   1. On a synthetic tree, a constant whose value the prose contains reads `COVERED` while one
      whose value is absent reads `GAP` and is the sole member of `report.gaps`; **writing the
@@ -1202,7 +1206,9 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
           `["docker", "compose", "exec", "-T", "delta", "python3", "-c", "import app.core; import app.orchestrator; print('OK')"]`;
       (f) `carry:restart_container` with `.ai/_directives/` present: its exec's argv is
           `["docker", "compose", "exec", "-T", "delta", "sh", "-c", "ls -A /app/.ai/_directives | wc -l"]`,
-          by equality.
+          by equality;
+      (g) every `docker compose` call of (a) and (d), the restart and its exec included, runs with
+          the destination as its `cwd`, never the caller's directory.
   11. **The container poll.** Each lettered item is a case of its own:
       (a) a `docker ps` probe that never returns ends the poll at its subprocess timeout, with no
           second probe;
@@ -1248,7 +1254,10 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
           and a relative parent `plink`, a link to the directory `fw`, from their working
           directory, hands the steps the real paths, `<cwd>/data/b-7` and `<cwd>/fw` resolved:
           the source's name is `b-7`, never `latest`. A lexical absolute path keeps the link and
-          cannot show "resolved".
+          cannot show "resolved";
+      (h) `promote` with an absolute source and an absolute parent hands the steps their real paths
+          too, `<p>/b-7` and `<p>/fw`: once given as `<p>/fw/../b-7` and `<p>/b-7/../fw`, and once
+          as links to them.
   14. **Timeouts, per step.** Each value is asserted by equality, never as "a timeout is set":
       (a) with the subprocess faked, `wire:host_poetry_install`, `wire:verify_host_import`, both
           `wire:container_poetry_*` and `wire:verify_container_import` each run their one
@@ -1284,7 +1293,9 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
       over a child printing `  out  ` returns `"out"`, the stripped stdout, never a process
       object; (b) `run([...])` with no timeout, and `run([...], 5)` with it positional, each raise
       `TypeError`; (c) `run("<cmd> | cat", timeout=5, shell=True)` runs the string through the
-      shell, and its failure names the string whole.
+      shell, and its failure names the string whole; (d) `run("echo x > <p>/planted", timeout=5)`,
+      a string without `shell=True`, raises `FileNotFoundError` and writes no file: a string never
+      reaches a shell by being a string.
   18. **`carve:rewrite_compose` without a regular compose file.** Each lettered item is a case of
       its own: (a) a destination with no `docker-compose.yml` raises `FileNotFoundError` naming
       the file; (b) a `docker-compose.yml` that is a symlink is skipped, its detail naming the
@@ -1300,6 +1311,12 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
       the blanks, and leaves a longer value and another key alone: given
       `'name = "b-1-extra"\nother = "b-1"\n[x]\n  name = "b-1"  \n'`, `"b-1"` and `"de-99"`, it
       returns `'name = "b-1-extra"\nother = "b-1"\n[x]\n  name = "de-99"\n'`.
+  21. **The carve keeps permission bits alone.** A tracked script whose mode in the source's
+      working tree is `0o4755` lands at `0o755`: executable, without the setuid bit.
+  22. **The carve never reads `[satellite] name`.** From a source tracking a `hard-assets.toml` whose
+      `[satellite]` states `name = "branded-x"`, the destination's `pyproject.toml` reads `name =
+      "<the destination's directory name>"`, and neither it nor `docker-compose.yml` holds
+      `branded-x`.
 - **Manifest (§4.3): REQUIRED tests, by PROPERTY, not by name:**
   1. **Matcher:** `**` spans zero or more segments; `*` never crosses `/`; a sibling prefix
      (`docsx/`) does not match `docs/**`; an exact path matches only itself.
@@ -1353,6 +1370,10 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
      A parent link and a build file holding the bytes it reaches are not identical (under a
      parent-source rule, a parent win, and the carry places the link); two links to different
      targets holding the same bytes are not identical; two links with the same target text are.
+     `summary()`, with every count distinct (carry 1, archive 2, drop 3, exclude 4, remove 5,
+     parent wins 6, build kept 7, 8 identical, 9 case collisions), is exactly `carry 1, archive 2,
+     drop 3, exclude 4, remove 5; shared: 6 parent wins, 7 build kept, 8 identical; 9 case
+     collision(s)`.
   2. **Carved paths:**
      (a) run state is excluded, and `src/delta/` maps to `src/app/` (a native build maps to
          itself);
@@ -1500,7 +1521,9 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
      cites an archived report, `carry:check_references` passes with a detail starting `1 dangling
      citation(s) to 1 target(s) in 1 file(s)` and naming `deltactl promote refs --framework-root`.
      Over a new parent that is a directory with no `.git`, the step's `run` returns a detail
-     starting `references not checked:`, never raising.
+     starting `references not checked:`, never raising. `deltactl promote refs` over a
+     `--framework-root` that is a directory with no `.git` exits `2` through `main`'s error
+     boundary, its stderr starting `error: `, never a scan that exits 0.
 - **Same-named tests (§4.6): REQUIRED tests, by PROPERTY, not by name:**
   1. A weaker body under a parent test's name, in the same test file, is listed with the file,
      its name, the parent's line and the build's line. A decorated test's line is its `def` line.
@@ -1588,9 +1611,9 @@ delta_console/same_name_tests.py     # §4.6  same-named tests with differing bo
 delta_console/commands/promote.py    # §5.1  register(registry): the promote group's six leaves, their _cmd_promote_* handlers and renderers (§4.1–§4.6)
 tests/test_promotion.py              # §7.1  detector unit tests incl. the self-validation flip
 tests/test_steps.py                  # §7.1  executor property 1
-tests/test_promote_build.py          # §7.1  executor properties 2–18 (6 but (e), 8's without-parent half, 14's wire and seal cases)
-tests/test_assets.py                 # §7.1  manifest properties 1–10
-tests/test_carry.py                  # §7.1  carry properties 1–17, executor property 6 (e) (its parent's manifest), 8's with-parent half, 10 (d), 14 (c) and 14 (e), references property 7's carry case
+tests/test_promote_build.py          # §7.1  executor properties 2–22 (6 but (e), 8's without-parent half, 10 but (d) and the restart's (g), 14's wire and seal cases)
+tests/test_assets.py                 # §7.1  manifest properties 1–12
+tests/test_carry.py                  # §7.1  carry properties 1–18, executor property 6 (e) (its parent's manifest), 8's with-parent half, 10 (d), (f) and the restart's (g), 14 (c) and 14 (e), references property 7's carry case
 tests/test_references.py             # §7.1  references properties 1–6, and 7's `promote refs` case
 tests/test_same_name_tests.py        # §7.1  same-named test properties 1–7
 tests/test_commands_promote.py       # §7.1  the Commands group, the literal-rendering group, and every case that drives a promote command through main or its handler
@@ -1608,7 +1631,8 @@ tests/test_commands_promote.py       # §7.1  the Commands group, the literal-re
    ```
 
    The first line is the command module's; the other three are its tests'. `register(registry)` receives
-   the registry as its argument and imports nothing for it.
+   the registry as its argument; the command module may import `CommandRegistry` to annotate it, and
+   for nothing else.
 
 **Artifacts.**
 

@@ -1,6 +1,7 @@
-"""The framework seam: the one place the console shells into the factory and the host runtime.
+"""The framework boundary: how `deltactl` reaches the Directive Loop checkout.
 
-No factory Python is imported here (`app.*`, `delta.*`, `modules/*`): every call is a child process.
+This is the single seam that shells into the factory. It imports no factory Python: every call is a
+subprocess, and every child gets an environment built here.
 """
 
 import asyncio
@@ -11,6 +12,13 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
+
+class FrameworkUnavailable(RuntimeError):
+    """The framework checkout cannot be reached; `main` maps it to exit 3."""
+
+
+SHELL_GUARD_VAR = "DELTA_SHELL_GUARD"
+
 SCRIPTS: dict[str, str] = {
     "init": "modules/orchestrator/scripts/init.py",
     "plan": "modules/orchestrator/scripts/plan.py",
@@ -18,34 +26,30 @@ SCRIPTS: dict[str, str] = {
     "check_carry": "modules/orchestrator/scripts/check_carry.py",
 }
 
-
-class FrameworkUnavailable(RuntimeError):
-    """The factory's runtime cannot be reached; `main` maps it to exit code 3."""
-
-
-SHELL_GUARD_VAR = "DELTA_SHELL_GUARD"
+CLAUDE_LOGIN_VARS: tuple[str, ...] = ("CLAUDE_CODE_OAUTH_TOKEN",)
 
 _OPTION_ROW = r"^  (?:-\w, )?{flag}(?![\w-])"
 
-_STDERR_TAIL = 500
+_UNRESPONSIVE = "framework environment unresponsive — try `poetry install`"
 
 
 def is_claude_session_var(name: str) -> bool:
-    """True for the variables a running Claude Code session exports about itself."""
+    """True for a variable that marks the console's own Claude Code session."""
+    if name in CLAUDE_LOGIN_VARS:
+        return False
     return name in ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT") or name.startswith("CLAUDE_CODE_")
 
 
 def agent_env() -> dict[str, str]:
-    """A copy of the environment without the shell guard and the Claude Code session variables."""
+    """`os.environ` without the shell guard and the Claude Code session variables."""
     return {
-        name: value
-        for name, value in os.environ.items()
-        if name != SHELL_GUARD_VAR and not is_claude_session_var(name)
+        key: value
+        for key, value in os.environ.items()
+        if key != SHELL_GUARD_VAR and not is_claude_session_var(key)
     }
 
 
 def _framework_env() -> dict[str, str]:
-    """`agent_env()` without the console's own venv markers."""
     env = agent_env()
     env.pop("VIRTUAL_ENV", None)
     env.pop("POETRY_ACTIVE", None)
@@ -53,52 +57,54 @@ def _framework_env() -> dict[str, str]:
 
 
 def _factory_env(root: Path) -> dict[str, str]:
-    """The factory child's environment: the resolved root always wins over the shell's value."""
     return {**_framework_env(), "DELTA_FRAMEWORK_ROOT": str(root.resolve())}
 
 
 def resolve_script(root: Path, key: str) -> Path:
     script = root / SCRIPTS[key]
-    if not script.is_file():
+    if not script.exists():
         raise FrameworkUnavailable(f"framework script not found: {root / SCRIPTS[key]}")
     return script
 
 
-def script_build_flag(help_text: str, script_name: str) -> str:
-    """`--build` or `--project`, whichever an argparse option row declares; never a substring match."""
-    for flag in ("--build", "--project"):
-        if re.search(_OPTION_ROW.format(flag=re.escape(flag)), help_text, re.MULTILINE):
-            return flag
-    raise FrameworkUnavailable(
-        f"{script_name} takes its build by neither --build nor --project (read from its --help)"
-    )
-
-
 def _probe(root: Path, key: str) -> tuple[Path, str]:
-    """Run the script's `--help` once; return the script and its decoded stdout."""
+    """Run `<script> --help` once; return the script and its help text."""
     script = resolve_script(root, key)
     try:
         result = subprocess.run(
             ["poetry", "run", "python", str(script), "--help"],
             cwd=root,
             env=_factory_env(root),
-            timeout=120,
             capture_output=True,
+            timeout=120,
         )
     except FileNotFoundError:
         raise FrameworkUnavailable("poetry not found on PATH") from None
     except subprocess.TimeoutExpired:
-        raise FrameworkUnavailable("framework environment unresponsive — try `poetry install`") from None
+        raise FrameworkUnavailable(_UNRESPONSIVE) from None
     if result.returncode != 0:
-        tail = result.stderr.decode("utf-8", errors="replace").strip()[-_STDERR_TAIL:]
+        tail = (result.stderr or b"").decode("utf-8", errors="replace").strip()[-500:]
         raise FrameworkUnavailable(
-            f"{script.name} --help exited {result.returncode} — try `poetry install`: {tail}"
+            f"framework script {script.name} failed its --help probe "
+            f"(exit {result.returncode}): {tail} — try `poetry install`"
         )
-    return script, result.stdout.decode("utf-8", errors="replace")
+    return script, (result.stdout or b"").decode("utf-8", errors="replace")
 
 
 def preflight(root: Path, key: str) -> Path:
-    return _probe(root, key)[0]
+    script, _ = _probe(root, key)
+    return script
+
+
+def script_build_flag(help_text: str, script_name: str) -> str:
+    """The flag a script takes its build by, read from its argparse option rows."""
+    for flag in ("--build", "--project"):
+        pattern = _OPTION_ROW.format(flag=re.escape(flag))
+        if re.search(pattern, help_text, re.MULTILINE):
+            return flag
+    raise FrameworkUnavailable(
+        f"{script_name} takes its build by neither --build nor --project (read from its --help)"
+    )
 
 
 def preflight_flag(root: Path, key: str) -> str:
@@ -114,23 +120,23 @@ async def _stream(
     *,
     devnull_stdin: bool = False,
 ) -> int:
-    """Run `argv`, feed each merged stdout/stderr line to `on_line`, return the exit code.
+    """Spawn `argv`, stderr merged into stdout, and hand each `\\n`-ended line to `on_line`.
 
-    Lines are split here on `\\n`, so one past 64 KiB is still one line. A child still running when
-    the stream ends early (cancellation, `on_line` raising) is killed and reaped.
+    Lines are split here on `\\n` alone, so a line past the StreamReader's limit is still one line.
+    A child still running when the stream ends early is killed and reaped.
     """
-    process = await asyncio.create_subprocess_exec(
+    proc = await asyncio.create_subprocess_exec(
         *argv,
-        cwd=cwd,
+        cwd=str(cwd),
         env=env,
+        stdin=asyncio.subprocess.DEVNULL if devnull_stdin else None,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
-        stdin=asyncio.subprocess.DEVNULL if devnull_stdin else None,
     )
     try:
         buffer = b""
         while True:
-            chunk = await process.stdout.read(65536)
+            chunk = await proc.stdout.read(65536)
             if not chunk:
                 break
             buffer += chunk
@@ -142,36 +148,32 @@ async def _stream(
                 on_line(line.decode("utf-8", errors="replace"))
         if buffer:
             on_line(buffer.decode("utf-8", errors="replace"))
-        return await process.wait()
+        return await proc.wait()
     finally:
-        if process.returncode is None:
+        if proc.returncode is None:
             try:
-                process.kill()
+                proc.kill()
             except ProcessLookupError:
                 pass
-            await process.wait()
+            await proc.wait()
 
 
-async def run_script(root: Path, key: str, script_args: list[str], on_line: Callable[[str], None]) -> int:
+async def run_script(
+    root: Path, key: str, script_args: list[str], on_line: Callable[[str], None]
+) -> int:
     script = resolve_script(root, key)
     return await _stream(
         ["poetry", "run", "python", str(script), *script_args],
-        cwd=root,
-        env=_factory_env(root),
-        on_line=on_line,
+        root,
+        _factory_env(root),
+        on_line,
     )
 
 
 async def compose_up(target_dir: Path, on_line: Callable[[str], None]) -> int:
-    """Bring the target's runtime up; `HOST_PROJECT_ROOT` is overridden because Compose reads the
-    process environment before the target's `.env`."""
+    env = {**_framework_env(), "HOST_PROJECT_ROOT": str(target_dir.resolve())}
     try:
-        return await _stream(
-            ["docker", "compose", "up", "-d", "--build"],
-            cwd=target_dir,
-            env={**_framework_env(), "HOST_PROJECT_ROOT": str(target_dir.resolve())},
-            on_line=on_line,
-        )
+        return await _stream(["docker", "compose", "up", "-d", "--build"], target_dir, env, on_line)
     except FileNotFoundError:
         raise FrameworkUnavailable("docker not found on PATH — cannot start the target runtime") from None
 
@@ -180,9 +182,9 @@ async def host_install(target_dir: Path, on_line: Callable[[str], None]) -> int:
     try:
         return await _stream(
             ["poetry", "install", "--no-interaction"],
-            cwd=target_dir,
-            env=_framework_env(),
-            on_line=on_line,
+            target_dir,
+            _framework_env(),
+            on_line,
             devnull_stdin=True,
         )
     except FileNotFoundError:
@@ -192,23 +194,17 @@ async def host_install(target_dir: Path, on_line: Callable[[str], None]) -> int:
 
 
 def host_direct(target_dir: Path) -> bool:
-    return not (target_dir / "docker-compose.yml").is_file()
+    """True for a build that runs on the host: it has no `docker-compose.yml`."""
+    return not (target_dir / "docker-compose.yml").exists()
 
 
 async def venv_install(target_dir: Path, on_line: Callable[[str], None]) -> int:
-    code = await _stream(
+    steps = [
         [sys.executable, "-m", "venv", ".venv"],
-        cwd=target_dir,
-        env=_framework_env(),
-        on_line=on_line,
-        devnull_stdin=True,
-    )
-    if code != 0:
-        return code
-    return await _stream(
         [str(target_dir / ".venv" / "bin" / "pip"), "install", "-e", ".[dev]"],
-        cwd=target_dir,
-        env=_framework_env(),
-        on_line=on_line,
-        devnull_stdin=True,
-    )
+    ]
+    for argv in steps:
+        code = await _stream(argv, target_dir, _framework_env(), on_line, devnull_stdin=True)
+        if code != 0:
+            return code
+    return 0

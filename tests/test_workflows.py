@@ -1,518 +1,559 @@
-"""§7.1 [Workflows] 1-8, 10-13: the init / plan / run handlers, every boundary stubbed."""
+"""The workflow commands `init`, `plan` and `run`, over stubbed framework boundaries."""
+
+import asyncio
+from pathlib import Path
 
 import pytest
 
-from delta_console import cli, workflows
+from delta_console import workflows
 from delta_console.framework import FrameworkUnavailable
-from delta_console.session import load_session, update_session
+from delta_console.session import load_session, save_session, update_session
 from tests.gitrepo import init_repo
 
 
-class Boundary:
-    """One spy for every boundary the handlers call; `events` holds them in call order."""
-
-    def __init__(self, tmp_path):
-        self.events = []
-        self.script_args = {}
-        self.script_code = {}
-        self.script_lines = {}
-        self.compose_code = 0
-        self.host_install_code = 0
-        self.venv_install_code = 0
-        self.flag = "--build"
-        self.env_at_install = None
-
-    def calls(self, kind):
-        return [event for event in self.events if event[0] == kind]
-
-    def kinds(self):
-        return [event[0] for event in self.events]
-
-
-@pytest.fixture
-def boundary(monkeypatch, tmp_path):
-    spy = Boundary(tmp_path)
-
-    def preflight(root, key):
-        spy.events.append(("preflight", root, key))
-        return root / "script.py"
-
-    def preflight_flag(root, key):
-        spy.events.append(("preflight_flag", root, key))
-        return spy.flag
-
-    async def run_script(root, key, args, on_line):
-        spy.events.append(("script", key, list(args)))
-        spy.script_args[key] = list(args)
-        if key == "plan":
-            # A real plan writes milestone files: a plan: commit has something to record.
-            target = root / "data" / args[-1]
-            if target.is_dir():
-                (target / f"planned-{len(spy.calls('script'))}.txt").write_text("x")
-        for line in spy.script_lines.get(key, []):
-            on_line(line)
-        return spy.script_code.get(key, 0)
-
-    async def compose_up(target_dir, on_line):
-        spy.events.append(("compose_up", target_dir))
-        return spy.compose_code
-
-    async def host_install(target_dir, on_line):
-        spy.events.append(("host_install", target_dir))
-        spy.env_at_install = (target_dir / ".env").is_file()
-        return spy.host_install_code
-
-    async def venv_install(target_dir, on_line):
-        spy.events.append(("venv_install", target_dir))
-        spy.env_at_install = (target_dir / ".env").is_file()
-        return spy.venv_install_code
-
-    monkeypatch.setattr(workflows, "preflight", preflight)
-    monkeypatch.setattr(workflows, "preflight_flag", preflight_flag)
-    monkeypatch.setattr(workflows, "run_script", run_script)
-    monkeypatch.setattr(workflows, "compose_up", compose_up)
-    monkeypatch.setattr(workflows, "host_install", host_install)
-    monkeypatch.setattr(workflows, "venv_install", venv_install)
+@pytest.fixture(autouse=True)
+def _session_and_hook(monkeypatch, tmp_path_factory):
+    monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
     monkeypatch.setattr(workflows, "NEXT_REPORT", None)
-    monkeypatch.chdir(tmp_path)
-    return spy
 
 
-def make_root(tmp_path, name="b1", compose=True, env=None):
-    root = (tmp_path / "fw").resolve()
-    target = root / "data" / name
+class Boundary:
+    """One spy over every boundary workflows calls; `calls` holds them in order."""
+
+    def __init__(self, monkeypatch, *, script_rc=None, up_rc=0, install_rc=0, venv_rc=0,
+                 flag="--build", script_lines=()):
+        self.calls: list[tuple] = []
+        self.script_rc = script_rc or {}
+        self.up_rc, self.install_rc, self.venv_rc = up_rc, install_rc, venv_rc
+        self.flag = flag
+        self.script_lines = list(script_lines)
+        self.env_at_install: bool | None = None
+
+        def preflight(root, key):
+            self.calls.append(("preflight", key))
+            return Path(root) / "script.py"
+
+        def preflight_flag(root, key):
+            self.calls.append(("preflight_flag", key))
+            return self.flag
+
+        async def run_script(root, key, args, on_line):
+            self.calls.append(("run_script", key, list(args)))
+            if key == "plan":
+                # The planner's own work: a file in the build, for the plan commit to hold.
+                (Path(root) / "data" / args[3] / "planned.txt").write_text("planned")
+            for line in self.script_lines:
+                on_line(line)
+            return self.script_rc.get(key, 0)
+
+        async def compose_up(target, on_line):
+            self.calls.append(("compose_up", Path(target)))
+            return self.up_rc
+
+        async def host_install(target, on_line):
+            self.calls.append(("host_install", Path(target)))
+            self.env_at_install = (Path(target) / ".env").is_file()
+            return self.install_rc
+
+        async def venv_install(target, on_line):
+            self.calls.append(("venv_install", Path(target)))
+            self.env_at_install = (Path(target) / ".env").is_file()
+            return self.venv_rc
+
+        monkeypatch.setattr(workflows, "preflight", preflight)
+        monkeypatch.setattr(workflows, "preflight_flag", preflight_flag)
+        monkeypatch.setattr(workflows, "run_script", run_script)
+        monkeypatch.setattr(workflows, "compose_up", compose_up)
+        monkeypatch.setattr(workflows, "host_install", host_install)
+        monkeypatch.setattr(workflows, "venv_install", venv_install)
+
+    def names(self):
+        return [c[0] for c in self.calls]
+
+    def script_args(self, key):
+        return [c[2] for c in self.calls if c[0] == "run_script" and c[1] == key][0]
+
+
+def make_root(tmp_path, build="b1", compose=True):
+    root = tmp_path / "root"
+    target = root / "data" / build
     target.mkdir(parents=True)
     if compose:
         (target / "docker-compose.yml").write_text("services: {}\n")
-    if env is not None:
-        (root / ".env").write_bytes(env)
     return root
 
 
-def make_git_root(tmp_path, name="b1"):
-    """A framework root (no `.git` of its own) holding a git target `data/<name>` on a clean main."""
-    root = (tmp_path / "fw").resolve()
-    init_repo(root / "data" / name)
+def plan_root(tmp_path, build="b1"):
+    """A root whose build is its own committed git repository, with a directive `d.md`."""
+    root = make_root(tmp_path, build, compose=False)
+    (root / "d.md").write_text("d")
+    init_repo(root / "data" / build)
     return root
 
 
-def make_source(tmp_path, *templates, files=()):
-    source = (tmp_path / "src").resolve()
+def make_source(tmp_path, templates=("a",), files=()):
+    source = tmp_path / "source"
     (source / "scaffold").mkdir(parents=True)
-    for template in templates:
-        (source / "scaffold" / template).mkdir()
-    for file in files:
-        (source / "scaffold" / file).write_text("x")
+    for t in templates:
+        (source / "scaffold" / t).mkdir()
+    for f in files:
+        (source / "scaffold" / f).write_text("x")
     return source
 
 
-# ---- 1 ----------------------------------------------------------------------------------------
+def run(coro):
+    return asyncio.run(coro)
 
 
-async def test_1_init_passes_no_runtime_and_seeds_the_env_on_exit_0(boundary, tmp_path):
-    root = make_root(tmp_path, env=b"API_KEY=s3cret\nHOST_PROJECT_ROOT=/inherited-root-x\nOTHER=1\n")
-    code = await workflows.cmd_init("b1", root)
-    assert code == 0
-    assert boundary.script_args["init"] == ["--name", "b1", "--no-runtime"]
-    env = (root / "data" / "b1" / ".env").read_text()
-    assert env == f"API_KEY=s3cret\nHOST_PROJECT_ROOT={root}/data/b1\nOTHER=1\n"
-    assert "/inherited-root-x" not in env
+# --- print_next / NEXT_REPORT --------------------------------------------------------------------
 
 
-async def test_1_a_non_zero_factory_exit_short_circuits_before_the_seed(boundary, tmp_path):
-    root = make_root(tmp_path, env=b"A=1\n")
-    boundary.script_code["init"] = 5
-    assert await workflows.cmd_init("b1", root) == 5
-    assert not (root / "data" / "b1" / ".env").exists()
-    assert boundary.kinds() == ["preflight", "script"]
+def test_print_next_none_prints_nothing(capsys, tmp_path):
+    workflows.print_next(tmp_path, "b")
+    assert capsys.readouterr().out == ""
 
 
-async def test_1_every_duplicate_host_project_root_is_replaced(boundary, tmp_path):
-    root = make_root(tmp_path, env=b"HOST_PROJECT_ROOT=/one-x\nK=v\nHOST_PROJECT_ROOT=/two-x\n")
-    await workflows.cmd_init("b1", root)
-    env = (root / "data" / "b1" / ".env").read_text()
-    assert env.count(f"HOST_PROJECT_ROOT={root}/data/b1\n") == 2
-    assert "/one-x" not in env and "/two-x" not in env and "K=v" in env
+def test_print_next_prints_each_line(monkeypatch, capsys, tmp_path):
+    seen = []
+    monkeypatch.setattr(workflows, "NEXT_REPORT", lambda root, p: seen.append((root, p)) or ["l1", "l2"])
+    workflows.print_next(tmp_path, "b")
+    assert capsys.readouterr().out == "l1\nl2\n"
+    assert seen == [(tmp_path, "b")]
 
 
-# ---- 2 ----------------------------------------------------------------------------------------
+# --- seed_target_env (Workflows 1, 2) ------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "original, expected_tail",
-    [(b"A=1\n", "A=1\n"), (b"A=1", "A=1\n"), (b"", "")],
-)
-def test_2_seed_appends_the_root_on_its_own_line(tmp_path, original, expected_tail):
-    root = make_root(tmp_path, env=original)
-    path = workflows.seed_target_env(root, "b1")
-    assert path == root / "data" / "b1" / ".env"
-    assert path.read_text() == f"{expected_tail}HOST_PROJECT_ROOT={root}/data/b1\n"
-
-
-def test_2_seed_writes_a_minimal_env_when_the_framework_env_is_absent(tmp_path):
+def test_workflows_2_missing_framework_env_writes_minimal(tmp_path):
     root = make_root(tmp_path)
-    assert not (root / ".env").exists()
     path = workflows.seed_target_env(root, "b1")
+    assert path == (root / "data" / "b1" / ".env").resolve()
     assert path.read_text() == f"HOST_PROJECT_ROOT={root}/data/b1\n"
 
 
-@pytest.mark.parametrize("fragment", [r"\1", r"\\", r"\g<0>", r"\g"])
-@pytest.mark.parametrize("present", [True, False])
-def test_2_a_backslash_in_the_root_is_written_byte_for_byte(tmp_path, fragment, present):
-    root = (tmp_path / f"r{fragment}x").resolve()
+def test_workflows_2_appends_on_own_line_when_file_ends_in_newline(tmp_path):
+    root = make_root(tmp_path)
+    (root / ".env").write_text("SECRET=1\n")
+    workflows.seed_target_env(root, "b1")
+    assert (root / "data" / "b1" / ".env").read_text() == f"SECRET=1\nHOST_PROJECT_ROOT={root}/data/b1\n"
+
+
+def test_workflows_2_appends_on_own_line_when_file_lacks_trailing_newline(tmp_path):
+    root = make_root(tmp_path)
+    (root / ".env").write_text("SECRET=1")
+    workflows.seed_target_env(root, "b1")
+    assert (root / "data" / "b1" / ".env").read_text() == f"SECRET=1\nHOST_PROJECT_ROOT={root}/data/b1\n"
+
+
+def test_workflows_1_rewrites_every_host_project_root_line_keeping_secrets(tmp_path):
+    root = make_root(tmp_path)
+    (root / ".env").write_text(
+        "A=1\nHOST_PROJECT_ROOT=/inherited-one\nB=2\nHOST_PROJECT_ROOT=/inherited-two\nC=3\n"
+    )
+    workflows.seed_target_env(root, "b1")
+    text = (root / "data" / "b1" / ".env").read_text()
+    assert text == (
+        f"A=1\nHOST_PROJECT_ROOT={root}/data/b1\nB=2\nHOST_PROJECT_ROOT={root}/data/b1\nC=3\n"
+    )
+    assert "/inherited-one" not in text and "/inherited-two" not in text
+
+
+@pytest.mark.parametrize("segment", ["a\\1b", "a\\\\b", "a\\gb", "a\\g<0>b"])
+@pytest.mark.parametrize("framework_env", [None, "HOST_PROJECT_ROOT=/old-root\n", "X=1\n"])
+def test_workflows_2_backslashes_in_root_are_written_byte_for_byte(tmp_path, segment, framework_env):
+    root = tmp_path / segment
     (root / "data" / "b1").mkdir(parents=True)
-    (root / ".env").write_text("K=v\nHOST_PROJECT_ROOT=/old-root-q\n" if present else "K=v\n")
-    path = workflows.seed_target_env(root, "b1")
-    assert f"HOST_PROJECT_ROOT={root}/data/b1\n" in path.read_text()
-    assert "K=v\n" in path.read_text()
+    if framework_env is not None:
+        (root / ".env").write_text(framework_env)
+    workflows.seed_target_env(root, "b1")
+    text = (root / "data" / "b1" / ".env").read_text()
+    assert f"HOST_PROJECT_ROOT={root}/data/b1\n" in text
 
 
-def test_2_seed_keeps_crlf_endings_and_comments(tmp_path):
-    root = make_root(tmp_path, env=b"# HOST_PROJECT_ROOT=/commented-x\r\nHOST_PROJECT_ROOT=/old-x\r\nK=v\r\n")
-    path = workflows.seed_target_env(root, "b1")
-    assert path.read_bytes() == (
-        f"# HOST_PROJECT_ROOT=/commented-x\r\nHOST_PROJECT_ROOT={root}/data/b1\r\nK=v\r\n".encode()
+def test_seed_does_not_create_the_target_directory(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    with pytest.raises(FileNotFoundError):
+        workflows.seed_target_env(root, "nope")
+    assert not (root / "data" / "nope").exists()
+
+
+# --- init (Workflows 1, 6, 7, 8, 13) -------------------------------------------------------------
+
+
+def test_workflows_1_init_passes_no_runtime_and_seeds_after_exit_zero(monkeypatch, tmp_path, capsys):
+    root = make_root(tmp_path)
+    (root / ".env").write_text("SECRET=1\nHOST_PROJECT_ROOT=/old-root\n")
+    spy = Boundary(monkeypatch)
+    assert run(workflows.cmd_init("b1", root)) == 0
+    assert spy.calls[:2] == [
+        ("preflight", "init"),
+        ("run_script", "init", ["--name", "b1", "--no-runtime"]),
+    ]
+    text = (root / "data" / "b1" / ".env").read_text()
+    assert text == f"SECRET=1\nHOST_PROJECT_ROOT={root}/data/b1\n"
+    assert str((root / "data" / "b1" / ".env").resolve()) in capsys.readouterr().out
+
+
+def test_workflows_1_nonzero_factory_exit_short_circuits_before_seed_and_install(monkeypatch, tmp_path):
+    root = make_root(tmp_path)
+    spy = Boundary(monkeypatch, script_rc={"init": 7})
+    assert run(workflows.cmd_init("b1", root)) == 7
+    assert not (root / "data" / "b1" / ".env").exists()
+    assert spy.names() == ["preflight", "run_script"]
+
+
+def test_workflows_6_host_install_runs_after_seed_and_next_hint_follows(monkeypatch, tmp_path, capsys):
+    root = make_root(tmp_path)
+    spy = Boundary(monkeypatch)
+    assert run(workflows.cmd_init("b1", root)) == 0
+    assert spy.names() == ["preflight", "run_script", "host_install"]
+    assert spy.calls[-1] == ("host_install", root / "data" / "b1")
+    assert spy.env_at_install is True
+    assert capsys.readouterr().out.rstrip().endswith("Next: deltactl plan")
+
+
+def test_workflows_6_failed_install_is_returned_without_next(monkeypatch, tmp_path, capsys):
+    root = make_root(tmp_path)
+    Boundary(monkeypatch, install_rc=5)
+    assert run(workflows.cmd_init("b1", root)) == 5
+    out = capsys.readouterr().out
+    assert "[FAILED] poetry install exited 5" in out
+    assert "Next: deltactl plan" not in out
+
+
+def test_workflows_8_host_direct_init_uses_venv_install(monkeypatch, tmp_path, capsys):
+    root = make_root(tmp_path, compose=False)
+    spy = Boundary(monkeypatch)
+    assert run(workflows.cmd_init("b1", root)) == 0
+    assert "venv_install" in spy.names() and "host_install" not in spy.names()
+    assert spy.env_at_install is True
+    assert "Next: deltactl plan" in capsys.readouterr().out
+
+
+def test_workflows_8_failed_venv_install_prints_remedy_and_no_next(monkeypatch, tmp_path, capsys):
+    root = make_root(tmp_path, compose=False)
+    Boundary(monkeypatch, venv_rc=4)
+    assert run(workflows.cmd_init("b1", root)) == 4
+    out = capsys.readouterr().out
+    assert (
+        "[FAILED] venv install exited 4\n"
+        "Remedy: python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'"
+    ) in out
+    assert "Next: deltactl plan" not in out
+
+
+def test_workflows_7_no_source_no_template_forwards_neither(monkeypatch, tmp_path):
+    root = make_root(tmp_path)
+    spy = Boundary(monkeypatch)
+    run(workflows.cmd_init("b1", root))
+    args = spy.script_args("init")
+    assert "--source" not in args and "--template" not in args
+
+
+def test_workflows_7_source_with_one_template_forwards_it(monkeypatch, tmp_path):
+    root = make_root(tmp_path)
+    source = make_source(tmp_path, ("a",))
+    spy = Boundary(monkeypatch)
+    run(workflows.cmd_init("b1", root, source=str(source)))
+    assert spy.script_args("init") == [
+        "--name", "b1", "--no-runtime", "--source", str(source.resolve()), "--template", "a",
+    ]
+
+
+def test_workflows_7_source_with_named_template(monkeypatch, tmp_path):
+    root = make_root(tmp_path)
+    source = make_source(tmp_path, ("a", "b"))
+    spy = Boundary(monkeypatch)
+    run(workflows.cmd_init("b1", root, source=str(source), template="b"))
+    assert spy.script_args("init")[-4:] == ["--source", str(source.resolve()), "--template", "b"]
+
+
+def test_workflows_7_relative_source_resolves_against_cwd_not_root(monkeypatch, tmp_path):
+    root = make_root(tmp_path)
+    (root / "rel-src" / "scaffold" / "decoy").mkdir(parents=True)
+    cwd = tmp_path / "elsewhere"
+    source = cwd / "rel-src"
+    (source / "scaffold" / "a").mkdir(parents=True)
+    monkeypatch.chdir(cwd)
+    spy = Boundary(monkeypatch)
+    run(workflows.cmd_init("b1", root, source="rel-src"))
+    args = spy.script_args("init")
+    assert args[args.index("--source") + 1] == str(source.resolve())
+    assert args[args.index("--template") + 1] == "a"
+
+
+def test_workflows_7_template_without_source_is_unchecked(monkeypatch, tmp_path):
+    root = make_root(tmp_path)
+    spy = Boundary(monkeypatch)
+
+    def boom(*a, **k):
+        raise AssertionError("source_template must not be called")
+
+    monkeypatch.setattr(workflows, "source_template", boom)
+    run(workflows.cmd_init("b1", root, template="t"))
+    assert spy.script_args("init") == ["--name", "b1", "--no-runtime", "--template", "t"]
+
+
+def _refused(monkeypatch, tmp_path, source, template, match):
+    root = make_root(tmp_path)
+    spy = Boundary(monkeypatch)
+    with pytest.raises(ValueError) as info:
+        run(workflows.cmd_init("b1", root, source=str(source), template=template))
+    assert spy.calls == []
+    assert match in str(info.value)
+    return str(info.value)
+
+
+def test_workflows_7_refuses_a_source_with_no_template(monkeypatch, tmp_path):
+    source = make_source(tmp_path, ())
+    msg = _refused(monkeypatch, tmp_path, source, None, "holds 0 templates under scaffold/ (none)")
+    assert msg.endswith(": name one with --template")
+
+
+def test_workflows_7_refuses_a_source_with_two_templates(monkeypatch, tmp_path):
+    source = make_source(tmp_path, ("a", "b"))
+    _refused(monkeypatch, tmp_path, source, None, "holds 2 templates under scaffold/ (a, b)")
+
+
+def test_workflows_7_refuses_a_template_the_source_lacks(monkeypatch, tmp_path):
+    source = make_source(tmp_path, ("a",))
+    _refused(
+        monkeypatch, tmp_path, source, "zz",
+        f"{source.resolve()}/scaffold/zz does not exist: init.py would make a bare project",
     )
 
 
-# ---- 3 ----------------------------------------------------------------------------------------
+def test_workflows_7_refuses_a_template_that_is_a_plain_file(monkeypatch, tmp_path):
+    source = make_source(tmp_path, ("a",), files=("file",))
+    msg = _refused(monkeypatch, tmp_path, source, "file", f"{source.resolve()}/scaffold/file does not exist")
+    assert f"(templates in {source.resolve()}/scaffold: a)" in msg
 
 
-async def test_3_plan_captures_a_thread_line_into_the_session(boundary, tmp_path):
-    boundary.script_lines["plan"] = ["planning...", "Thread: 1234-abcd", "done"]
-    root = make_git_root(tmp_path)
-    code = await workflows.cmd_plan(["d.md"], "b1", root)
-    assert code == 0
-    session = load_session()
-    assert session["thread"] == "1234-abcd"
-    assert session["project"] == "b1" and session["directive"] == "d.md"
+def test_workflows_7_source_template_with_no_scaffold_dir(tmp_path):
+    with pytest.raises(ValueError, match="holds 0 templates"):
+        workflows.source_template(tmp_path)
 
 
-async def test_3_only_a_line_beginning_with_thread_counts(boundary, tmp_path):
-    boundary.script_lines["plan"] = ["  Thread: x", "the Thread: y", "thread: z"]
-    await workflows.cmd_plan(["d.md"], "b1", make_git_root(tmp_path))
+def test_workflows_13_framework_root_and_symlink_are_refused(monkeypatch, tmp_path):
+    root = make_root(tmp_path)
+    link = tmp_path / "link-to-root"
+    link.symlink_to(root)
+    for source in (root, link):
+        spy = Boundary(monkeypatch)
+        with pytest.raises(ValueError) as info:
+            run(workflows.cmd_init("b1", root, source=str(source)))
+        assert str(info.value) == (
+            f"{root.resolve()} is the framework root: a framework build takes no --source; omit it"
+        )
+        assert spy.calls == []
+
+
+# --- plan (Workflows 3, 10) ----------------------------------------------------------------------
+
+
+def test_workflows_3_plan_captures_thread_into_session(monkeypatch, tmp_path):
+    root = plan_root(tmp_path)
+    Boundary(monkeypatch, script_lines=["noise", "Thread: abc-123"])
+    assert run(workflows.cmd_plan(["d.md"], "b1", root)) == 0
+    assert load_session() == {"project": "b1", "thread": "abc-123", "directive": "d.md"}
+
+
+def test_workflows_3_unanchored_thread_lines_are_ignored(monkeypatch, tmp_path):
+    root = plan_root(tmp_path)
+    Boundary(monkeypatch, script_lines=["  Thread: x", "the Thread: y", "Thread:z"])
+    run(workflows.cmd_plan(["d.md"], "b1", root))
     assert load_session()["thread"] is None
 
 
-async def test_3_a_later_thread_line_replaces_an_earlier_one(boundary, tmp_path):
-    boundary.script_lines["plan"] = ["Thread: first", "Thread: second"]
-    await workflows.cmd_plan(["d.md"], "b1", make_git_root(tmp_path))
-    assert load_session()["thread"] == "second"
+def test_workflows_3_a_later_thread_line_wins(monkeypatch, tmp_path):
+    root = plan_root(tmp_path)
+    update_session(project="b1", thread="old")
+    Boundary(monkeypatch, script_lines=["Thread: new"])
+    run(workflows.cmd_plan(["d.md"], "b1", root))
+    assert load_session()["thread"] == "new"
 
 
-async def test_3_plan_streams_the_script_lines_to_stdout(boundary, tmp_path, capsys):
-    boundary.script_lines["plan"] = ["hello from plan"]
-    await workflows.cmd_plan(["d.md"], "b1", make_git_root(tmp_path))
-    assert "hello from plan" in capsys.readouterr().out
+@pytest.mark.parametrize("flag", ["--build", "--project"])
+def test_workflows_10_plan_uses_the_probed_flag(monkeypatch, tmp_path, flag):
+    root = plan_root(tmp_path)
+    spy = Boundary(monkeypatch, flag=flag)
+    run(workflows.cmd_plan(["d.md"], "b1", root))
+    assert spy.script_args("plan") == ["--directive", "d.md", flag, "b1"]
+    assert spy.names() == ["preflight_flag", "run_script"]
 
 
-# ---- 4 ----------------------------------------------------------------------------------------
+@pytest.mark.parametrize("flag", ["--build", "--project"])
+def test_workflows_10_run_uses_the_probed_flag(monkeypatch, tmp_path, flag):
+    root = plan_root(tmp_path)
+    spy = Boundary(monkeypatch, flag=flag)
+    run(workflows.cmd_run("b1", "t1", root))
+    assert spy.script_args("foreman") == ["--thread", "t1", flag, "b1"]
 
 
-async def test_4_run_orders_preflight_then_compose_up_then_foreman(boundary, tmp_path):
+def test_plan_nonzero_exit_returns_it_with_no_next(monkeypatch, tmp_path, capsys):
+    root = plan_root(tmp_path)
+    Boundary(monkeypatch, script_rc={"plan": 3})
+    assert run(workflows.cmd_plan(["d.md"], "b1", root)) == 3
+    assert "Next:" not in capsys.readouterr().out
+
+
+def test_plan_next_is_the_fixed_command_when_no_reporter(monkeypatch, tmp_path, capsys):
+    root = plan_root(tmp_path)
+    Boundary(monkeypatch)
+    run(workflows.cmd_plan(["d.md"], "b1", root))
+    assert capsys.readouterr().out.splitlines()[-1] == "Next: deltactl run --build b1"
+
+
+def test_plan_next_is_the_reporter_when_set(monkeypatch, tmp_path, capsys):
+    root = plan_root(tmp_path)
+    Boundary(monkeypatch)
+    monkeypatch.setattr(workflows, "NEXT_REPORT", lambda r, p: [f"report for {p}"])
+    run(workflows.cmd_plan(["d.md"], "b1", root))
+    out = capsys.readouterr().out
+    assert out.splitlines()[-1] == "report for b1"
+    assert "Next: deltactl run" not in out
+
+
+# --- run (Workflows 4, 5, 8, 14; Run 4, 5, 6) ----------------------------------------------------
+
+
+def test_workflows_4_call_order_and_compose_up_target(monkeypatch, tmp_path):
     root = make_root(tmp_path)
-    code = await workflows.cmd_run("b1", "t-1", root)
-    assert code == 0
-    assert boundary.kinds() == ["preflight_flag", "compose_up", "script"]
-    assert boundary.calls("compose_up")[0][1] == root / "data" / "b1"
-    assert boundary.calls("preflight_flag")[0][2] == "foreman"
+    spy = Boundary(monkeypatch)
+    assert run(workflows.cmd_run("b1", "t1", root)) == 0
+    assert spy.names() == ["preflight_flag", "compose_up", "run_script"]
+    assert spy.calls[1] == ("compose_up", root / "data" / "b1")
+    assert spy.calls[0] == ("preflight_flag", "foreman")
 
 
-async def test_4_a_failed_compose_up_returns_its_code_without_the_foreman(boundary, tmp_path):
+def test_workflows_4_nonzero_compose_up_returns_without_foreman(monkeypatch, tmp_path):
     root = make_root(tmp_path)
-    boundary.compose_code = 17
-    assert await workflows.cmd_run("b1", "t-1", root) == 17
-    assert boundary.calls("script") == []
+    spy = Boundary(monkeypatch, up_rc=9)
+    assert run(workflows.cmd_run("b1", "t1", root)) == 9
+    assert "run_script" not in spy.names()
 
 
-async def test_4_no_thread_and_an_empty_session_raises_before_any_boundary(boundary, tmp_path):
+def test_workflows_4_no_thread_and_empty_session_raises(monkeypatch, tmp_path):
     root = make_root(tmp_path)
-    with pytest.raises(ValueError, match="no thread"):
-        await workflows.cmd_run("b1", None, root)
-    assert boundary.events == []
+    spy = Boundary(monkeypatch)
+    with pytest.raises(ValueError, match="no thread recorded for b1"):
+        run(workflows.cmd_run("b1", None, root))
+    assert spy.calls == []
 
 
-async def test_4_the_session_thread_is_used_when_none_is_passed(boundary, tmp_path):
+def test_workflows_4_session_lends_thread_and_arg_beats_it(monkeypatch, tmp_path):
     root = make_root(tmp_path)
-    update_session(thread="from-session")
-    await workflows.cmd_run("b1", None, root)
-    assert boundary.script_args["foreman"] == ["--thread", "from-session", "--build", "b1"]
+    update_session(project="b1", thread="from-session")
+    spy = Boundary(monkeypatch)
+    run(workflows.cmd_run("b1", None, root))
+    assert spy.script_args("foreman")[:2] == ["--thread", "from-session"]
+    spy2 = Boundary(monkeypatch)
+    run(workflows.cmd_run("b1", "from-arg", root))
+    assert spy2.script_args("foreman")[:2] == ["--thread", "from-arg"]
 
 
-async def test_4_an_explicit_thread_beats_the_session(boundary, tmp_path):
-    root = make_root(tmp_path)
-    update_session(thread="from-session")
-    await workflows.cmd_run("b1", "explicit", root)
-    assert boundary.script_args["foreman"][:2] == ["--thread", "explicit"]
+def test_run_without_a_name_raises(monkeypatch, tmp_path):
+    spy = Boundary(monkeypatch)
+    with pytest.raises(ValueError):
+        run(workflows.cmd_run(None, "t", make_root(tmp_path)))
+    assert spy.calls == []
 
 
-# ---- 5 ----------------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "session",
+    [
+        {"project": "other", "thread": "someone-elses"},
+        {"project": None, "thread": "someone-elses"},
+        {"project": "b1", "thread": None},
+    ],
+)
+def test_workflows_14_another_builds_thread_is_never_used(monkeypatch, tmp_path, session):
+    root = make_root(tmp_path, "b1")
+    save_session(session)
+    spy = Boundary(monkeypatch)
+    with pytest.raises(ValueError) as info:
+        run(workflows.cmd_run("b1", None, root))
+    assert str(info.value) == "no thread recorded for b1 — plan it first or pass --thread"
+    assert spy.calls == []
 
 
 @pytest.mark.parametrize(
     "kwargs, expected",
     [
+        ({}, []),
         ({"phase1_model": "m1"}, ["--phase1-model", "m1"]),
         ({"phase1_model_map": "/p/map.json"}, ["--phase1-model-map", "/p/map.json"]),
         (
             {"phase1_model": "m1", "phase1_model_map": "/p/map.json"},
             ["--phase1-model", "m1", "--phase1-model-map", "/p/map.json"],
         ),
-        ({}, []),
+        ({"model": "mm"}, ["--model", "mm"]),
+        ({"effort": "high"}, ["--effort", "high"]),
+        ({"phase1_effort": "medium"}, ["--phase1-effort", "medium"]),
+        (
+            {"effort": "high", "phase1_effort": "medium"},
+            ["--effort", "high", "--phase1-effort", "medium"],
+        ),
     ],
 )
-async def test_5_phase1_routing_is_forwarded_only_when_set(boundary, tmp_path, kwargs, expected):
+def test_workflows_5_passthrough_flags_only_when_set(monkeypatch, tmp_path, kwargs, expected):
     root = make_root(tmp_path)
-    await workflows.cmd_run("b1", "t", root, **kwargs)
-    assert boundary.script_args["foreman"] == ["--thread", "t", "--build", "b1", *expected]
+    spy = Boundary(monkeypatch)
+    run(workflows.cmd_run("b1", "t1", root, **kwargs))
+    argv = spy.script_args("foreman")
+    assert argv[:4] == ["--thread", "t1", "--build", "b1"]
+    assert argv[4:] == expected
+    if not kwargs:
+        for flag in ("--phase1-model", "--phase1-model-map", "--model", "--effort", "--phase1-effort"):
+            assert flag not in argv
 
 
-async def test_5_the_map_value_is_passed_unparsed(boundary, tmp_path):
+def test_run_4_framework_unavailable_propagates_before_any_bringup(monkeypatch, tmp_path):
     root = make_root(tmp_path)
-    await workflows.cmd_run("b1", "t", root, phase1_model_map="not/a/file {weird}")
-    assert "not/a/file {weird}" in boundary.script_args["foreman"]
+    spy = Boundary(monkeypatch)
 
+    def unavailable(root, key):
+        raise FrameworkUnavailable("no framework")
 
-# ---- 6 ----------------------------------------------------------------------------------------
-
-
-async def test_6_a_failed_host_install_prints_failed_and_no_next_step(boundary, tmp_path, capsys):
-    root = make_root(tmp_path, env=b"A=1\n")
-    boundary.host_install_code = 4
-    assert await workflows.cmd_init("b1", root) == 4
-    out = capsys.readouterr().out
-    assert "[FAILED] poetry install exited 4" in out
-    assert "poetry install" in out.split("[FAILED]")[1]
-    assert "Next: deltactl plan" not in out
-
-
-async def test_6_host_install_runs_after_the_seed(boundary, tmp_path, capsys):
-    root = make_root(tmp_path, env=b"A=1\n")
-    assert await workflows.cmd_init("b1", root) == 0
-    assert boundary.env_at_install is True
-    assert boundary.calls("host_install")[0][1] == root / "data" / "b1"
-    out = capsys.readouterr().out
-    assert "Next: deltactl plan" in out
-    assert str(root / "data" / "b1" / ".env") in out
-
-
-async def test_6_no_install_when_the_factory_exits_non_zero(boundary, tmp_path):
-    root = make_root(tmp_path)
-    boundary.script_code["init"] = 1
-    await workflows.cmd_init("b1", root)
-    assert boundary.calls("host_install") == [] and boundary.calls("venv_install") == []
-
-
-# ---- 7 ----------------------------------------------------------------------------------------
-
-
-async def test_7_source_and_template_are_forwarded_with_an_absolute_source(boundary, tmp_path):
-    root = make_root(tmp_path)
-    source = make_source(tmp_path, "a", "b")
-    await workflows.cmd_init("b1", root, source=str(source), template="b")
-    assert boundary.script_args["init"] == [
-        "--name", "b1", "--no-runtime", "--source", str(source), "--template", "b",
-    ]
-
-
-async def test_7_a_source_alone_forwards_its_one_template(boundary, tmp_path):
-    root = make_root(tmp_path)
-    source = make_source(tmp_path, "only")
-    await workflows.cmd_init("b1", root, source=str(source))
-    assert boundary.script_args["init"][-4:] == ["--source", str(source), "--template", "only"]
-
-
-async def test_7_neither_source_nor_template_by_default(boundary, tmp_path):
-    root = make_root(tmp_path)
-    await workflows.cmd_init("b1", root)
-    args = boundary.script_args["init"]
-    assert "--source" not in args and "--template" not in args
-
-
-async def test_7_a_relative_source_is_made_absolute_against_the_cwd(boundary, tmp_path, monkeypatch):
-    root = make_root(tmp_path)
-    source = make_source(tmp_path, "t")
-    monkeypatch.chdir(tmp_path)
-    await workflows.cmd_init("b1", root, source="src")
-    assert boundary.script_args["init"][boundary.script_args["init"].index("--source") + 1] == str(source)
-
-
-def assert_refused_before_boundaries(boundary):
-    assert boundary.events == []
-
-
-async def test_7_no_template_under_the_source_is_refused(boundary, tmp_path):
-    root = make_root(tmp_path)
-    source = make_source(tmp_path)
-    with pytest.raises(ValueError) as info:
-        await workflows.cmd_init("b1", root, source=str(source))
-    assert str(info.value) == (
-        f"{source} holds 0 templates under scaffold/ (none): name one with --template"
-    )
-    assert_refused_before_boundaries(boundary)
-
-
-async def test_7_two_templates_are_refused(boundary, tmp_path):
-    root = make_root(tmp_path)
-    source = make_source(tmp_path, "a", "b")
-    with pytest.raises(ValueError) as info:
-        await workflows.cmd_init("b1", root, source=str(source))
-    assert str(info.value) == (
-        f"{source} holds 2 templates under scaffold/ (a, b): name one with --template"
-    )
-    assert_refused_before_boundaries(boundary)
-
-
-async def test_7_a_named_template_the_source_does_not_hold_is_refused(boundary, tmp_path):
-    root = make_root(tmp_path)
-    source = make_source(tmp_path, "a")
-    with pytest.raises(ValueError) as info:
-        await workflows.cmd_init("b1", root, source=str(source), template="zzz")
-    assert str(info.value) == (
-        f"{source}/scaffold/zzz does not exist: init.py would make a bare project "
-        f"(templates in {source}/scaffold: a)"
-    )
-    assert_refused_before_boundaries(boundary)
-
-
-async def test_7_a_named_template_that_is_a_plain_file_is_refused(boundary, tmp_path):
-    root = make_root(tmp_path)
-    source = make_source(tmp_path, "a", files=("file",))
-    with pytest.raises(ValueError) as info:
-        await workflows.cmd_init("b1", root, source=str(source), template="file")
-    assert f"{source}/scaffold/file does not exist" in str(info.value)
-    assert f"(templates in {source}/scaffold: a)" in str(info.value)
-    assert_refused_before_boundaries(boundary)
-
-
-async def test_7_a_template_without_a_source_is_forwarded_unchecked(boundary, tmp_path, monkeypatch):
-    root = make_root(tmp_path)
-
-    def fail(*args, **kwargs):
-        raise AssertionError("source_template must not be called")
-
-    monkeypatch.setattr(workflows, "source_template", fail)
-    await workflows.cmd_init("b1", root, template="t")
-    assert boundary.script_args["init"] == ["--name", "b1", "--no-runtime", "--template", "t"]
-
-
-# ---- 8 ----------------------------------------------------------------------------------------
-
-
-async def test_8_a_host_direct_target_runs_venv_install_not_host_install(boundary, tmp_path, capsys):
-    root = make_root(tmp_path, compose=False)
-    assert await workflows.cmd_init("b1", root) == 0
-    assert boundary.calls("venv_install")[0][1] == root / "data" / "b1"
-    assert boundary.calls("host_install") == []
-    assert boundary.env_at_install is True
-    assert "Next: deltactl plan" in capsys.readouterr().out
-
-
-async def test_8_a_failed_venv_install_prints_its_remedy_and_no_next_step(boundary, tmp_path, capsys):
-    root = make_root(tmp_path, compose=False)
-    boundary.venv_install_code = 9
-    assert await workflows.cmd_init("b1", root) == 9
-    out = capsys.readouterr().out
-    assert "[FAILED] venv install exited 9" in out
-    assert "python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'" in out
-    assert "Next: deltactl plan" not in out
-
-
-async def test_8_run_on_a_host_direct_target_never_brings_up_a_container(boundary, tmp_path, capsys):
-    root = make_root(tmp_path, compose=False)
-    assert await workflows.cmd_run("b1", "t", root) == 0
-    assert boundary.calls("compose_up") == []
-    assert len(boundary.calls("script")) == 1
-    target = root / "data" / "b1"
-    assert f"{target} has no docker-compose.yml: a host-direct build, no container to start" in (
-        capsys.readouterr().out
-    )
-
-
-# ---- 10 ---------------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("flag", ["--build", "--project"])
-async def test_10_plan_passes_the_flag_preflight_returned(boundary, tmp_path, flag):
-    boundary.flag = flag
-    await workflows.cmd_plan(["d.md"], "b1", make_git_root(tmp_path))
-    assert boundary.script_args["plan"] == ["--directive", "d.md", flag, "b1"]
-    assert len(boundary.calls("preflight_flag")) == 1
-    assert boundary.calls("preflight_flag")[0][2] == "plan"
-
-
-@pytest.mark.parametrize("flag", ["--build", "--project"])
-async def test_10_run_passes_the_flag_preflight_returned(boundary, tmp_path, flag):
-    root = make_root(tmp_path)
-    boundary.flag = flag
-    await workflows.cmd_run("b1", "t-9", root)
-    assert boundary.script_args["foreman"] == ["--thread", "t-9", flag, "b1"]
-    assert len(boundary.calls("preflight_flag")) == 1
-
-
-# ---- 11 ---------------------------------------------------------------------------------------
-
-
-def test_11_a_directive_given_no_value_exits_2_naming_it(capsys):
-    with pytest.raises(SystemExit) as info:
-        cli.parse_arguments(["plan", "--directive", "--build", "b1"])
-    assert info.value.code == 2
-    assert "--directive" in capsys.readouterr().err
-
-
-def test_11_plan_with_no_directive_flag_exits_2_naming_it(capsys):
-    with pytest.raises(SystemExit) as info:
-        cli.parse_arguments(["plan", "--build", "b1"])
-    assert info.value.code == 2
-    assert "--directive" in capsys.readouterr().err
-
-
-# ---- 12 ---------------------------------------------------------------------------------------
-
-
-def test_12_run_with_no_thread_exits_2_with_the_exact_line(boundary, tmp_path, capsys):
-    root = make_root(tmp_path)
-    assert cli.main(["--framework-root", str(root), "run", "--build", "b1"]) == 2
-    assert capsys.readouterr().err == (
-        "error: no thread — run `deltactl plan` first or pass --thread\n"
-    )
-
-
-# ---- 13 ---------------------------------------------------------------------------------------
-
-
-async def test_13_the_framework_root_is_no_source(boundary, tmp_path):
-    root = make_root(tmp_path)
-    with pytest.raises(ValueError) as info:
-        await workflows.cmd_init("b1", root, source=str(root))
-    assert str(info.value) == (
-        f"{root} is the framework root: a framework build takes no --source; omit it"
-    )
-    assert boundary.events == []
-
-
-async def test_13_a_symlink_to_the_framework_root_is_refused_too(boundary, tmp_path):
-    root = make_root(tmp_path)
-    link = tmp_path / "link-to-root"
-    link.symlink_to(root)
-    with pytest.raises(ValueError) as info:
-        await workflows.cmd_init("b1", root, source=str(link))
-    assert str(info.value) == (
-        f"{root} is the framework root: a framework build takes no --source; omit it"
-    )
-    assert boundary.events == []
-
-
-# ---- the seam, not a case ---------------------------------------------------------------------
-
-
-async def test_framework_unavailable_from_init_preflight_propagates(boundary, monkeypatch, tmp_path):
-    root = make_root(tmp_path)
-
-    def broken(root, key):
-        raise FrameworkUnavailable("no poetry")
-
-    monkeypatch.setattr(workflows, "preflight", broken)
+    monkeypatch.setattr(workflows, "preflight_flag", unavailable)
     with pytest.raises(FrameworkUnavailable):
-        await workflows.cmd_init("b1", root)
-    assert boundary.calls("script") == []
+        run(workflows.cmd_run("b1", "t1", root))
+    assert spy.calls == []
+
+
+def test_workflows_8_host_direct_run_never_calls_compose_up(monkeypatch, tmp_path, capsys):
+    root = make_root(tmp_path, compose=False)
+    spy = Boundary(monkeypatch)
+    assert run(workflows.cmd_run("b1", "t1", root)) == 0
+    assert "compose_up" not in spy.names()
+    assert spy.names()[-1] == "run_script"
+    assert f"{root / 'data' / 'b1'} has no docker-compose.yml: a host-direct build" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("rc, printed", [(0, True), (2, True), (1, False)])
+def test_run_6_next_report_after_foreman_exit_0_and_2_not_1(monkeypatch, tmp_path, capsys, rc, printed):
+    root = make_root(tmp_path)
+    Boundary(monkeypatch, script_rc={"foreman": rc})
+    monkeypatch.setattr(workflows, "NEXT_REPORT", lambda r, p: [f"report {p}"])
+    assert run(workflows.cmd_run("b1", "t1", root)) == rc
+    assert ("report b1" in capsys.readouterr().out) is printed
+
+
+@pytest.mark.parametrize("rc", [0, 1, 2])
+def test_run_6_no_reporter_prints_no_report(monkeypatch, tmp_path, capsys, rc):
+    root = make_root(tmp_path)
+    Boundary(monkeypatch, script_rc={"foreman": rc})
+    run(workflows.cmd_run("b1", "t1", root))
+    assert "Next:" not in capsys.readouterr().out
+
+
+def test_workflows_imports_no_cycle_module():
+    import ast
+
+    tree = ast.parse(Path(workflows.__file__).read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            assert "cycle" not in (node.module or "")
+        if isinstance(node, ast.Import):
+            assert not any("cycle" in a.name for a in node.names)

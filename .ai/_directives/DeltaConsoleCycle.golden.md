@@ -83,7 +83,7 @@ reads.)
    none, output and record are as before. Do NOT bring back `eval carry` or
    `carry.py`: `eval carry` must not parse. Tests (one test per case, every fixture by value): §4.5's REQUIRED tests and §4.7's, each its
    own test, and §5.2's `~/x` case:
-   *Carry:* §4.5 (1)–(20); §4.7 1–3
+   *Carry:* §4.5 (1)–(21); §4.7 1–3
    *Carry:* §8.2 1
 
 2. **M2 - Golden Value Carry `eval anchors --golden` (Covers Contract §4.6 + §5.3).** Author
@@ -174,7 +174,7 @@ break); a typed signature carries its shorthand: one line holds `name(`, every i
    review, record or trailer does not count for it); the PA's and IE's steps are the Project Architect's (`PROJECT_ARCHITECT = "Project Architect"`; `deltactl session
    architect --build <build>`, which `integration --build` names, the build's name in it), BOTH
    reviews `deltactl session reviewer --plan <build>` and `--build <build>`, as a factory build's, each action naming the brief and its
-   report in the satellite (`AR_MODE1_PREREVIEW_<build>.md`, `AR_MODE2_BUILDREVIEW_<build>.md`), and the closed step (stage `closed`) `deltactl promote satellite --build <build> --repo
+   report in the satellite (`AR_MODE1_PREREVIEW_<build>.md`, `AR_MODE2_BUILDREVIEW_<build>.md`), and the closed step (stage `closed`), the Project Architect's too, NEVER the Operator's, `deltactl promote satellite --build <build> --repo
    <satellite> --dry-run`, its action by value `the cycle is closed: promote the build into the satellite <satellite> (its dry run, then without --dry-run), or plan the next build` (a factory build's: Operator, `deltactl promote framework --build <build> --dry-run` when `promotes_in_place(framework_root)` (a `Promoted-Build` commit on the root's first-parent `main`), else `the cycle is closed: promote the build into a new framework root, or plan the next build`), NEVER "by hand"; its gates step's action by value `` the §7.2 gate span on the host (preflight, each directive's gate scripts through `deltactl gate run`, cleanup), one report per directive at <satellite>/.ai/reports/GATE_<directive>_<build>.md `` (the backticks around `deltactl gate run` are part of the literal); its givens are the
    anchors records of the directives the build PLANNED, never every golden the satellite now holds. A satellite gate report reading `FAIL` with a line `**Accepted by the Operator:** <reason>` (a reason, not empty, `-` or `—`; `accepted_fail`) counts as dispositioned, evidence `<stem> FAIL (accepted)`; NEVER a missing or unreadable report. Once every gate report reads `PASS` (or an accepted `FAIL`), its gates are not done while a report row
    reads `OPERATOR`, or `DECLINED` with no reason (`pending_operator_steps`): the step is the
@@ -184,6 +184,8 @@ break); a typed signature carries its shorthand: one line holds `name(`, every i
    naming the SCRIPTED pending rows alone. A pending row with a cell holding `(the Operator, by
    hand)` (`hand_run_commands`) is run by hand: once only such rows are pending, the Operator's step
    names their own commands joined `; ` (`deltactl reap --yes`), NEVER a `DELTA_GATE_OPERATOR=1` rerun.
+   The hand-back: a stem whose script's newest `operator` run (`operator_run_ended`, an interrupted or failed one included) ended AFTER its report's mtime is run; once no scripted stem is left unrun, the step is the
+   Project Architect's, `record the Operator's results in <report> (step(s) <rows>)…`; a step of hand-run rows alone stays the Operator's, with that text as `NextStep.handback`, on which `session architect --build` starts.
    After the closed step, a commit in the close packet's repository carrying `Promoted-Build:
    <build>` (`promoted_by`) adds a stage `promoted`, the architect's `deltactl promote release --tag
    <tag> --repo <repository> --dry-run`; a commit on any ref whose `Promotion-Commit` is that sha
@@ -198,15 +200,16 @@ break); a typed signature carries its shorthand: one line holds `name(`, every i
    `workflows.py` to import `cycle`. Each step carries its stage, and
    every Framework Architect step's command before the closed step is `deltactl session architect --build <build>` (a factory
    build's plan review: `deltactl session reviewer --plan <build>`), the operator-review pause's
-   included: `deltactl run --build <build>` is in its action, NEVER its command.
+   included: `deltactl run --build <build>` is in its action, NEVER its command. That action and the Mode-1
+   dispositions' (both by value in Contract §4.1) end at the disposition and say the run is then the Operator's, NEVER that the architect runs it.
    The gates step's action is `the §7.2 gate span (preflight, every directive's gate, cleanup)`.
    A scoped build's gated stems are the planned ones, then `rerun_stems(project_dir)`, the
    `gates_rerun` list of `.ai/SCOPE.json` (absent → `[]`). Each rerun entry is marked
    ` (rerun: §7.2 changed)`. An ill-formed file is `ValueError` `.ai/SCOPE.json ill-formed: <why>`:
    the gates stage reads not done with that evidence, and `next` still exits 0, NEVER a crash.
-   Tests (one test per case, every fixture by value): the twenty-five properties of Contract §4.1 and
+   Tests (one test per case, every fixture by value): the twenty-nine properties of Contract §4.1 and
    §4.4's 1, by property (names are not prescribed), each lettered sub-item its own case.
-   *Carry:* §4.1 1–27; §4.4 1
+   *Carry:* §4.1 1–29; §4.4 1
    *Carry:* §8.2 1
    `@produces: DeltaConsole/cycle.next_step` `@produces: DeltaConsole/commands.cycle_next`
 
@@ -227,18 +230,19 @@ break); a typed signature carries its shorthand: one line holds `name(`, every i
    `satellite_plan_review_prompt`), `--build <build>` (reviewer: the Mode-2 review, refused until M3's `missing_review_givens`
    is empty, the preconditions and each `anchors.record_path` record, or on a satellite build
    `missing_satellite_givens`, its prompt `satellite_review_prompt`; every reviewer session runs at
-   the framework root, a satellite's too, its prompt's absolute paths reaching the satellite; architect: only on the PA's step, with
+   the framework root, a satellite's too, its prompt's absolute paths reaching the satellite, and a satellite build's
+   review ALONE adds, BEFORE `--append-system-prompt` and NEVER last, `--add-dir <satellite> --allowedTools Edit(/<satellite>/.ai/reports/**)` (`reviewed_satellite`); architect: only on the PA's step, with
    prompt `Build <build> (data/<build>), stage '<stage>'. Your step: <action>.`) and `--ad-hoc`; a
    bare reviewer is refused while its session build has a review due; `integration --build
    <build>` runs in the build and starts only on the gates step (the same `step_prompt`), and `--ad-hoc` starts it bare. A refusal on another owner's step (architect `--build`, factory or satellite, and `integration --build`) is `the next step on <build> is not the <Framework Architect|Project Architect|Integration Engineer>'s:` then `render(cycle)[-2:]` each indented two spaces (`Next — <owner>: <action>` and the command), integration's then `For other integration work, pass --ad-hoc.`: owner, ACTION and command, NEVER the owner and command alone. `integration` and `coding` take `--build <build>` as where they run (`session_cwd(root, role, build, satellite)`; `coding --build --ad-hoc` and `integration --build --ad-hoc` start bare). `_cmd_session` passes `build=args.build` and `ad_hoc` to `session_stage_prompt`, and appends a non-None prompt as the last argv element. Every review prompt names the
-   report to write, `<prefix>_<build>.md` or the first free `_r<n>` (n ≥ 2), never an existing one,
+   report to write, `<prefix>_<build>.md` (`AR_MODE1_PREREVIEW` for a plan review, `AR_MODE2_BUILDREVIEW` for a build review, M3's prefixes) or the first free `_r<n>` (n ≥ 2), never an existing one,
    under the satellite for a satellite build.
    `coding --build <build>` appends the BUILD's `blueprints/personas/CLAUDE_CODING_AGENT.md` (the file the Foreman appends), refused when the build lacks it; bare `coding` the root's.
-   Tests (one test per case, every fixture by value): §4.2's (1)–(11) and 12–30 and §4.4's 2, by
+   Tests (one test per case, every fixture by value): §4.2's (1)–(11) and 12–32 and §4.4's 2, by
    property (names are not prescribed), each lettered sub-item its own case; each role helper
    defined in `delta_console.roles` (a callable's `__module__`) and none in `cli.py`, `session.py`
    or `delta_console.commands.cycle`, where `_cmd_session` is defined.
-   *Carry:* §4.2 (1)–(11); §4.2 12–30; §4.2 [A checkout's own role (an open role).] 1–4; §4.4 2
+   *Carry:* §4.2 (1)–(11); §4.2 12–32; §4.2 [A checkout's own role (an open role).] 1–4; §4.4 2
    *Carry:* §8.2 1
    `@produces: DeltaConsole/commands.cycle_session_stage`
 
@@ -263,7 +267,7 @@ break); a typed signature carries its shorthand: one line holds `name(`, every i
    line is literally `harvested <n> item(s) from <source>: <d> declaration(s), <f>
    future-improvement(s), <r> operator-review request(s); <p> name a parent symbol` (a gate step
    may read it). Do NOT write into the build.
-   Tests (one test per case, every fixture by value): the seven properties of Contract §4.3 and
+   Tests (one test per case, every fixture by value): the eight properties of Contract §4.3 and
    §4.4's 3, by property (names are not prescribed).
    *Carry:* §4.3 1–8; §4.4 3
    *Carry:* §8.2 1

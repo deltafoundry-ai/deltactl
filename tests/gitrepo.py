@@ -1,7 +1,4 @@
-"""Synthetic git repositories for the CLI and gitflow suites.
-
-Import only as `from tests.gitrepo import ...`, never `from gitrepo import ...`.
-"""
+"""Synthetic git repositories for the suite. Import as `from tests.gitrepo import ...`."""
 
 import subprocess
 from pathlib import Path
@@ -13,7 +10,7 @@ def git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProces
     )
     if check and result.returncode != 0:
         raise AssertionError(
-            f"git {' '.join(args)} failed in {cwd}: {result.stderr.strip() or result.stdout.strip()}"
+            f"git {' '.join(args)} failed in {cwd}: {result.stdout}{result.stderr}"
         )
     return result
 
@@ -21,11 +18,12 @@ def git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProces
 def init_repo(path: Path, *, branch: str = "main", commit: bool = True) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     git(path, "init", "-b", branch)
-    git(path, "config", "user.email", "test@example.com")
+    # A repository-local identity: the suite's global git configuration is empty.
     git(path, "config", "user.name", "Test")
+    git(path, "config", "user.email", "test@example.invalid")
     if commit:
         (path / "README.md").write_text("base\n")
-        git(path, "add", "-A")
+        git(path, "add", "README.md")
         git(path, "commit", "-m", "initial commit")
     return path
 

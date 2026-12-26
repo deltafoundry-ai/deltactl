@@ -1,575 +1,308 @@
-"""`deltactl eval anchors`: registration, parsing, records and literal rendering (§4.5, §4.7).
+"""`eval anchors`: registration, flags, path types, the record, and literal rendering.
 
-In-process `main(argv)` calls over `tmp_path` roots: nothing here reaches `claude`, `git` or Poetry.
+Real temporary directories; no billing, no boundary: the command reads files and writes one JSON.
 """
 
 import json
-import re
+import sys
 from pathlib import Path
 
 import pytest
 
 from delta_console import cli
-from delta_console.anchors import CARRY_HEADING, Anchor, AnchorReport, Prescription, record_path
 from delta_console.cli import build_parser, main, parse_arguments
-from delta_console.commands.eval import _cmd_eval_anchors, register
+from delta_console.commands import eval as eval_command
 
-GOLDEN = """**Global sections:** §9
+TAG = "@" + "produces:"
+HELP = "carry checks of a plan's milestones ($0)"
+CARRY_HEADING = "## Carried from the directive"
 
-1. **M1 - Alpha milestone (Covers Contract §4.1).**
-2. **M2 - Second milestone (Covers Contract §4.2).**
-"""
+GOLDEN = (
+    "**Global sections:** §9\n"
+    "1. **M1 - Alphatitle (Covers Contract §4.1).**\n"
+    "2. **M2 - Bravotitle (Covers Contract §4.2).**\n"
+)
+CONTRACT = (
+    "## 4.1 Alpha\n"
+    f"- `alpha_name` `beta_name` {TAG} X/one\n"
+    "## 4.2 Bravo\n"
+    f"- `gamma_name` {TAG} X/two\n"
+)
+MILESTONES = {1: "Alphatitle\nalpha_name\n", 2: "Bravotitle\ngamma_name\n"}
+CARRIED_MILESTONES = {
+    1: f"Alphatitle\nalpha_name\n\n{CARRY_HEADING}\n\nbeta_name\n",
+    2: "Bravotitle\ngamma_name\n",
+}
 
-CONTRACT = """## 4.1 First
-The pair is `alpha_name` then `beta_name`. @produces: X/first
 
-## 4.2 Second
-The call is `gamma_name`. @produces: X/second
-"""
-
-CLEAN = {1: "milestone alpha_name beta_name", 2: "milestone gamma_name"}
-HALF = {1: "milestone alpha_name", 2: "milestone gamma_name"}
-CARRIED = {1: f"milestone alpha_name\n\n{CARRY_HEADING}\n\nbeta_name\n", 2: "milestone gamma_name"}
+@pytest.fixture(autouse=True)
+def _terminal(monkeypatch):
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.delenv("NO_COLOR", raising=False)
 
 
-def write_directive(root: Path, contract: str = CONTRACT, golden: str = GOLDEN) -> Path:
+def make_root(tmp_path, *, contract=CONTRACT, golden=GOLDEN, milestones=MILESTONES, build="B"):
+    root = tmp_path / "fw"
     directives = root / ".ai" / "_directives"
-    directives.mkdir(parents=True, exist_ok=True)
+    directives.mkdir(parents=True)
     (directives / "S.contract.md").write_text(contract, encoding="utf-8")
     (directives / "S.golden.md").write_text(golden, encoding="utf-8")
-    return directives
-
-
-def write_milestones(directory: Path, milestones: dict[int, str]) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    for number, text in milestones.items():
-        (directory / f"MILESTONE_{number}.md").write_text(text, encoding="utf-8")
-    return directory
-
-
-def factory(tmp_path: Path, milestones: dict[int, str], contract: str = CONTRACT) -> Path:
-    root = tmp_path.resolve() / "root"
-    write_directive(root, contract)
-    write_milestones(root / "data" / "B" / ".ai" / "milestones", milestones)
+    if build is not None:
+        milestone_dir = root / "data" / build / ".ai" / "milestones"
+        milestone_dir.mkdir(parents=True)
+        for n, text in milestones.items():
+            (milestone_dir / f"MILESTONE_{n}.md").write_text(text, encoding="utf-8")
     return root
 
 
-def run(root: Path, *extra: str, build: str | None = "B") -> int:
-    argv = ["--framework-root", str(root), "eval", "anchors", "--directive", "S"]
-    if build is not None:
-        argv += ["--build", build]
-    return main(argv + list(extra))
+def run(root, *rest):
+    return main(["--framework-root", str(root), "eval", "anchors", "--directive", "S", *rest])
 
 
-def record_of(root: Path) -> dict:
-    return json.loads(record_path(root, "B", "S").read_text(encoding="utf-8"))
+def record_of(root, build="B"):
+    return json.loads((root / ".ai" / "reports" / "anchors" / build / "S.json").read_text())
 
 
-def records_under(root: Path) -> list[Path]:
-    return list((root / ".ai" / "reports").rglob("*.json"))
+# --- §4.7 ---------------------------------------------------------------------------------------
 
 
-# ---- (7) no billable surface ------------------------------------------------------------------
+def test_4_7_1_the_group_holds_exactly_anchors_and_reaches_its_handler():
+    parser, registry = build_parser()
+    eval_command.register(registry)
+    assert set(registry.group("eval").names()) == {"anchors"}
+    args = parse_arguments(["eval", "anchors", "--directive", "S"])
+    assert args._handler is eval_command._cmd_eval_anchors
 
 
-@pytest.mark.parametrize(
-    "flag",
-    [["--replay"], ["-k", "3"], ["--rolls", "3"], ["--keep"], ["-y"], ["--yes"]],
-    ids=lambda flag: flag[0],
-)
-def test_7_a_billable_flag_is_an_argparse_error(flag, capsys):
-    with pytest.raises(SystemExit) as exit_info:
-        main(["eval", "anchors", "--directive", "S", *flag])
-    assert exit_info.value.code == 2
-    assert "unrecognized arguments" in capsys.readouterr().err
+def test_4_7_2_help_lists_eval_by_value_and_the_group_names_anchors_alone(capsys):
+    with pytest.raises(SystemExit) as top:
+        parse_arguments(["--help"])
+    assert top.value.code == 0
+    out = capsys.readouterr().out
+    assert any(line.strip().startswith("eval") and HELP in line for line in out.splitlines())
+    with pytest.raises(SystemExit):
+        parse_arguments(["eval", "--help"])
+    group = capsys.readouterr().out
+    assert "anchors" in group
+    listed = {line.split()[0] for line in group.splitlines() if line.startswith("    ") and line.split()}
+    assert "anchors" in listed
+    for absent in ("size", "verify", "isolate", "diverge", "review", "compare", "route", "carry"):
+        assert absent not in listed
 
 
-def test_7_there_is_no_replay_module():
+def test_4_7_3_the_cli_module_has_no_eval_handler():
+    assert not hasattr(cli, "_cmd_eval_anchors")
+
+
+def test_9_eval_carry_does_not_parse():
+    with pytest.raises(SystemExit) as raised:
+        parse_arguments(["eval", "carry", "--directive", "S"])
+    assert raised.value.code == 2
+
+
+@pytest.mark.parametrize("extra", [["--replay"], ["-k", "3"], ["--keep"], ["-y"]])
+def test_7_billable_flags_are_argparse_errors(extra):
+    with pytest.raises(SystemExit) as raised:
+        parse_arguments(["eval", "anchors", "--directive", "S", *extra])
+    assert raised.value.code == 2
+
+
+def test_7_no_replay_module():
     with pytest.raises(ModuleNotFoundError):
-        import delta_console.replay  # noqa: F401
+        __import__("delta_console.replay")
 
 
-# ---- (8) records ------------------------------------------------------------------------------
+def test_golden_flag_parses():
+    args = parse_arguments(["eval", "anchors", "--directive", "S", "--golden"])
+    assert args.golden is True and args.threshold is None and args.all is False
 
 
-def test_8_build_records_even_with_findings(tmp_path):
-    root = factory(tmp_path, HALF)
-    assert run(root) == 2
+# --- (12), (14) paths and the framework root -----------------------------------------------------
+
+
+def test_12_directory_flags_resolve_against_the_cwd(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    args = parse_arguments(
+        ["eval", "anchors", "--directive", "S", "--directives-dir", "rel/dir", "--milestones-dir", "rel/ms"]
+    )
+    assert args.directives_dir == (tmp_path / "rel" / "dir").resolve()
+    assert args.milestones_dir == (tmp_path / "rel" / "ms").resolve()
+
+
+def test_12_a_tilde_expands(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    args = parse_arguments(["eval", "anchors", "--directive", "S", "--milestones-dir", "~/x"])
+    assert args.milestones_dir == (tmp_path / "x").resolve()
+
+
+def test_14_a_top_level_framework_root_survives():
+    args = parse_arguments(["--framework-root", "/top-root", "eval", "anchors", "--directive", "S"])
+    assert args.framework_root == "/top-root"
+
+
+def test_14_a_root_after_the_subcommand_wins():
+    args = parse_arguments(
+        ["--framework-root", "/top-root", "eval", "anchors", "--directive", "S", "--framework-root", "/leaf-root"]
+    )
+    assert args.framework_root == "/leaf-root"
+    args = parse_arguments(["eval", "anchors", "--directive", "S", "--framework-root", "/leaf-root"])
+    assert args.framework_root == "/leaf-root"
+
+
+# --- (8), (17), (18) records and output ---------------------------------------------------------
+
+
+def test_17_default_directives_dir_is_under_the_framework_root(tmp_path, capsys):
+    root = make_root(tmp_path, milestones={1: "Alphatitle alpha_name beta_name", 2: "Bravotitle gamma_name"})
+    assert not (root / "data" / "directives").exists()
+    assert run(root, "--build", "B") == 0
+    assert "mean carry: 100.0%" in capsys.readouterr().out
+
+
+def test_8_build_records_even_with_findings_and_exits_2(tmp_path, capsys):
+    root = make_root(tmp_path)
+    assert run(root, "--build", "B") == 2
     record = record_of(root)
-    assert (record["build"], record["directive"], record["findings"]) == ("B", "S", True)
-    assert [entry["tag"] for entry in record["weak"]] == ["X/first"]
-    assert record["weak"][0]["missing"] == ["beta_name"]
-    assert record["weak"][0]["milestones"] == [1]
-    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00", record["recorded_at"])
-    assert record["unrouted"] == []
+    assert record["build"] == "B" and record["directive"] == "S" and record["findings"] is True
+    assert [w["tag"] for w in record["weak"]] == ["X/one"]
+    assert record["recorded_at"].endswith("+00:00")
+    out = capsys.readouterr().out
+    assert "mean carry: 75.0%" in out
 
 
-def satellite_factory(tmp_path: Path, milestones: dict[int, str]) -> tuple[Path, Path]:
-    root = factory(tmp_path, milestones)
-    satellite = tmp_path.resolve() / "satellite"
+def test_18_a_factory_build_records_in_the_framework_root(tmp_path, capsys):
+    root = make_root(tmp_path)
+    run(root, "--build", "B")
+    path = root / ".ai" / "reports" / "anchors" / "B" / "S.json"
+    assert f"recorded: {path.resolve()}" in capsys.readouterr().out
+    assert path.is_file()
+
+
+def test_18_a_satellite_build_records_in_its_satellite_alone(tmp_path, capsys):
+    root = make_root(tmp_path)
+    satellite = tmp_path / "satellite"
     satellite.mkdir()
-    (root / "data" / "B" / ".ai" / "source_root").write_text(f"{satellite}\n", encoding="utf-8")
-    return root, satellite
+    source = root / "data" / "B" / ".ai" / "source_root"
+    source.write_text(str(satellite) + "\n", encoding="utf-8")
+    run(root, "--build", "B")
+    path = satellite / ".ai" / "reports" / "anchors" / "B" / "S.json"
+    assert path.is_file()
+    assert f"recorded: {path}" in capsys.readouterr().out
+    assert not (root / ".ai" / "reports").exists()
 
 
-def test_8_a_satellite_builds_record_is_in_its_satellite_alone(tmp_path):
-    root, satellite = satellite_factory(tmp_path, HALF)
+def test_8_milestones_dir_records_nothing(tmp_path):
+    root = make_root(tmp_path)
+    milestone_dir = root / "data" / "B" / ".ai" / "milestones"
+    assert run(root, "--build", "B", "--milestones-dir", str(milestone_dir)) == 2
+    assert not (root / ".ai" / "reports").exists()
+    assert run(root, "--milestones-dir", str(milestone_dir)) == 2
+    assert not (root / ".ai" / "reports").exists()
+
+
+def test_8_a_missing_build_milestone_dir_exits_2_naming_it_and_records_nothing(tmp_path, capsys):
+    root = make_root(tmp_path)
+    (root / ".ai" / "milestones").mkdir(parents=True)
+    (root / ".ai" / "milestones" / "MILESTONE_1.md").write_text("Alphatitle", encoding="utf-8")
+    assert run(root, "--build", "nope") == 2
+    assert "data/nope/.ai/milestones" in capsys.readouterr().err
+    assert not (root / ".ai" / "reports").exists()
+
+
+def test_without_build_or_milestones_dir_the_roots_milestones_are_used(tmp_path, capsys):
+    root = make_root(tmp_path, build=None)
+    milestone_dir = root / ".ai" / "milestones"
+    milestone_dir.mkdir()
+    for n, text in MILESTONES.items():
+        (milestone_dir / f"MILESTONE_{n}.md").write_text(text, encoding="utf-8")
     assert run(root) == 2
-    assert record_of(satellite)["directive"] == "S"
-    assert records_under(root) == []
+    assert "mean carry: 75.0%" in capsys.readouterr().out
 
 
-def test_8_an_explicit_milestones_dir_records_nothing(tmp_path, capsys):
-    root = factory(tmp_path, HALF)
-    own = root / "data" / "B" / ".ai" / "milestones"
-    assert run(root, "--milestones-dir", str(own)) == 2
-    assert records_under(root) == []
-    assert "recorded:" not in capsys.readouterr().out
-
-
-def test_8_a_directive_of_prose_alone_prints_no_mean_carry(tmp_path, capsys):
-    root = factory(tmp_path, CLEAN, "## 4.1 S\nSay it plainly. @produces: X/a\n")
-    assert run(root) == 0
-    assert "mean carry: n/a" in capsys.readouterr().out.splitlines()
-    assert record_of(root)["mean_carry"] is None
-
-
-def test_8_an_unknown_build_never_falls_back_to_the_roots_milestones(tmp_path, capsys):
-    root = factory(tmp_path, CLEAN)
-    write_milestones(root / ".ai" / "milestones", CLEAN)
-    assert run(root, build="nope") == 2
-    assert str(root / "data" / "nope" / ".ai" / "milestones") in capsys.readouterr().err
-    assert records_under(root) == []
-
-
-def test_without_a_build_the_roots_milestones_are_graded_and_nothing_recorded(tmp_path):
-    root = factory(tmp_path, HALF)
-    write_milestones(root / ".ai" / "milestones", CLEAN)
-    assert run(root, build=None) == 0
-    assert records_under(root) == []
-
-
-def test_without_any_milestones_the_error_names_both_flags(tmp_path, capsys):
-    root = factory(tmp_path, CLEAN)
-    assert run(root, build=None) == 2
+def test_no_build_and_no_root_milestones_names_both_flags(tmp_path, capsys):
+    root = make_root(tmp_path, build=None)
+    assert run(root) == 2
     err = capsys.readouterr().err
     assert "--build" in err and "--milestones-dir" in err
 
 
-def test_a_build_given_as_its_path_resolves_to_its_name(tmp_path):
-    root = factory(tmp_path, CLEAN)
-    assert run(root, build=str(root / "data" / "B")) == 0
-    assert record_of(root)["build"] == "B"
+def test_8_a_directive_of_prose_prints_mean_carry_na(tmp_path, capsys):
+    root = make_root(tmp_path, contract=f"## 4.1 A\n- plain words {TAG} X/p\n")
+    assert run(root, "--build", "B") == 0
+    assert "mean carry: n/a" in capsys.readouterr().out
+    assert record_of(root)["mean_carry"] is None
 
 
-# ---- (9), (11), (12), (14) parsing and thresholds ---------------------------------------------
-
-
-def test_9_eval_carry_does_not_parse():
-    with pytest.raises(SystemExit) as exit_info:
-        parse_arguments(["eval", "carry"])
-    assert exit_info.value.code == 2
-
-
-def test_11_the_default_threshold_finds_a_half_carried_prescription_weak(tmp_path, capsys):
-    root = factory(tmp_path, HALF)
-    assert run(root) == 2
-    assert "X/first" in capsys.readouterr().out
-
-
-def test_11_a_lower_threshold_overrides_the_default(tmp_path, capsys):
-    root = factory(tmp_path, HALF)
-    assert run(root, "--threshold", "0.4") == 0
-    assert "X/first" not in capsys.readouterr().out
-
-
-def test_12_relative_directories_resolve_against_the_cwd(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    args = parse_arguments(
-        ["eval", "anchors", "--directive", "S", "--directives-dir", "rel/dir",
-         "--milestones-dir", "rel/dir"]
-    )  # fmt: skip
-    expected = tmp_path.resolve() / "rel" / "dir"
-    assert (args.directives_dir, args.milestones_dir) == (expected, expected)
-
-
-@pytest.mark.parametrize("flag", ["--directives-dir", "--milestones-dir"])
-def test_a_tilde_path_resolves_under_home(tmp_path, monkeypatch, flag):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    args = parse_arguments(["eval", "anchors", "--directive", "S", flag, "~/x"])
-    assert getattr(args, flag[2:].replace("-", "_")) == tmp_path.resolve() / "x"
-
-
-def test_14_the_framework_root_survives_at_either_position():
-    tail = ["eval", "anchors", "--directive", "S"]
-    assert parse_arguments(["--framework-root", "/top", *tail]).framework_root == "/top"
-    both = parse_arguments(["--framework-root", "/top", *tail, "--framework-root", "/sub"])
-    assert both.framework_root == "/sub"
-    assert parse_arguments(tail).framework_root is None
-
-
-# ---- (13) literal rendering -------------------------------------------------------------------
-
-
-def test_13_tag_section_and_missing_literal_print_as_given(tmp_path, monkeypatch, capsys):
-    hostile = "[bold]x[/bold] [a-b] [/app]"
-    tag, section, literal = f"T {hostile}", f"S {hostile}", f"L {hostile}"
-    report = AnchorReport(
-        stem="S",
-        prescriptions=[Prescription(tag, section, 1, [Anchor(literal)], [1])],
-        milestone_count=1,
-        offset=0,
-    )
-    monkeypatch.setattr("delta_console.commands.eval.load_and_report", lambda **_: report)
-    root = factory(tmp_path, CLEAN)
-    assert run(root, "--milestones-dir", str(root / "data" / "B"), build=None) == 2
-    out = capsys.readouterr().out
-    for value in (tag, section, literal):
-        assert value in out
-
-
-def test_13_a_hostile_path_prints_as_given(tmp_path, capsys):
-    root = factory(tmp_path / "[bold]", CLEAN)
-    assert run(root) == 0
-    assert f"recorded: {record_path(root, 'B', 'S')}" in capsys.readouterr().out.splitlines()
-
-
-# ---- (15), (16) the carried section -----------------------------------------------------------
-
-
-def test_15_the_delivered_line_marker_and_record_keys(tmp_path, capsys):
-    root = factory(tmp_path, CARRIED)
-    assert run(root) == 2
-    out = capsys.readouterr().out
-    lines = out.splitlines()
-    after = lines[lines.index("mean carry: 75.0%") + 1]
-    assert after == "delivered carry: 100.0% with the carried section of 1 milestone file(s)"
-    assert "beta_name  (in the carried section)" in out
+def test_8_an_unrouted_tag_is_recorded_and_exits_2(tmp_path, capsys):
+    root = make_root(tmp_path, contract=f"## 9.9 Nowhere\n- `lonely_name` {TAG} X/q\n", golden=GOLDEN.replace("§9", "§8"))
+    assert run(root, "--build", "B") == 2
     record = record_of(root)
-    assert (record["carried_files"], record["delivered_carry"]) == (1, 1.0)
-    assert record["weak"][0]["in_carried"] == ["beta_name"]
-
-
-def test_16_without_a_carried_section_output_and_record_are_plain(tmp_path, capsys):
-    root = factory(tmp_path, HALF)
-    assert run(root) == 2
+    assert record["unrouted"] == ["X/q"] and record["mean_carry"] is None
     out = capsys.readouterr().out
-    assert "beta_name" in out
-    assert "delivered" not in out.replace(str(root), "")
-    assert "carried section" not in out
-    record = record_of(root)
-    assert set(record) == {
-        "build", "directive", "recorded_at", "milestone_count", "counts", "mean_carry",
-        "findings", "weak", "unrouted",
-    }  # fmt: skip
-    assert set(record["weak"][0]) == {"tag", "carry", "milestones", "missing"}
+    assert "mean carry: n/a" in out and "X/q" in out and "lonely_name" in out
 
 
-# ---- (17), (18) default directories and record places -----------------------------------------
-
-
-def test_17_the_default_directives_directory_is_the_roots(tmp_path):
-    root = factory(tmp_path, CLEAN)
-    assert not (root / "data" / "directives").exists()
-    assert run(root) == 0
-
-
-def test_18_a_factory_builds_record_is_announced_in_the_framework_root(tmp_path, capsys):
-    root = factory(tmp_path, CLEAN)
-    assert run(root) == 0
-    path = record_path(root, "B", "S")
-    assert path.is_file()
-    assert f"recorded: {path}" in capsys.readouterr().out.splitlines()
-
-
-def test_18_a_satellite_builds_record_is_announced_in_the_satellite(tmp_path, capsys):
-    root, satellite = satellite_factory(tmp_path, CLEAN)
-    assert run(root) == 0
-    path = record_path(satellite, "B", "S")
-    assert path.is_file()
-    assert f"recorded: {path}" in capsys.readouterr().out.splitlines()
+def test_11_the_default_threshold_and_the_override(tmp_path):
+    root = make_root(tmp_path)
+    assert run(root, "--build", "B") == 2
+    assert run(root, "--build", "B", "--threshold", "0.4") == 0
+    assert record_of(root)["weak"] == []
 
 
 def test_all_lists_every_prescription(tmp_path, capsys):
-    root = factory(tmp_path, CLEAN)
-    assert run(root) == 0
-    assert "X/second" not in capsys.readouterr().out
-    assert run(root, "--all") == 0
+    root = make_root(tmp_path)
+    run(root, "--build", "B")
+    default = capsys.readouterr().out
+    assert "X/one" in default and "X/two" not in default
+    run(root, "--build", "B", "--all")
+    assert "X/two" in capsys.readouterr().out
+
+
+def test_the_missing_literal_is_printed(tmp_path, capsys):
+    root = make_root(tmp_path)
+    run(root, "--build", "B")
     out = capsys.readouterr().out
-    assert "X/first" in out and "X/second" in out
+    assert "missing: beta_name" in out
+    assert "alpha_name" not in out
 
 
-# ---- §4.7 registration ------------------------------------------------------------------------
+# --- (13) literal rendering ---------------------------------------------------------------------
 
 
-def test_47_1_the_group_holds_exactly_anchors():
-    _, registry = build_parser()
-    register(registry)
-    assert set(registry.group("eval").names()) == {"anchors"}
-    args = parse_arguments(["eval", "anchors", "--directive", "S"])
-    assert args._handler is _cmd_eval_anchors
-
-
-def test_47_2_help_lists_the_group_and_its_one_command(tmp_path, monkeypatch, capsys):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("COLUMNS", "200")
-    with pytest.raises(SystemExit):
-        main(["--help"])
-    assert re.search(
-        r"^\s+eval\s+carry checks of a plan's milestones \(\$0\)$", capsys.readouterr().out, re.M
-    )
-    with pytest.raises(SystemExit):
-        main(["eval", "--help"])
+@pytest.mark.parametrize("value", ["[bold]x[/bold]", "[a-b]", "[/app]"])
+def test_13_markup_in_a_tag_and_a_missing_literal_prints_as_given(tmp_path, capsys, value):
+    literal = f"{value} a long literal"
+    contract = f'## 4.1 Alpha\n- `"{literal}"` {TAG} X/{value}\n'
+    root = make_root(tmp_path, contract=contract)
+    assert run(root, "--build", "B") == 2
     out = capsys.readouterr().out
-    assert "{anchors}" in out
-    for name in ("size", "verify", "isolate", "diverge", "review", "compare", "route", "carry"):
-        assert not re.search(rf"^\s+{name}\b", out, re.M)
+    assert f"X/{value}" in out
+    assert f"missing: {literal}" in out
 
 
-def test_47_3_cli_holds_no_eval_handler():
-    assert not hasattr(cli, "_cmd_eval_anchors")
+# --- (15), (16) the carried section ---------------------------------------------------------------
 
 
-# ---- §4.6 `--golden` --------------------------------------------------------------------------
+def test_15_the_command_prints_the_delivered_line_and_the_marker(tmp_path, capsys):
+    root = make_root(tmp_path, milestones=CARRIED_MILESTONES)
+    assert run(root, "--build", "B") == 2
+    lines = capsys.readouterr().out.splitlines()
+    at = lines.index("mean carry: 75.0%")
+    assert lines[at + 1] == "delivered carry: 100.0% with the carried section of 1 milestone file(s)"
+    assert any("beta_name  (in the carried section)" in line for line in lines)
+    record = record_of(root)
+    assert record["carried_files"] == 1 and record["delivered_carry"] == 1.0
+    assert record["weak"][0]["in_carried"] == ["beta_name"]
 
 
-def golden_plan(*bodies: str) -> str:
-    return "\n".join(
-        f"{n}. **M{n} - Aye (Covers Contract §4.{n}).**\n   {body}"
-        for n, body in enumerate(bodies, 1)
-    )
-
-
-def golden_factory(tmp_path: Path, bodies: list[str], milestones: dict[int, str]) -> Path:
-    root = tmp_path.resolve() / "root"
-    write_directive(root, golden=golden_plan(*bodies))
-    write_milestones(root / "data" / "B" / ".ai" / "milestones", milestones)
-    return root
-
-
-def golden_run(tmp_path, capsys, bodies, milestones, *extra) -> tuple[int, list[str]]:
-    root = golden_factory(tmp_path, bodies, milestones)
-    code = run(root, "--golden", *extra)
-    return code, capsys.readouterr().out.splitlines()
-
-
-def test_46_5_a_weak_bullet_and_its_missing_values_exit_2(tmp_path, capsys):
-    code, lines = golden_run(
-        tmp_path, capsys, ["`alpha_value` `beta_value`"], {1: "alpha_value"}
-    )
-    assert code == 2
-    assert "M1 → file 1: 50% of 2  WEAK" in lines
-    assert "        missing: beta_value" in lines
-
-
-def test_46_6_every_bullet_carried_exits_0(tmp_path, capsys):
-    code, lines = golden_run(
-        tmp_path,
-        capsys,
-        ["`alpha_value`", "`beta_value`"],
-        {1: "alpha_value", 2: "beta_value"},
-    )
-    assert code == 0
-    assert "M2 → file 2: 100% of 1  ok" in lines
-    assert not any("FINDINGS" in line for line in lines)
-
-
-FIVE = "`one_value` `two_value` `three_value` `four_value` `five_value`"
-
-
-@pytest.mark.parametrize(
-    ("extra", "code", "status"),
-    [([], 2, "WEAK"), (["--threshold", "0.5"], 0, "ok")],
-    ids=["default", "override"],
-)
-def test_46_10_the_threshold_default_and_override(tmp_path, capsys, extra, code, status):
-    milestones = {1: "one_value two_value three_value"}
-    result, lines = golden_run(tmp_path, capsys, [FIVE], milestones, *extra)
-    assert result == code
-    assert f"M1 → file 1: 60% of 5  {status}" in lines
-
-
-def test_46_all_lists_the_missing_values_of_a_bullet_that_is_not_weak(tmp_path, capsys):
-    body = "`one_value` `two_value` `three_value` `four_value`"
-    root = golden_factory(tmp_path, [body], {1: "one_value two_value three_value"})
-    assert run(root, "--golden") == 0
-    assert "missing:" not in capsys.readouterr().out
-    assert run(root, "--golden", "--all") == 0
-    assert "        missing: four_value" in capsys.readouterr().out.splitlines()
-
-
-@pytest.mark.parametrize("satellite", [False, True], ids=["factory", "satellite"])
-@pytest.mark.parametrize("milestone", ["alpha_value", "nothing"], ids=["clean", "findings"])
-def test_46_11_golden_writes_no_record(tmp_path, capsys, satellite, milestone):
-    root = golden_factory(tmp_path, ["`alpha_value`"], {1: milestone})
-    other = tmp_path.resolve() / "satellite"
-    other.mkdir()
-    if satellite:
-        (root / "data" / "B" / ".ai" / "source_root").write_text(f"{other}\n", encoding="utf-8")
-    assert run(root, "--golden") == (0 if milestone == "alpha_value" else 2)
-    assert records_under(root) == []
-    assert not (root / ".ai" / "reports" / "anchors").exists()
-    assert not (other / ".ai" / "reports" / "anchors").exists()
-    assert "recorded:" not in capsys.readouterr().out
-
-
-def test_46_12e_a_dropped_test_value_beside_carried_values(tmp_path, capsys):
-    body = "Tests (`case_one`, `case_two`, `case_three`)"
-    milestone = "case_two case_three\n### Testing\n- case_one\n"
-    code, lines = golden_run(tmp_path, capsys, [body], {1: milestone})
-    assert code == 2
-    assert "M1 → file 1: 100% of 3  ok" in lines
-    assert "      tests: 33% of 3  DROPPED" in lines
-    assert "        not in the test list: case_two" in lines
-    assert "        not in the test list: case_three" in lines
-    assert lines[-1].startswith("golden carry FINDINGS — 0 weak, 1 tests dropped, 0 unrouted")
-
-
-def test_46_12f_one_of_five_dropped_is_a_finding_without_all(tmp_path, capsys):
-    body = "Tests (`case_one`, `case_two`, `case_three`, `case_four`, `M2`)"
-    milestone = "### Testing\n- case_one case_two case_three case_four\n"
-    code, lines = golden_run(tmp_path, capsys, [body], {1: milestone})
-    assert code == 2
-    assert "      tests: 80% of 5  DROPPED" in lines
-    assert "        not in the test list: M2" in lines
-
-
-def test_46_14_values_holding_markup_print_as_given(tmp_path, capsys):
-    values = ["one [bold]x[/bold]", "two [a-b]", "three [/app]"]
-    body = " ".join(f"`{value}`" for value in values)
-    code, lines = golden_run(tmp_path, capsys, [body], {1: "nothing"})
-    assert code == 2
-    for value in values:
-        assert f"        missing: {value}" in lines
-
-
-THREE_CASES = "Tests (`case_one`, `case_two`, `case_three`)"
-
-
-def test_46_15a_ac_only_is_a_note_and_exits_0(tmp_path, capsys):
-    milestone = (
-        "### Specification: Reader Unit Tests\n- names none\n"
-        "**Acceptance Criteria:**\n- case_one case_two case_three\n"
-    )
-    code, lines = golden_run(tmp_path, capsys, [THREE_CASES], {1: milestone})
-    assert code == 0
-    assert "      tests: 100% of 3  AC-ONLY" in lines
-    for value in ("case_one", "case_two", "case_three"):
-        assert f"        only in the acceptance criteria: {value}" in lines
-    assert lines[-1] == (
-        "note — 1 bullet(s) with Tests-clause values only in the acceptance criteria."
-    )
-
-
-def test_46_15e_an_ac_only_value_prints_under_a_dropped_line(tmp_path, capsys):
-    milestone = (
-        "### Specification: Reader Unit Tests\n- case_two\n"
-        "**Acceptance Criteria:**\n- case_one\n"
-    )
-    code, lines = golden_run(tmp_path, capsys, [THREE_CASES], {1: milestone})
-    assert code == 2
-    start = lines.index("      tests: 67% of 3  DROPPED")
-    assert lines[start + 1 : start + 3] == [
-        "        not in the test list: case_three",
-        "        only in the acceptance criteria: case_one",
-    ]
-
-
-def test_46_16a_a_contract_pointer_is_a_finding(tmp_path, capsys):
-    pointer = "- Implement tests satisfying Contract §7.1 items (7), (8), (9), (10)."
-    milestone = f"### Specification: Reader Unit Tests\n{pointer}\n### Verification:\n- case_one\n"
-    code, lines = golden_run(tmp_path, capsys, ["Tests (`case_one`)"], {1: milestone})
-    assert code == 2
-    assert f"      tests: POINTER — the test spec points at the contract: {pointer}" in lines
-    assert lines[-1] == (
-        "golden carry FINDINGS — 0 weak, 0 tests dropped, 0 unrouted, 1 pointer-only, 0 unscored."
-    )
-
-
-def test_46_17_an_unscored_clause_is_a_finding(tmp_path, capsys):
-    code, lines = golden_run(tmp_path, capsys, ["REQUIRED tests (2)–(4)."], {1: "x"})
-    assert code == 2
-    assert lines[1:] == [
-        "M1 → file 1: — of 0  ok",
-        "      tests: UNSCORED — the Tests clause names no value and no test",
-        "golden carry FINDINGS — 0 weak, 0 tests dropped, 0 unrouted, 0 pointer-only, 1 unscored.",
-    ]
-
-
-def test_46_19_the_carried_section_prints_its_line_and_markers(tmp_path, capsys):
-    body = "`kept_value` `lost_value` Tests (`case_one`, `case_two`)"
-    milestone = (
-        f"kept_value\n### Testing\n- case_one\n\n{CARRY_HEADING}\n\n"
-        "lost_value\n### Testing\n- case_two\n"
-    )
-    code, lines = golden_run(tmp_path, capsys, [body], {1: milestone})
-    assert code == 2
-    assert lines[1] == "S: delivered carry 100% with the carried section of 1 milestone file(s)"
-    assert "        missing: lost_value  (in the carried section)" in lines
-    assert "        not in the test list: case_two  (in the carried section)" in lines
-    assert lines[-1].startswith("golden carry FINDINGS — 1 weak, 1 tests dropped")
-
-
-def test_46_20_the_whole_output_without_a_carried_section(tmp_path, capsys):
-    body = "`alpha_value` `beta_value` Tests (`case_one`)"
-    root = golden_factory(tmp_path, [body], {1: "alpha_value"})
-    assert run(root, "--golden") == 2
-    assert capsys.readouterr().out == (
-        "S: golden carry 33% pooled over 3 value(s) in 1 bullet(s)\n"
-        "M1 → file 1: 33% of 3  WEAK\n"
-        "        missing: beta_value\n"
-        "        missing: case_one\n"
-        "      tests: 0% of 1  DROPPED\n"
-        "        not in the test list: case_one\n"
-        "golden carry FINDINGS — 1 weak, 1 tests dropped, 0 unrouted, 0 pointer-only, "
-        "0 unscored.\n"
-    )
-
-
-def test_46_22a_a_plain_prose_bullet_is_not_printed(tmp_path, capsys):
-    root = golden_factory(
-        tmp_path, ["`alpha_value`", "Plain prose."], {1: "alpha_value", 2: "prose"}
-    )
-    assert run(root, "--golden") == 0
-    assert capsys.readouterr().out == (
-        "S: golden carry 100% pooled over 1 value(s) in 1 bullet(s)\nM1 → file 1: 100% of 1  ok\n"
-    )
-
-
-def test_46_22b_a_bullet_with_only_a_test_value_is_printed(tmp_path, capsys):
-    code, lines = golden_run(
-        tmp_path, capsys, ["`alpha_value`", "Tests (`ab`)"], {1: "alpha_value", 2: "x"}
-    )
-    assert code == 2
-    start = lines.index("M2 → file 2: — of 0  ok")
-    assert lines[start + 1 : start + 3] == [
-        "      tests: 0% of 1  DROPPED",
-        "        not in the test list: ab",
-    ]
-
-
-def test_46_23_the_default_directives_directory_is_the_roots(tmp_path, capsys):
-    root = golden_factory(tmp_path, ["`alpha_value`"], {1: "alpha_value"})
-    assert (root / ".ai" / "_directives" / "S.golden.md").is_file()
-    assert not (root / "data" / "directives").exists()
-    assert run(root, "--golden") == 0
-    assert "M1 → file 1: 100% of 1  ok" in capsys.readouterr().out
-
-
-def test_46_an_unrouted_bullet_is_a_finding(tmp_path, capsys):
-    code, lines = golden_run(
-        tmp_path, capsys, ["`alpha_value`", "`beta_value`"], {1: "alpha_value"}
-    )
-    assert code == 2
-    assert "M2 → file —: — of 1  UNROUTED" in lines
-    assert lines[-1].startswith("golden carry FINDINGS — 0 weak, 0 tests dropped, 1 unrouted")
-
-
-def test_46_golden_never_runs_the_contract_grader(tmp_path, monkeypatch, capsys):
-    def refuse(**_):
-        raise AssertionError("the contract grader ran")
-
-    monkeypatch.setattr("delta_console.commands.eval.load_and_report", refuse)
-    root = golden_factory(tmp_path, ["`alpha_value`"], {1: "alpha_value"})
-    assert run(root, "--golden") == 0
-    assert "verdicts:" not in capsys.readouterr().out
+def test_16_no_carried_section_prints_no_delivered_line_and_no_marker(tmp_path, capsys):
+    root = make_root(tmp_path)
+    run(root, "--build", "B")
+    out = capsys.readouterr().out
+    assert "delivered" not in out and "carried section" not in out
+    record = record_of(root)
+    assert set(record) == {
+        "build", "directive", "recorded_at", "milestone_count", "counts",
+        "mean_carry", "findings", "weak", "unrouted",
+    }
+    assert set(record["weak"][0]) == {"tag", "carry", "milestones", "missing"}

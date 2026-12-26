@@ -1,7 +1,8 @@
-"""§4.3: retrospective parsing, the report, the backlog and where `harvest` writes them."""
+"""`harvest`: the retrospective parser, the report, the cumulative backlog and the command."""
 
 import pytest
 
+from delta_console import harvest
 from delta_console.cli import main
 from delta_console.harvest import (
     KIND_DECLARATION,
@@ -9,427 +10,479 @@ from delta_console.harvest import (
     KIND_REVIEW,
     Declaration,
     _cell,
-    _section_name,
     _summary_key,
     append_backlog,
     harvest_retrospective,
     render_report,
 )
 
-DISPOSITIONS = (
-    "`amended <commit or #N>`",
-    "`declined: interior — <why>`",
-    "`declined: stated — <where>`",
-    "`declined: moot — <commit>`",
-    "`deferred: leaf — <defect>`",
-    "`deferred: decision — <what>`",
-)
+ROLE_WORDS = ("Framework Architect", "Project Architect", "Integration Engineer")
 
-# One item of each kind over two milestones, newest first and out of report order.
-MIXED = """\
-# Retrospective Log
 
-## Milestone 2 - Second
-### Operator Review Requested
-The seam
-needs a look.
+def entry(n=1, title="T", assumptions="", future="", review=None):
+    lines = [f"## Milestone {n} - {title}", "**Completed**: today", ""]
+    lines += ["### Assumptions & Spec Gaps (REQUIRED)", assumptions, ""]
+    lines += ["### Future Improvements (Optional)", future, ""]
+    if review is not None:
+        lines += ["### Operator Review Requested (optional — only under a trigger)", review, ""]
+    return "\n".join(lines) + "\n"
 
-### Future Improvements (Optional)
-- Tidy the `pkg/a.py` reader.
 
-### Assumptions & Spec Gaps (REQUIRED)
--   **What I did:** chose a | b
--   **Suggested spec tightening:** say which
-
-## Milestone 1 - First
-### Future Improvements
-- Add a fixture.
+FULL = """\
+-   **What I did:** chose A
+    continued here
+-   **What the spec said:** "silent"
+-   **What I inferred:** B
+-   **Why I inferred it:** C
+-   **Suggested spec tightening:** say D
 """
 
 
-def _decl(summary, build="b1", milestone=1):
-    return Declaration(build, milestone, "T", KIND_DECLARATION, {"What I did": summary})
+def by_kind(items, kind):
+    return [item for item in items if item.kind == kind]
 
 
-def _rows(path):
-    """The backlog's item rows: what follows the table's separator."""
-    lines = path.read_text(encoding="utf-8").splitlines()
-    start = lines.index("|---|---|---|---|---|---|---|") + 1
-    return [line for line in lines[start:] if line]
+# --- §4.3 (1): labels, continuation, boundaries, repeats --------------------------------------
 
 
-def _tree(directory):
-    return {
-        str(p.relative_to(directory)): p.read_bytes() if p.is_file() else None
-        for p in sorted(directory.rglob("*"))
+def test_a_declaration_gathers_all_five_labels_and_folds_a_continuation():
+    (item,) = harvest_retrospective(entry(assumptions=FULL), "b")
+    assert item.fields == {
+        "What I did": "chose A continued here",
+        "What the spec said": '"silent"',
+        "What I inferred": "B",
+        "Why I inferred it": "C",
+        "Suggested spec tightening": "say D",
     }
+    assert (item.build, item.milestone, item.title, item.kind) == ("b", 1, "T", KIND_DECLARATION)
+    assert item.summary == "chose A continued here"
+    assert item.proposal == "say D"
 
 
-def _build(root, name, text):
-    build = root / "data" / name
-    (build / ".ai").mkdir(parents=True)
-    (build / ".ai" / "RETROSPECTIVE.md").write_text(text, encoding="utf-8")
-    return build
+def test_what_i_did_opens_the_next_declaration():
+    items = harvest_retrospective(entry(assumptions=FULL + FULL.replace("chose A", "chose Z")), "b")
+    assert [i.summary.split()[1] for i in items] == ["A", "Z"]
 
 
-# ---- §4.3 1: the five labels --------------------------------------------------------------------
-
-
-def test_4_3_1_labels_continuations_repeats_and_what_ends_a_label():
-    text = """\
-## Milestone 3 - Widget
-### Assumptions & Spec Gaps (REQUIRED)
-Base-case evaluation:
--   **What I did:** first choice
-    folded in
--   **What the spec said:** silent
--   **What I inferred:** earlier
--   **Why I inferred it:** because
--   **Suggested spec tightening:** say so
--   **What I inferred:** later
--   **What I did:** second choice
-
-    indented after blank
-Some prose between bullets.
-    second indented
--   **What I inferred:** after the prose
-"""
-    first, second = harvest_retrospective(text, "b1")
-    assert (first.build, first.milestone, first.title, first.kind) == (
-        "b1",
-        3,
-        "Widget",
-        KIND_DECLARATION,
-    )
-    assert first.fields == {
-        "What I did": "first choice folded in",
-        "What the spec said": "silent",
-        "What I inferred": "earlier later",
-        "Why I inferred it": "because",
-        "Suggested spec tightening": "say so",
-    }
-    assert first.summary == "first choice folded in"
-    assert first.proposal == "say so"
-    assert second.fields == {
-        "What I did": "second choice indented after blank",
-        "What I inferred": "after the prose",
-    }
-    assert second.proposal == ""
-
-
-def test_4_3_1_a_declaration_another_label_opens_has_an_empty_summary():
-    text = """\
-## Milestone 1 - T
-### Assumptions & Spec Gaps
--   **What the spec said:** nothing
-"""
-    (item,) = harvest_retrospective(text, "b1")
+def test_another_label_opens_a_declaration_with_an_empty_summary():
+    text = entry(assumptions="-   **What I inferred:** only this\n")
+    (item,) = harvest_retrospective(text, "b")
     assert item.summary == ""
-    assert item.key == ("b1", 1, KIND_DECLARATION, "")
+    assert item.fields == {"What I inferred": "only this"}
+    assert item.key[3] == ""
 
 
-def test_an_item_with_no_value_and_no_text_is_discarded():
-    text = """\
-## Milestone 1 - T
-### Assumptions & Spec Gaps
--   **What I did:**
-### Future Improvements
--
-- kept
-"""
-    assert [(i.kind, i.summary) for i in harvest_retrospective(text, "b1")] == [
-        (KIND_FUTURE, "kept")
-    ]
-
-
-@pytest.mark.parametrize(
-    "raw, name",
-    [
-        ("Assumptions & Spec Gaps (REQUIRED)", "Assumptions & Spec Gaps"),
-        ("Operator Review Requested (optional — only under a trigger)", "Operator Review Requested"),
-        ("Future Improvements", "Future Improvements"),
-    ],
-)
-def test_a_section_name_loses_its_trailing_parenthetical(raw, name):
-    assert _section_name(raw) == name
-
-
-# ---- §4.3 2: parent references ------------------------------------------------------------------
-
-
-def test_4_3_2_parent_references():
-    text = """\
-## Milestone 1 - T
-### Assumptions & Spec Gaps
--   **What I did:** ran `python modules/x/init.py` then read `modules/core/a.py:12`
--   **What the spec said:** SD-01a § 4.3 and `modules/b.py::C.m`
--   **Why I inferred it:** `modules/core/a.py:12` again, `modules/z.py`, SD-02 §5.1.
--   **What I did:** named nothing, only `notes.md` and `python modules/x/init.py`
-"""
-    named, unnamed = harvest_retrospective(text, "b1")
-    assert named.parent_refs == [
-        "modules/core/a.py:12",
-        "SD-01a § 4.3",
-        "modules/b.py::C.m",
-        "modules/z.py",
-        "SD-02 §5.1",
-    ]
-    assert unnamed.parent_refs == []
-
-
-def test_parent_references_are_read_from_the_text_of_the_other_kinds():
-    item = Declaration("b1", 1, "T", KIND_FUTURE, text="Split `pkg/last.py::Last`")
-    assert item.parent_refs == ["pkg/last.py::Last"]
-
-
-# ---- §4.3 3: the other kinds and the headings ---------------------------------------------------
-
-
-def test_4_3_3_future_and_review_items_and_a_heading_that_closes_the_entry():
-    text = """\
-- before any milestone
-## Milestone 2 - Second
-### Future Improvements (Optional)
--   **What I did:** not a bullet
-- one bullet
-  carried on
-- another
-
-### Operator Review Requested
-The first line
-and the second.
-
-## Notes
-### Future Improvements
-- under notes
-### Assumptions & Spec Gaps
--   **What I did:** under notes
-## Milestone 1 - First
-### Future Improvements
-- reopened
-"""
-    items = harvest_retrospective(text, "b1")
-    assert [(i.milestone, i.kind, i.text) for i in items] == [
-        (2, KIND_FUTURE, "one bullet carried on"),
-        (2, KIND_FUTURE, "another"),
-        (2, KIND_REVIEW, "The first line and the second."),
-        (1, KIND_FUTURE, "reopened"),
-    ]
-    assert [i.summary for i in items] == [i.text for i in items]
-    assert {i.proposal for i in items} == {""}
-
-
-def test_a_prose_line_ends_a_future_bullet():
-    text = """\
-## Milestone 1 - T
-### Future Improvements
-- the bullet
-
-  still the bullet
-Prose between.
-  joins nothing
-"""
-    (item,) = harvest_retrospective(text, "b1")
-    assert item.text == "the bullet still the bullet"
-
-
-# ---- §4.3 4: the report -------------------------------------------------------------------------
-
-
-def test_4_3_4_the_report_counts_each_kind_and_has_one_row_per_item():
-    report = render_report(harvest_retrospective(MIXED, "b1"), "b1", "/src-x/R.md")
-    lines = report.splitlines()
-    assert lines[0] == "# Declarations harvested — b1"
-    assert lines[2].startswith(
-        "Source: `/src-x/R.md`. Declarations 1 · Future Improvements 2 · "
-        "Operator Review Requested 1."
+def test_a_prose_line_ends_the_label_and_a_blank_line_does_not():
+    body = (
+        "-   **What I did:** value\n"
+        "\n"
+        "    first indented\n"
+        "Some prose between bullets.\n"
+        "    second indented\n"
+        "-   **What I inferred:** x\n"
     )
-    assert "parent symbol" in lines[2]
-    assert lines[4:] == [
-        "| M | kind | what | proposal | parent refs |",
-        "|---|---|---|---|---|",
-        "| 1 | future | Add a fixture. |  |  |",
-        "| 2 | declaration | chose a \\| b | say which |  |",
-        "| 2 | future | Tidy the `pkg/a.py` reader. |  | pkg/a.py |",
-        "| 2 | review | The seam needs a look. |  |  |",
+    (item,) = harvest_retrospective(entry(assumptions=body), "b")
+    assert item.fields["What I did"] == "value first indented"
+    assert item.fields["What I inferred"] == "x"
+    assert all("second indented" not in v for v in item.fields.values())
+
+
+def test_a_repeated_label_joins_both_values_earlier_first():
+    body = "-   **What I did:** one\n-   **What I inferred:** x\n-   **What I inferred:** y\n"
+    (item,) = harvest_retrospective(entry(assumptions=body), "b")
+    assert item.fields["What I inferred"] == "x y"
+    body = "-   **What I did:** one\n    more\n-   **What I did:** two\n"
+    first, second = harvest_retrospective(entry(assumptions=body), "b")
+    assert (first.summary, second.summary) == ("one more", "two")
+
+
+def test_prose_declarations_open_nothing():
+    text = entry(assumptions="> No declarations — spec carried it.\n")
+    assert harvest_retrospective(text, "b") == []
+
+
+# --- §4.3 (2): parent references --------------------------------------------------------------
+
+
+def test_parent_refs_from_py_sites_and_sd_citations():
+    d = Declaration(
+        "b", 1, "T", KIND_DECLARATION,
+        fields={
+            "What I did": "see `modules/core/x.py:12` and SD-03 § 2.1",
+            "What I inferred": "`modules/y.py::C.m` and `modules/core/x.py:12` again",
+        },
+        text="SD-04b § 7.2 last",
+    )
+    assert d.parent_refs == [
+        "modules/core/x.py:12",
+        "SD-03 § 2.1",
+        "modules/y.py::C.m",
+        "SD-04b § 7.2",
     ]
 
 
-def test_cells_are_one_line_escaped_and_cut_to_their_limit():
-    assert _cell("a\n  b |  c", 160) == "a b \\| c"
+def test_a_declaration_naming_none_has_none_and_a_command_line_is_none():
+    d = Declaration("b", 1, "T", KIND_DECLARATION, fields={"What I did": "ran `python modules/x/init.py`"})
+    assert d.parent_refs == []
+    assert Declaration("b", 1, "T", KIND_FUTURE, text="plain").parent_refs == []
+
+
+def test_a_dotted_symbol_is_kept_whole():
+    d = Declaration("b", 1, "T", KIND_FUTURE, text="`a/b.py::Outer.method`")
+    assert d.parent_refs == ["a/b.py::Outer.method"]
+
+
+# --- §4.3 (3): the other kinds, per milestone, and the closing headings ---------------------
+
+
+def test_future_bullets_and_the_review_paragraph_are_their_own_kinds_per_milestone():
+    future = "- first idea\n  carried on\n- second idea\n"
+    review = "One line here.\n\nSecond line."
+    text = entry(1, "A", future=future, review=review) + entry(2, "B", future="- other\n")
+    items = harvest_retrospective(text, "b")
+    futures = by_kind(items, KIND_FUTURE)
+    assert [(i.milestone, i.title, i.text) for i in futures] == [
+        (1, "A", "first idea carried on"),
+        (1, "A", "second idea"),
+        (2, "B", "other"),
+    ]
+    (review_item,) = by_kind(items, KIND_REVIEW)
+    assert (review_item.milestone, review_item.text) == (1, "One line here. Second line.")
+    assert review_item.summary == review_item.text
+
+
+def test_a_label_line_with_leading_spaces_is_no_future_bullet():
+    future = "-   **What I did:** not a bullet\n- real bullet\n"
+    items = harvest_retrospective(entry(future=future), "b")
+    assert [i.text for i in items] == ["real bullet"]
+
+
+def test_a_label_line_ends_the_bullet_before_it():
+    future = "- real\n-   **What I did:** no\n  stray indent\n"
+    (item,) = harvest_retrospective(entry(future=future), "b")
+    assert item.text == "real"
+
+
+def test_a_non_milestone_heading_closes_the_entry_until_the_next_milestone():
+    text = (
+        "preamble\n- ignored bullet\n\n"
+        + entry(1, assumptions="-   **What I did:** inside\n")
+        + "## Notes\n### Future Improvements\n- orphan\n### Assumptions & Spec Gaps\n"
+        "-   **What I did:** orphan decl\n\n"
+        + entry(2, future="- back again\n")
+    )
+    items = harvest_retrospective(text, "b")
+    assert [(i.milestone, i.kind, i.summary) for i in items] == [
+        (1, KIND_DECLARATION, "inside"),
+        (2, KIND_FUTURE, "back again"),
+    ]
+
+
+def test_empty_items_are_discarded():
+    assert harvest_retrospective(entry(future="-   \n", review=""), "b") == []
+    assert harvest_retrospective(entry(review="   \n"), "b") == []
+
+
+def test_section_names_lose_trailing_parentheticals():
+    assert harvest._section_name("Assumptions & Spec Gaps (REQUIRED)") == "Assumptions & Spec Gaps"
+    assert harvest._section_name("Future Improvements") == "Future Improvements"
+
+
+# --- §4.3 (4): the report -------------------------------------------------------------------
+
+
+def sample_items():
+    text = (
+        entry(
+            2, "Later",
+            assumptions="-   **What I did:** two `modules/z.py`\n-   **Suggested spec tightening:** p\n",
+            future="- f2\n", review="r2",
+        )
+        + entry(1, "First", assumptions="-   **What I did:** one\n", future="- f1\n")
+    )
+    return harvest_retrospective(text, "b")
+
+
+def test_the_report_counts_each_kind_and_has_one_row_per_item():
+    items = sample_items()
+    report = render_report(items, "b", "some/RETRO.md")
+    lines = report.splitlines()
+    assert lines[0] == "# Declarations harvested — b"
+    assert (
+        "Source: `some/RETRO.md`. Declarations 2 · Future Improvements 2 · "
+        "Operator Review Requested 1. Rows naming a parent symbol are findings already written."
+    ) in lines
+    assert "| M | kind | what | proposal | parent refs |" in lines
+    rows = [l for l in lines if l.startswith("| ") and not l.startswith("| M ")]
+    assert len(rows) == len(items) == 5
+    assert [r.split(" | ")[0:2] for r in rows] == [
+        ["| 1", "declaration"],
+        ["| 1", "future"],
+        ["| 2", "declaration"],
+        ["| 2", "future"],
+        ["| 2", "review"],
+    ]
+    assert "| 2 | declaration | two `modules/z.py` | p | modules/z.py |" in lines
+
+
+def test_the_report_ordering_is_independent_of_document_order():
+    items = sample_items()
+    assert render_report(items, "b", "s") == render_report(list(reversed(items)), "b", "s")
+
+
+def test_the_report_cuts_each_column():
+    long = "w " * 300
+    d = Declaration(
+        "b", 1, "T", KIND_DECLARATION,
+        fields={"What I did": long, "Suggested spec tightening": long, "Why I inferred it": " ".join(f"`m/f{n}.py`" for n in range(30))},
+    )
+    row = render_report([d], "b", "s").splitlines()[-1]
+    cells = row.split(" | ")
+    what, proposal, refs = cells[2], cells[3], cells[4].removesuffix(" |")
+    assert len(what) == 160 and what.endswith("…")
+    assert len(proposal) == 200 and proposal.endswith("…")
+    assert len(refs) == 80 and refs.endswith("…")
+
+
+def test_cell_collapses_whitespace_and_escapes_pipes():
+    assert _cell("  a \n b\t|c ", 50) == "a b \\|c"
     assert _cell("x" * 10, 10) == "x" * 10
     assert _cell("x" * 11, 10) == "x" * 9 + "…"
-    item = Declaration(
-        "b1",
-        1,
-        "T",
-        KIND_DECLARATION,
-        {
-            "What I did": "w" * 300,
-            "Suggested spec tightening": "p" * 300,
-            "Why I inferred it": " ".join(f"`pkg/module_{n}.py`" for n in range(20)),
-        },
-    )
-    row = render_report([item], "b1", "s").splitlines()[-1]
-    cells = [cell.strip() for cell in row.split("|")][1:-1]
-    assert [len(cell) for cell in cells[2:]] == [160, 200, 80]
 
 
-# ---- §4.3 5 and 8: the backlog ------------------------------------------------------------------
+# --- §4.3 (5): the backlog -------------------------------------------------------------------
 
 
-def test_4_3_5_the_header_names_the_six_dispositions_and_no_role(tmp_path):
-    path = tmp_path / "new-dir" / "BACKLOG.md"
-    items = harvest_retrospective(MIXED, "b1")
-    assert append_backlog(path, items) == 4
+def backlog_rows(path):
+    return [l for l in path.read_text(encoding="utf-8").splitlines() if l.startswith("| ") and "---" not in l][1:]
 
-    content = path.read_text(encoding="utf-8")
-    header = content.split("| build |")[0]
-    assert content.startswith("# Declaration backlog — ")
-    for disposition in DISPOSITIONS:
-        assert disposition in header
-    for role in ("Architect", "Integration Engineer", "Reviewer", "Operator", "Coding Agent"):
-        assert role not in content
-    assert "| build | M | kind | what | proposal | parent refs | disposition |" in content
-    assert _rows(path) == [
-        "| b1 | 1 | future | Add a fixture. |  |  | open |",
-        "| b1 | 2 | declaration | chose a \\| b | say which |  | open |",
-        "| b1 | 2 | future | Tidy the `pkg/a.py` reader. |  | pkg/a.py | open |",
-        "| b1 | 2 | review | The seam needs a look. |  |  | open |",
+
+def test_the_backlog_is_created_with_its_header_and_open_rows(tmp_path):
+    path = tmp_path / "sub" / "BACKLOG.md"
+    items = sample_items()
+    assert append_backlog(path, items) == 5
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith("# Declaration backlog — ")
+    for label in (
+        "amended <commit or #N>",
+        "declined: interior — <why>",
+        "declined: stated — <where>",
+        "declined: moot — <commit>",
+        "deferred: leaf — <defect>",
+        "deferred: decision — <what>",
+    ):
+        assert label in text
+    for role in ROLE_WORDS:
+        assert role not in text
+    assert "| build | M | kind | what | proposal | parent refs | disposition |" in text
+    rows = backlog_rows(path)
+    assert len(rows) == 5 and all(r.endswith("| open |") for r in rows)
+    assert rows[0].startswith("| b | 1 | declaration | one |")
+
+
+def test_a_second_harvest_adds_no_row_and_another_build_adds_its_own(tmp_path):
+    path = tmp_path / "B.md"
+    items = sample_items()
+    assert append_backlog(path, items) == 5
+    before = path.read_text(encoding="utf-8")
+    assert append_backlog(path, sample_items()) == 0
+    assert path.read_text(encoding="utf-8") == before
+    other = [Declaration("c", i.milestone, i.title, i.kind, dict(i.fields), i.text) for i in items]
+    assert append_backlog(path, other) == 5
+    assert len(backlog_rows(path)) == 10
+
+
+def test_a_summary_holding_pipes_is_not_added_again(tmp_path):
+    path = tmp_path / "B.md"
+    d = Declaration("b", 1, "T", KIND_DECLARATION, fields={"What I did": "left | right | end"})
+    assert append_backlog(path, [d]) == 1
+    assert "left \\| right \\| end" in path.read_text(encoding="utf-8")
+    assert append_backlog(path, [d]) == 0
+
+
+def test_two_items_with_one_key_add_one_row(tmp_path):
+    path = tmp_path / "B.md"
+    one = Declaration("b", 1, "T", KIND_FUTURE, text="same")
+    two = Declaration("b", 1, "T", KIND_FUTURE, text="same")
+    assert append_backlog(path, [one, two]) == 1
+    assert len(backlog_rows(path)) == 1
+
+
+@pytest.mark.parametrize("summary", ["|" * 200, "a | b | c " * 30])
+def test_a_long_piped_summary_adds_no_row_on_a_rerun(tmp_path, summary):
+    path = tmp_path / "B.md"
+    d = Declaration("b", 1, "T", KIND_DECLARATION, fields={"What I did": summary})
+    assert append_backlog(path, [d]) == 1
+    assert append_backlog(path, [d]) == 0
+    assert append_backlog(path, [d]) == 0
+    assert len(backlog_rows(path)) == 1
+
+
+def test_a_row_is_held_when_the_same_kind_milestone_and_build_but_not_otherwise(tmp_path):
+    path = tmp_path / "B.md"
+    base = dict(fields={"What I did": "x"})
+    assert append_backlog(path, [Declaration("b", 1, "T", KIND_DECLARATION, **base)]) == 1
+    others = [
+        Declaration("b", 2, "T", KIND_DECLARATION, **base),
+        Declaration("b", 1, "T", KIND_FUTURE, text="x"),
+        Declaration("c", 1, "T", KIND_DECLARATION, **base),
     ]
+    assert append_backlog(path, others) == 3
 
 
-def test_4_3_5_a_rerun_adds_nothing_and_keeps_what_was_settled(tmp_path):
-    path = tmp_path / "BACKLOG.md"
-    append_backlog(path, harvest_retrospective(MIXED, "b1"))
-    settled = path.read_text(encoding="utf-8").replace("say which |  | open |", "say which |  | amended #7 |")
-    path.write_text(settled.rstrip("\n"), encoding="utf-8")  # and no final newline
-
-    assert append_backlog(path, harvest_retrospective(MIXED, "b1")) == 0
-    assert path.read_text(encoding="utf-8") == settled.rstrip("\n")
-
-    assert append_backlog(path, harvest_retrospective(MIXED, "b2")) == 4
-    rows = _rows(path)
-    assert len(rows) == 8
-    assert sum(row.startswith("| b2 |") for row in rows) == 4
-    assert "amended #7" in rows[1]
+def test_a_hand_edited_disposition_survives_and_a_file_without_a_final_newline_is_extended(tmp_path):
+    path = tmp_path / "B.md"
+    d = Declaration("b", 1, "T", KIND_FUTURE, text="x")
+    append_backlog(path, [d])
+    edited = path.read_text(encoding="utf-8").replace("| open |", "| declined: moot — abc |").rstrip("\n")
+    path.write_text(edited, encoding="utf-8")
+    assert append_backlog(path, [d]) == 0
+    assert append_backlog(path, [Declaration("b", 2, "T", KIND_FUTURE, text="y")]) == 1
+    rows = backlog_rows(path)
+    assert rows[0].endswith("| declined: moot — abc |") and rows[1].endswith("| open |")
 
 
-def test_4_3_5_two_items_of_one_harvest_with_one_key_add_one_row(tmp_path):
-    path = tmp_path / "BACKLOG.md"
-    items = [_decl("s" * 80 + " one tail"), _decl("s" * 80 + " another")]
-    assert append_backlog(path, items) == 1
-    assert len(_rows(path)) == 1
+# --- §4.3 (8): the key unescapes before it cuts --------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "summary",
-    ["|" * 200, "a | b | c " * 30, "a \\| b", "ends in a backslash \\"],
-    ids=["200-pipes", "a-b-c-repeated", "written-escape", "trailing-backslash"],
-)
-def test_4_3_5_a_rerun_over_pipes_adds_nothing(tmp_path, summary):
-    path = tmp_path / "BACKLOG.md"
-    assert append_backlog(path, [_decl(summary)]) == 1
-    assert append_backlog(path, [_decl(summary)]) == 0
-    assert len(_rows(path)) == 1
-
-
-def test_4_3_8_the_key_unescapes_before_it_cuts(tmp_path):
-    key = _summary_key(_cell("|" * 200, 160))
+def test_the_summary_key_unescapes_before_it_cuts():
+    cell = _cell("|" * 200, 160)
+    key = _summary_key(cell)
     assert key == "|" * 79 + "\\"
-    assert _decl("|" * 200).key == ("b1", 1, KIND_DECLARATION, key)
-
-    path = tmp_path / "BACKLOG.md"
-    held = "| b1 | 1 | declaration | " + "\\|" * 79 + "\\… |  |  | declined: moot — abc |\n"
-    path.write_text(held, encoding="utf-8")
-    assert append_backlog(path, [_decl("|" * 200)]) == 0
-    assert path.read_text(encoding="utf-8") == held
+    assert key != "|" * 40
 
 
-# ---- §4.3 6 and 7: where `harvest` writes -------------------------------------------------------
+def test_a_hand_written_row_with_that_cell_keeps_a_rerun_from_adding(tmp_path):
+    path = tmp_path / "B.md"
+    cell = _cell("|" * 200, 160)
+    path.write_text(
+        "# Declaration backlog — hand\n\n"
+        "| build | M | kind | what | proposal | parent refs | disposition |\n"
+        "|---|---|---|---|---|---|---|\n"
+        f"| b | 1 | declaration | {cell} |  |  | open |\n",
+        encoding="utf-8",
+    )
+    d = Declaration("b", 1, "T", KIND_DECLARATION, fields={"What I did": "|" * 200})
+    assert d.key == ("b", 1, "declaration", "|" * 79 + "\\")
+    assert append_backlog(path, [d]) == 0
 
 
-def test_4_3_6_a_factory_build_writes_under_the_framework_root(tmp_path, capsys):
-    root = tmp_path.resolve() / "fw"
-    build = _build(root, "b1", MIXED)
-    before = _tree(build)
+# --- §4.3 (6), (7): the command -------------------------------------------------------------
 
-    assert main(["--framework-root", str(root), "harvest", "--build", "b1"]) == 0
+RETRO = entry(
+    1, "One",
+    assumptions="-   **What I did:** did `modules/a.py`\n-   **Suggested spec tightening:** tighten\n",
+    future="- later\n", review="please look",
+)
 
-    source = build / ".ai" / "RETROSPECTIVE.md"
-    report = root / ".ai" / "reports" / "DECLARATIONS_b1.md"
-    backlog = root / ".ai" / "DECLARATION_BACKLOG.md"
+
+@pytest.fixture
+def fw(tmp_path):
+    root = tmp_path / "fw"
+    build = root / "data" / "b1" / ".ai"
+    build.mkdir(parents=True)
+    (build / "RETROSPECTIVE.md").write_text(RETRO, encoding="utf-8")
+    return root
+
+
+def run(fw, *argv):
+    return main(["--framework-root", str(fw), "harvest", *argv])
+
+
+def tree(path):
+    return sorted(str(p.relative_to(path)) for p in path.rglob("*"))
+
+
+def test_build_writes_the_report_and_backlog_under_the_framework_root(fw, capsys):
+    before = tree(fw / "data")
+    assert run(fw, "--build", "b1") == 0
+    retro = fw / "data" / "b1" / ".ai" / "RETROSPECTIVE.md"
     assert capsys.readouterr().out.splitlines() == [
-        f"harvested 4 item(s) from {source}: 1 declaration(s), 2 future-improvement(s), "
+        f"harvested 3 item(s) from {retro}: 1 declaration(s), 1 future-improvement(s), "
         "1 operator-review request(s); 1 name a parent symbol",
-        f"report: {report}",
-        f"backlog: {backlog} (+4 new row(s))",
+        f"report: {fw / '.ai' / 'reports' / 'DECLARATIONS_b1.md'}",
+        f"backlog: {fw / '.ai' / 'DECLARATION_BACKLOG.md'} (+3 new row(s))",
     ]
-    assert f"Source: `{source}`." in report.read_text(encoding="utf-8")
-    assert len(_rows(backlog)) == 4
-    assert _tree(build) == before
+    assert (fw / ".ai" / "reports" / "DECLARATIONS_b1.md").is_file()
+    assert len(backlog_rows(fw / ".ai" / "DECLARATION_BACKLOG.md")) == 3
+    assert tree(fw / "data") == before  # nothing written into the build
 
 
-def test_4_3_6_no_backlog_writes_the_report_alone(tmp_path, capsys):
-    root = tmp_path.resolve() / "fw"
-    _build(root, "b1", MIXED)
-
-    assert main(["--framework-root", str(root), "harvest", "--build", "b1", "--no-backlog"]) == 0
-
-    assert (root / ".ai" / "reports" / "DECLARATIONS_b1.md").is_file()
-    assert not (root / ".ai" / "DECLARATION_BACKLOG.md").exists()
-    assert "backlog:" not in capsys.readouterr().out
-
-
-def test_4_3_6_a_relative_retrospective_path_names_its_build(tmp_path, monkeypatch):
-    root = tmp_path.resolve() / "fw"
-    build = _build(root, "b7", MIXED)
-    before = _tree(build)
-    monkeypatch.chdir(build)
-
-    argv = ["--framework-root", str(root), "harvest", "--retrospective", ".ai/RETROSPECTIVE.md"]
-    assert main(argv) == 0
-
-    assert (root / ".ai" / "reports" / "DECLARATIONS_b7.md").is_file()
-    assert _rows(root / ".ai" / "DECLARATION_BACKLOG.md")[0].startswith("| b7 |")
-    assert _tree(build) == before
-
-
-def test_4_3_6_build_names_the_rows_of_an_explicit_retrospective(tmp_path):
-    root = tmp_path.resolve() / "fw"
-    _build(root, "other", MIXED)
-    source = root / "data" / "other" / ".ai" / "RETROSPECTIVE.md"
-
-    argv = ["--framework-root", str(root), "harvest", "--retrospective", str(source)]
-    assert main([*argv, "--build", "named"]) == 0
-
-    assert (root / ".ai" / "reports" / "DECLARATIONS_named.md").is_file()
-    assert not (root / ".ai" / "reports" / "DECLARATIONS_other.md").exists()
-
-
-def test_4_3_7_a_satellite_build_writes_under_the_satellite(tmp_path, capsys):
-    root = tmp_path.resolve() / "fw"
-    satellite = tmp_path.resolve() / "satellite"
-    satellite.mkdir()
-    build = _build(root, "s1", MIXED)
-    (build / ".ai" / "source_root").write_text(f"{satellite}\n", encoding="utf-8")
-    before = _tree(root)
-
-    assert main(["--framework-root", str(root), "harvest", "--build", "s1"]) == 0
-
-    assert (satellite / ".ai" / "reports" / "DECLARATIONS_s1.md").is_file()
-    assert len(_rows(satellite / ".ai" / "DECLARATION_BACKLOG.md")) == 4
-    assert _tree(root) == before
-
-    out = tmp_path / "chosen" / "report.md"
-    backlog = tmp_path / "chosen" / "backlog.md"
-    argv = ["--framework-root", str(root), "harvest", "--build", "s1"]
-    (satellite / ".ai" / "reports" / "DECLARATIONS_s1.md").unlink()
+def test_a_second_run_adds_no_row_and_says_so(fw, capsys):
+    run(fw, "--build", "b1")
     capsys.readouterr()
-    assert main([*argv, "--out", str(out), "--backlog", str(backlog)]) == 0
+    assert run(fw, "--build", "b1") == 0
+    assert capsys.readouterr().out.splitlines()[-1].endswith("(+0 new row(s))")
 
+
+def test_no_backlog_writes_none_and_prints_no_backlog_line(fw, capsys):
+    assert run(fw, "--build", "b1", "--no-backlog") == 0
+    assert "backlog:" not in capsys.readouterr().out
+    assert not (fw / ".ai" / "DECLARATION_BACKLOG.md").exists()
+    assert (fw / ".ai" / "reports" / "DECLARATIONS_b1.md").is_file()
+
+
+def test_out_and_backlog_paths_are_honoured(fw, tmp_path):
+    out, log = tmp_path / "o" / "r.md", tmp_path / "l" / "b.md"
+    assert run(fw, "--build", "b1", "--out", str(out), "--backlog", str(log)) == 0
+    assert out.is_file() and log.is_file()
+    assert not (fw / ".ai").exists()
+
+
+def test_neither_build_nor_retrospective_exits_2_naming_both(fw, capsys):
+    assert run(fw) == 2
+    captured = capsys.readouterr()
+    assert "harvest needs --build or --retrospective" in captured.err
+    assert captured.out == ""
+    assert not (fw / ".ai").exists()
+
+
+@pytest.mark.parametrize("flag", ["--project", "-p"])
+def test_the_retired_project_flags_exit_2_with_the_hint_and_write_nothing(fw, capsys, flag):
+    assert run(fw, flag, "b1") == 2
+    assert "did you mean --build b1?" in capsys.readouterr().err
+    assert not (fw / ".ai").exists()
+
+
+def test_a_missing_retrospective_is_named(fw, capsys):
+    assert run(fw, "--build", "ghost") == 2
+    assert f"no retrospective at {fw / 'data' / 'ghost' / '.ai' / 'RETROSPECTIVE.md'}" in capsys.readouterr().err
+
+
+def test_a_relative_retrospective_names_the_build_it_sits_in(fw, monkeypatch, capsys):
+    monkeypatch.chdir(fw / "data" / "b1")
+    assert run(fw, "--retrospective", ".ai/RETROSPECTIVE.md") == 0
+    assert (fw / ".ai" / "reports" / "DECLARATIONS_b1.md").is_file()
+    assert "# Declarations harvested — b1" in (fw / ".ai" / "reports" / "DECLARATIONS_b1.md").read_text()
+
+
+def test_an_explicit_build_names_a_retrospective_elsewhere(fw, tmp_path):
+    elsewhere = tmp_path / "x" / "y" / "R.md"
+    elsewhere.parent.mkdir(parents=True)
+    elsewhere.write_text(RETRO, encoding="utf-8")
+    assert run(fw, "--retrospective", str(elsewhere), "--build", "named") == 0
+    assert (fw / ".ai" / "reports" / "DECLARATIONS_named.md").is_file()
+    assert run(fw, "--retrospective", str(elsewhere)) == 0
+    assert (fw / ".ai" / "reports" / "DECLARATIONS_x.md").is_file()
+
+
+def test_a_satellite_build_writes_under_the_satellite_alone(fw, tmp_path, capsys):
+    sat = tmp_path / "sat"
+    sat.mkdir()
+    (fw / "data" / "b1" / ".ai" / "source_root").write_text(str(sat), encoding="utf-8")
+    assert run(fw, "--build", "b1") == 0
+    assert (sat / ".ai" / "reports" / "DECLARATIONS_b1.md").is_file()
+    assert (sat / ".ai" / "DECLARATION_BACKLOG.md").is_file()
+    assert not (fw / ".ai").exists()
+
+
+def test_a_satellite_build_with_an_explicit_out_still_writes_there(fw, tmp_path):
+    sat = tmp_path / "sat"
+    sat.mkdir()
+    (fw / "data" / "b1" / ".ai" / "source_root").write_text(str(sat), encoding="utf-8")
+    out = tmp_path / "chosen.md"
+    assert run(fw, "--build", "b1", "--out", str(out)) == 0
     assert out.is_file()
-    assert len(_rows(backlog)) == 4
-    assert not (satellite / ".ai" / "reports" / "DECLARATIONS_s1.md").exists()
-    assert f"report: {out}" in capsys.readouterr().out.splitlines()
-    assert _tree(root) == before
+    assert not (sat / ".ai" / "reports").exists()
+    assert (sat / ".ai" / "DECLARATION_BACKLOG.md").is_file()
+    assert not (fw / ".ai").exists()

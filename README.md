@@ -17,12 +17,14 @@ checkout you point it at.
 
 - **Python 3.11 or later**, for `deltactl` itself. Its only runtime dependency is
   [Rich](https://github.com/Textualize/rich).
-- **A Directive Loop checkout, set up as its README describes.** That means `poetry install` in
+- **A Directive Loop checkout, set up as step 1 of its
+  [Quickstart](https://github.com/deltafoundry-ai/directive-loop/blob/HEAD/docs/quickstart.md)
+  describes.** That means `poetry install` in
   the checkout, Docker with Docker Compose, and the framework's `.env`. `deltactl` runs the
   framework's scripts with `poetry run` inside that checkout, so they use the checkout's own Poetry
   environment, not the one `deltactl` is installed in.
 - **On your `PATH`:** `poetry`, `git` and `docker`, plus the Claude Code command-line tool
-  (`claude`), signed in. `deltactl session` starts `claude` directly. `deltactl plan` and
+  (`claude`), signed in. A project build with no `docker-compose.yml` runs without `docker`. `deltactl session` starts `claude` directly. `deltactl plan` and
   `deltactl run` reach the models through the framework, using the Google API key and the Claude
   Code sign-in the framework's README asks for.
 
@@ -68,7 +70,7 @@ act on:
 context:
   console: /home/you/deltactl (git 1a2b3c4)
   framework root: /home/you/directive-loop (from $DELTA_FRAMEWORK_ROOT)
-  target project: my-app (thread <id>)  [session: .delta/session.json]
+  target project: my-app (thread: <id>)  [session: .delta/session.json]
 ```
 
 The target project is the last build `deltactl plan` recorded in `.delta/session.json`, **in your
@@ -76,8 +78,10 @@ current directory**, so it changes when you `cd`.
 
 ## A first build
 
-Write a directive first. The framework's README says what one needs and gives a small example.
-Here it is saved as `data/my-directive.md` in the framework root.
+Write a directive first. The framework's
+[scripts walkthrough](https://github.com/deltafoundry-ai/directive-loop/blob/HEAD/docs/scripts.md)
+says what one needs and gives a small example. Here it is saved as `data/my-directive.md` in the
+framework root.
 
 ```bash
 deltactl init my-app
@@ -90,9 +94,12 @@ deltactl next --build my-app
   `.env` and installs its environment, so the build is ready to plan.
 - **`plan`** has the framework's planner turn each directive into milestone specs. It does the work
   on a `delta/…` branch in the build, with one commit per directive. It also saves the build's name
-  and the plan's thread to `.delta/session.json`, so `run` and `next` can leave out `--build`.
-  Directive paths are handed to the framework as you give them, and a relative path resolves
-  against the framework root, not your current directory. Pass several directives after one
+  to `.delta/session.json`, so `run` and `next` can leave out `--build`, and records the plan's
+  thread on that commit, so `run --build my-app` works from any directory.
+  A relative directive path resolves against the framework root, not your current directory. For a
+  build made from your own repository, it resolves against that repository, and a bare name
+  (`--directive SD_01_Web`) is found in its `.ai/_directives/`. A directive that doesn't exist is
+  refused before anything is written. Pass several directives after one
   `--directive` to plan them in order.
 - **`run`** starts the build's container, if it has one, then the framework's Foreman. The Foreman
   has the coding agent implement each milestone and then write its retrospective. Watch it from
@@ -135,7 +142,7 @@ to its system prompt, in the directory the role works in:
 | role | what it does | where it starts |
 |---|---|---|
 | `architect` | The Framework Architect: maintains the directives, amends them, and closes a build | in the framework root |
-| `reviewer` | The Adversarial Reviewer: reviews a build's plan (`--plan <build>`) or the finished build (`--build <build>`) | in the framework root |
+| `reviewer` | The Adversarial Reviewer: reviews a build's plan (`--plan <build>`) or the finished build (`--build <build>`) | in the framework root; for a project's build it can also read the project and write its `.ai/reports/` without asking |
 | `integration` | The Integration Engineer: runs a build's gates | in the build; `--build` is required |
 | `coding` | The coding agent, with the persona the Foreman gives it | in the build with `--build <build>`; in the framework root without it |
 
@@ -145,8 +152,10 @@ deltactl session reviewer --build my-app      # review the finished build
 deltactl session integration --build my-app   # run my-app's gates
 ```
 
-With a build named, the session starts on that build's next step, the one `deltactl next` shows. A
-role that isn't the step's owner is refused. `--ad-hoc` starts `integration` without a step.
+With a build named, an `architect` or `integration` session starts on that build's next step, the one
+`deltactl next` shows, and is refused when the step is another role's. A `reviewer` session starts on
+the review you name, and is refused while something that review needs is missing. A `coding` session
+starts with no step. `--ad-hoc` starts `integration` without a step.
 `--model` chooses the model.
 
 A Claude Code session started in the framework root without `deltactl session` has no role. The
@@ -170,13 +179,13 @@ the operator runs (`gate`, below).
 | Command | Cost | What it does |
 |---|---|---|
 | `deltactl init <name> [--template <t>] [--source <checkout> [--scope <Stem>[,<Stem>…]]]` | $0 | Create a build under `data/` and install its environment (the framework's `init.py`). `--source` builds a satellite from its checkout; `--scope` rebuilds only the named directives and carries every other directive's files from the checkout unchanged |
-| `deltactl plan --directive <path>… --build <name>` | billable | The framework's planner writes milestone specs from the directives (`plan.py`), one commit per directive on the build's `delta/…` branch, and saves the thread |
+| `deltactl plan --directive <path or name>… --build <name>` | billable | The framework's planner writes milestone specs from the directives (`plan.py`), one commit per directive on the build's `delta/…` branch, and saves the thread |
 | `deltactl run --build <name> [--model <m>] [--effort <e>] [--phase1-model <m>] [--phase1-effort <e>]` | billable | Run the Foreman over the build's milestones (`foreman.py`) |
 | `deltactl next [--build <name>]` | $0 | Read-only: each stage of the build, read from what it has written, and the next step with its owner and command |
 | `deltactl follow <build>` | $0 | Follow a running build: a summary per milestone, from its event log |
 | `deltactl harvest --build <name>` | $0 | Collect the declarations from the build's retrospective into a report, and add them to the declaration backlog of the repository the build was planned from |
 | `deltactl session <role> [--project <checkout>] [--plan <build> \| --build <build>] [--ad-hoc] [--model <m>]` | billable | An interactive Claude Code session in a role (see Roles) |
-| `deltactl gate <run\|status\|preflight\|cleanup> --build <name>` | $0 | Run the build's gate scripts (`scripts/verify_*.py`) and record each run in `.ai/reports/gate_runs/RUNS.md`. A step marked for the operator runs only with `DELTA_GATE_OPERATOR=1` set, and can bill |
+| `deltactl gate <run\|status\|preflight\|cleanup> --build <name>` | $0 | `run` runs the build's gate scripts (`scripts/verify_*.py`) and records each run in `.ai/reports/gate_runs/RUNS.md`. Ctrl-C stops it, and a second Ctrl-C kills a script that ignores the first. `status` shows each script's last run, `preflight` checks that the host is ready, and `cleanup` removes what gate runs left on it. A step marked for the operator runs only with `DELTA_GATE_OPERATOR=1` set, and can bill. After such a run of your own repository's build, `deltactl next` names the architect's session that records your results |
 | `deltactl reap [--yes]` | $0 | List leftover framework Docker stacks; `--yes` removes them. The framework root's own stack, any build's stack under `data/`, and any stack with a running container are kept |
 | `deltactl abort --build <name>` | $0 | From the build's `delta/…` branch: commit any work in progress there and return the build to `main`, keeping the branch. Refused on any other branch |
 | `deltactl finish --build <name>` | $0 | From the build's `delta/…` branch: merge it into `main`. Refused on any other branch |
@@ -192,7 +201,7 @@ the operator runs (`gate`, below).
 
 | Command | Cost | What it does |
 |---|---|---|
-| `deltactl promote gaps` | $0 | Find behaviour in the current tree that no directive accounts for. A tree with no `modules/`, a satellite, is scanned by its top-level packages, against its own directives and `promotion-gaps.toml` |
+| `deltactl promote gaps` | $0 | Find behaviour in the framework root's code, or a build's with `--build`, that no directive accounts for. A tree with no `modules/`, a satellite, is scanned by its top-level packages, against its own directives and `promotion-gaps.toml` |
 | `deltactl promote check` | $0 | The same scan as a gate: fails on any gap not yet answered |
 | `deltactl promote assets [--from <build>]` | $0 | A gate: classify every tracked file against `hard-assets.toml`; exits 2 on findings |
 | `deltactl promote refs` | $0 | Report dangling citations and wikilinks in the tracked Markdown |
@@ -202,7 +211,7 @@ the operator runs (`gate`, below).
 | `deltactl promote satellite --build <build>` | $0 | Promote a finished satellite build into its repository as one commit, with the build's milestones and retrospective under `.ai/reports/builds/<build>/`, after listing the files it deletes or replaces; `--dry-run`, `-y` |
 | `deltactl promote records --build <build>` | $0 | Commit a closed build's milestones and retrospective alone, under `.ai/reports/builds/<build>/`: for a build that is never promoted, or one promoted before promotion carried them; `--dry-run` |
 | `deltactl promote release --tag <tag>` | $0 | Release a promoted tree's published paths on its release branch (`release` by default), with an annotated tag. It lists the README's references to unpublished paths, unreleased tags and the home directory. `--docs` in place of `--tag` releases only the paths the manifest marks `docs = true`, with no tag. It never pushes |
-| `deltactl promote publish --remote <name> [--tag <tag>]` | $0 | Push exactly the release branch, and with `--tag` that tag, to a named remote, atomically and never forced. When the manifest sets `release_remote`, any other remote is refused. `--dry-run` reads the remote and pushes nothing |
+| `deltactl promote publish --remote <name> [--tag <tag>]` | $0 | Push exactly the release branch, and with `--tag` that tag, to a named remote, atomically and never forced. When the manifest sets `release_remote`, any other remote is refused. So is a remote that pushes to a different address from the one it fetches from. `--dry-run` reads the remote and pushes nothing |
 
 ## Layout
 
@@ -232,7 +241,7 @@ delta_console/
   promote_build.py    # promote build: its steps
   steps.py            # the resumable step runner promote build and promote framework use
   inplace.py          # promote framework
-  satellite.py        # promote satellite, release, publish
+  satellite.py        # promote satellite, records, release, publish
 tests/                # mostly one test module per source module
 .ai/_directives/      # the directives deltactl is built from: Core, Promote, Release and Cycle
 ```

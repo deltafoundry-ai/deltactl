@@ -1,15 +1,19 @@
-"""§4.9 7–13, 15–24: the routing replay, the scope check, and the hooks in `plan` and `gate run`."""
+"""The scope check (§4.9): the slicer replayed, `scope_check`, `SCOPE.json`, and the `plan` and
+`gate run` hooks. Every repository here is one the test makes under `tmp_path`; no test reaches the
+real `claude`, a git remote or a factory's Poetry environment.
+"""
 
+import asyncio
 import inspect
 import io
 import json
-import sys
-from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from delta_console.gate import cmd_gate_run
+from delta_console import gate, workflows
+from delta_console.layout import LayoutResult
 from delta_console.scope import (
     ScopeResult,
     consumed_tags,
@@ -22,728 +26,759 @@ from delta_console.scope import (
     write_scope,
 )
 from delta_console.seed import SeedRecord, check_carried
-from delta_console.workflows import cmd_plan
-from tests.gitrepo import commit_file, git, head, init_repo, snapshot, status
-
-# ---- fixtures: a contract with sections the goldens can cover --------------------------------
+from delta_console.scope import scope_check as real_scope_check
+from tests.gitrepo import branch_of, commit_file, git, head, init_repo, status
 
 
-def body(**edits):
-    """A contract with sections 4, 4.1–4.5, 5, 6, 7.1 and 9; `edits` replaces a section's text."""
-    text = {
-        "4": "intro-4",
-        "4.1": "text-4.1",
-        "4.2": "text-4.2",
-        "4.3": "text-4.3",
-        "4.4": "text-4.4",
-        "4.5": "text-4.5",
-        "5": "text-5",
-        "6": "text-6",
-        "7.1": "text-7.1",
-        "9": "text-9",
-    }
-    text.update({key.replace("_", "."): value for key, value in edits.items()})
-    lines = ["# Contract", ""]
-    for section, content in text.items():
-        level = "###" if "." in section else "##"
-        lines += [f"{level} {section} Title {section}", content, ""]
-    return "\n".join(lines)
+@pytest.fixture(autouse=True)
+def _cwd(monkeypatch, tmp_path_factory):
+    monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
 
 
-def changes(golden, **edits):
-    """Whether `routed_text` differs when the contract's sections in `edits` change."""
-    return routed_text(body(), golden) != routed_text(body(**edits), golden)
+# --- the slicer: a contract of numbered sections, and goldens over it ---------------------------
+
+SECTIONS = ["4", "4.1", "4.2", "4.3", "4.4", "4.5", "4.6", "5", "6", "7", "7.1", "9"]
 
 
-COVER_44 = "**Global sections:** §4.1\n\n1. **M1 - A (Covers Contract §4.2–§4.4).**\n"
+def doc(edited=None):
+    parts = []
+    for sid in SECTIONS:
+        level = "##" if "." not in sid else "###"
+        mark = " EDITED" if sid == edited else ""
+        parts.append(f"{level} {sid} Title\n\nbody of {sid}{mark}\n")
+    return "\n".join(parts)
 
 
-# ---- 7 ----------------------------------------------------------------------------------------
+def moves(golden, edited):
+    """True when editing section `edited` changes what the golden routes."""
+    return routed_text(doc(), golden) != routed_text(doc(edited), golden)
 
 
-def test_7_a_covered_section_the_golden_and_a_second_line_marker_change_it():
-    golden = "1. **M1 - A (Covers Contract §4.2).**\n"
-    assert changes(golden, **{"4_2": "edited"})
-    assert routed_text(body(), golden) != routed_text(body(), golden + "extra\n")
-    second = "1. **M1 - A (Covers Contract §4.2).**\n   continued (Covers Contract §4.3)\n"
-    assert changes(second, **{"4_3": "edited"})
-    assert not changes(golden, **{"4_3": "edited"})
+def bullet(covers, second=""):
+    return f"1. **M1 - Thing (Covers Contract {covers}).**\n{second}"
 
 
-def test_7_a_section_no_marker_and_no_global_covers_changes_nothing():
-    golden = "**Global sections:** §4.1\n\n1. **M1 - A (Covers Contract §4.2).**\n"
-    assert not changes(golden, **{"9": "edited"})
-    assert not changes(golden, **{"5": "edited"})
-    assert changes(golden, **{"4_1": "edited"})
+# --- mask_code, section_span ----------------------------------------------------------------
 
 
-def test_7_a_dash_range_within_one_parent_covers_every_section_between():
-    assert changes(COVER_44, **{"4_3": "edited"})
-    assert changes(COVER_44, **{"4_2": "edited"}) and changes(COVER_44, **{"4_4": "edited"})
-    assert not changes(COVER_44, **{"4_5": "edited"})
-
-
-@pytest.mark.parametrize("marker", ["§4.2–§6", "§4.2–3", "§4.2-§3"])
-def test_7_a_short_endpoint_inherits_the_prefix_and_covers_4_3_not_6(marker):
-    golden = f"1. **M1 - A (Covers Contract {marker}).**\n"
-    assert changes(golden, **{"4_3": "edited"})
-    assert not changes(golden, **{"6": "edited"})
-    assert not changes(golden, **{"5": "edited"})
-
-
-def test_7_a_range_across_parents_covers_only_its_two_ends():
-    golden = "1. **M1 - A (Covers Contract §4.2–§7.1).**\n"
-    assert not changes(golden, **{"4_3": "edited"})
-    assert not changes(golden, **{"5": "edited"}) and not changes(golden, **{"6": "edited"})
-    assert changes(golden, **{"4_2": "edited"}) and changes(golden, **{"7_1": "edited"})
-
-
-def test_7_a_list_splits_on_plus_and_comma():
-    golden = "1. **M1 - A (Covers Contract §4.1 + §4.4, §5).**\n"
-    for key in ("4_1", "4_4", "5"):
-        assert changes(golden, **{key: "edited"})
-    assert not changes(golden, **{"4_2": "edited"})
-
-
-def test_7_a_covered_child_brings_its_unlisted_parents_intro():
-    golden = "1. **M1 - A (Covers Contract §4.2).**\n"
-    assert changes(golden, **{"4": "edited intro"})
-
-
-def test_7_a_marker_naming_no_heading_is_skipped():
-    golden = "1. **M1 - A (Covers Contract §8.8).**\n"
-    assert routed_text(body(), golden) == golden + "\x1e"
-
-
-def test_7_the_result_is_the_golden_a_separator_and_the_joined_spans():
-    golden = "1. **M1 - A (Covers Contract §5, §9).**\n"
-    assert routed_text(body(), golden) == golden + "\x1e## 5 Title 5\ntext-5\n\n## 9 Title 9\ntext-9"
-
-
-# ---- 13, 21, 24 -------------------------------------------------------------------------------
-
-
-def test_13_an_indented_carry_line_routes_the_section_it_names():
-    golden = (
-        "1. **M1 - A (Covers Contract §4.1).**\n"
-        "   *Carry:* §4.3 [Group] 1–2; §6 3\n"
-    )
-    assert changes(golden, **{"4_3": "edited"}) and changes(golden, **{"6": "edited"})
-    assert not changes(golden, **{"5": "edited"}) and not changes(golden, **{"4_4": "edited"})
-
-
-def test_13_scope_check_counts_such_a_stem_changed(tmp_path):
-    world = World(tmp_path, golden_a="1. **M1 - A (Covers Contract §4.1).**\n   *Carry:* §4.3 [G] 1; §6 3\n")
-    world.write("A", world.a_text.replace("other-text", "edited-carried"))
-    with pytest.raises(ValueError) as caught:
-        scope_check(world.build, ["A"])
-    assert "changed since" in str(caught.value) and ": A;" in str(caught.value)
-
-
-def test_21_a_carry_line_outside_every_bullet_routes_nothing():
-    outside = "*Carry:* §4.3\n\n1. **M1 - A (Covers Contract §4.1).**\n"
-    inside = "1. **M1 - A (Covers Contract §4.1).**\n   *Carry:* §4.3\n"
-    assert not changes(outside, **{"4_3": "edited"})
-    assert changes(inside, **{"4_3": "edited"})
-
-
-def test_24_a_coverage_map_quoted_in_code_routes_nothing():
-    golden = (
-        "1. **M1 - A (Covers Contract §4.2).**\n"
-        "   `   2. indented (Covers Contract §4.4)`\n"
-        "\n"
-        "```\n"
-        "3. **M3 - Fenced (Covers Contract §4.5).**\n"
-        "**Global sections:** §4.3\n"
-        "```\n"
-    )
-    for key in ("4_3", "4_4", "4_5"):
-        assert not changes(golden, **{key: "edited"})
-    assert changes(golden, **{"4_2": "edited"})
-
-
-def test_24_an_unclosed_fence_stays_open_to_the_end():
-    golden = "1. **M1 - A (Covers Contract §4.2).**\n```\n2. **M2 (Covers Contract §4.4).**\n"
-    assert not changes(golden, **{"4_4": "edited"})
-
-
-def test_mask_code_keeps_lengths_offsets_and_line_breaks():
-    text = "a `b` c\n```py\nx = 1\n```\n``q`` end\n   ```\nopen\n"
+def test_mask_code_keeps_lengths_and_newlines_and_blanks_code():
+    text = "keep `x` me\n```py\nsecret\n```\nafter ``ab`` end\n```\nunclosed\n"
     masked = mask_code(text)
     assert len(masked) == len(text)
-    assert [len(line) for line in masked.splitlines()] == [len(line) for line in text.splitlines()]
-    assert masked.splitlines()[0] == "a     c"
-    assert masked.splitlines()[1:4] == [" " * 5, " " * 5, " " * 3]
-    assert masked.splitlines()[4] == " " * 5 + " end"
-    assert masked.splitlines()[5:] == [" " * 6, " " * 4]
-
-
-# ---- section_span, consumed_tags, tag_section -------------------------------------------------
+    assert [len(line) for line in masked.split("\n")] == [len(line) for line in text.split("\n")]
+    lines = masked.split("\n")
+    assert lines[0] == "keep     me"
+    assert lines[1].strip() == lines[2].strip() == lines[3].strip() == ""
+    assert lines[4] == "after        end"
+    assert lines[5].strip() == lines[6].strip() == ""  # an unclosed fence runs to the end
 
 
 def test_section_span_runs_to_the_next_heading_of_equal_or_higher_level():
-    text = body()
-    assert section_span(text, "4.2") == "### 4.2 Title 4.2\ntext-4.2"
-    assert section_span(text, "4").startswith("## 4 Title 4\nintro-4\n\n### 4.1")
-    assert section_span(text, "4").endswith("text-4.5")
-    assert section_span(text, "9") == "## 9 Title 9\ntext-9"
-    assert section_span(text, "8.8") is None
+    text = doc()
+    span = section_span(text, "4")
+    assert span.startswith("## 4 Title") and "### 4.6 Title" in span and "## 5 Title" not in span
+    sub = section_span(text, "4.2")
+    assert sub.startswith("### 4.2 Title") and "4.3" not in sub
+    assert section_span(text, "3") is None
+    assert section_span(text, "7.1").endswith("body of 7.1\n\n")
 
 
-def test_section_span_ignores_a_heading_inside_a_fence():
-    text = "## 4 A\ntext\n```\n## 4.1 fake\n```\nmore\n## 5 B\n"
-    assert section_span(text, "4.1") is None
-    assert "more" in section_span(text, "4")
+def test_section_span_ignores_headings_inside_code():
+    text = "## 4 Real\n\n```\n## 5 Fake\n```\n\nstill four\n\n## 6 Next\n"
+    assert "still four" in section_span(text, "4")
+    assert section_span(text, "5") is None
 
 
-def test_consumed_tags_reads_the_producer_and_tag():
-    text = (
-        "## 8.2 Consumed\n\n```\n"
-        "from delta_console.a import x  # A DeltaConsole/a.x\n"
-        "\n"
-        "from delta_console.d import z  # D untagged\n"
-        "import delta_console.e  # E E.tag trailing words\n"
-        "```\n"
+# --- 7: routed_text --------------------------------------------------------------------------
+
+
+def test_carried_7_routed_text_follows_markers_on_any_line_and_the_golden():
+    golden = "**Global sections:** §5\n\n" + bullet("§4.2", "   second line (Covers Contract §4.3)\n")
+    assert moves(golden, "4.2") and moves(golden, "4.3") and moves(golden, "5")
+    assert not moves(golden, "9") and not moves(golden, "4.4")
+    assert routed_text(doc(), golden + "more\n") != routed_text(doc(), golden)
+
+
+@pytest.mark.parametrize("spec", ["§4.2–§4.4", "§4.2-§4.4", "§4.2—§4.4"])
+def test_carried_7_a_range_covers_its_middle(spec):
+    golden = bullet(spec)
+    assert moves(golden, "4.3") and moves(golden, "4.2") and moves(golden, "4.4")
+    assert not moves(golden, "4.5")
+
+
+@pytest.mark.parametrize("spec, last", [("§4.2–§6", "4.6"), ("§4.2–3", "4.3"), ("§4.2-§3", "4.3")])
+def test_carried_7_a_single_component_end_adopts_the_start_s_parent(spec, last):
+    golden = bullet(spec)
+    assert moves(golden, "4.3") and moves(golden, last)
+    assert not moves(golden, "6")  # never the top-level section six
+
+
+def test_carried_7_a_range_across_parents_covers_only_its_two_ends():
+    golden = bullet("§4.2–§7.1")
+    assert moves(golden, "4.2") and moves(golden, "7.1")
+    assert not moves(golden, "4.3") and not moves(golden, "5") and not moves(golden, "6")
+
+
+def test_carried_7_a_list_splits_on_plus_and_comma():
+    golden = bullet("§4.1 + §4.4, §5")
+    assert moves(golden, "4.1") and moves(golden, "4.4") and moves(golden, "5")
+    assert not moves(golden, "4.2")
+
+
+@pytest.mark.parametrize("spec, covered", [
+    ("§4.1 and §4.2", {"4.1", "4.2"}),
+    ("section §4.2", {"4.2"}),
+    ("sections 4.4 and 5, plus §9", {"4.4", "5", "9"}),
+    ("§6 and §4.2–§4.4 with §9", {"6", "4.2", "4.3", "4.4", "9"}),
+])
+def test_carried_7_a_part_written_in_prose_covers_every_id_it_holds(spec, covered):
+    golden = bullet(spec)
+    leaves = {"4.1", "4.2", "4.3", "4.4", "4.5", "4.6", "5", "6", "7.1", "9"}
+    assert {section for section in leaves if moves(golden, section)} == covered
+
+
+def test_routed_text_includes_the_ancestor_intro_and_skips_unknown_sections():
+    golden = bullet("§4.3 + §8.9")
+    base = routed_text(doc(), golden)
+    intro = doc().replace("body of 4\n", "body of 4 INTRO EDITED\n")
+    assert routed_text(intro, golden) != base
+    other = doc().replace("body of 4.4\n", "body of 4.4 EDITED\n")
+    assert routed_text(other, golden) == base
+    assert section_span(doc(), "4.3") in base
+
+
+def test_routed_text_merges_overlapping_spans_once():
+    both = routed_text(doc(), bullet("§4 + §4.3"))
+    assert both.count("body of 4.3") == 1
+
+
+# --- 13, 21, 24: Carry lines and code ---------------------------------------------------------
+
+
+def test_carried_13_an_indented_carry_line_routes_the_named_sections():
+    golden = bullet("§4.1", "   *Carry:* §7.1 [Group] 1–2; §6 3\n")
+    assert moves(golden, "7.1") and moves(golden, "6")
+    assert not moves(golden, "5") and not moves(golden, "9")
+    flush = bullet("§4.1", "*Carry:* §6\n")
+    assert moves(flush, "6")
+
+
+def test_carried_21_a_carry_line_outside_every_bullet_routes_nothing():
+    above = "*Carry:* §4.3\n\n" + bullet("§4.1")
+    assert not moves(above, "4.3")
+    inside = bullet("§4.1", "   *Carry:* §4.3\n")
+    assert moves(inside, "4.3")
+
+
+def test_carried_24_a_coverage_map_quoted_in_code_routes_nothing():
+    golden = (
+        bullet("§4.2", "   `   2. indented (Covers Contract §4.4)`\n")
+        + "\n```text\n3. **M3 - Fenced (Covers Contract §4.5).**\n**Global sections:** §4.3\n```\n"
     )
-    assert consumed_tags(text) == [("A", "DeltaConsole/a.x"), ("D", None), ("E", "E.tag")]
+    for section in ("4.3", "4.4", "4.5"):
+        assert not moves(golden, section), section
+    assert moves(golden, "4.2")
+
+
+# --- consumed_tags, tag_section ---------------------------------------------------------------
+
+
+def with_consumed(lines):
+    body = "\n".join(lines)
+    return f"# X\n\n## 8. Layout\n\n### 8.2 Consumed\n\n```text\n{body}\n```\n"
+
+
+def test_consumed_tags_reads_producer_and_tag_from_the_comment():
+    text = with_consumed(
+        [
+            "from delta_console.a import x  # A DeltaConsole/a.x",
+            "",
+            "from delta_console.a import z  # A untagged",
+            "from delta_console.c import w  # C DeltaConsole/c.w and trailing words",
+        ]
+    )
+    assert consumed_tags(text) == [
+        ("A", "DeltaConsole/a.x"),
+        ("A", None),
+        ("C", "DeltaConsole/c.w"),
+    ]
 
 
 def test_consumed_tags_is_empty_without_a_section_8_2():
-    assert consumed_tags(body()) == []
+    assert consumed_tags("# X\n\n## 4. Items\n") == []
 
 
-def test_consumed_tags_refuses_a_line_with_no_producer_comment():
-    text = "## 8.2 Consumed\n\n```\nfrom delta_console.a import x\n```\n"
-    with pytest.raises(ValueError) as caught:
+def test_consumed_tags_refuses_a_section_8_2_with_no_fenced_block():
+    with pytest.raises(ValueError, match="§8.2 has no fenced block"):
+        consumed_tags("# X\n\n### 8.2 Consumes\n\nprose alone\n")
+
+
+def test_consumed_tags_refuses_a_line_with_no_producer():
+    text = with_consumed(["from a import x  # A t", "", "from z import w"])
+    with pytest.raises(ValueError) as err:
         consumed_tags(text)
-    assert str(caught.value) == "§8.2 line 1 names no producer: 'from delta_console.a import x'"
+    assert str(err.value) == "§8.2 line 3 names no producer: 'from z import w'"
 
 
-def test_tag_section_finds_the_declaration_line_not_the_bare_tag():
-    text = (
-        "## 4 Top\n\n### 4.1 Early\nthe name `T.one` stands alone here\n\n"
-        "### 4.2 Late\n- `@produces: T.one`\n\n### 4.3 After\n`T.two`\n"
-    )
+def test_tag_section_finds_the_declaration_never_the_bare_tag():
+    decl = "`@" "produces: T.one`"
+    text = f"## 4. A\n\n### 4.1 Early\n\n`T.one` stands alone.\n\n### 4.2 Late\n\n{decl}\n"
     assert tag_section(text, "T.one") == "4.2"
     assert tag_section(text, "T.two") is None
-    assert tag_section(text, "T.three") is None
+    assert tag_section("## 4. A\n\n`T.one`\n", "T.one") is None
 
 
-# ---- a satellite world ------------------------------------------------------------------------
+# --- the world: a checkout with a promotion, and a seeded build --------------------------------
 
 
-def a_contract(s42="surface", s43="other-text", gate="gate-a", y_decl=True, gate_heading=True):
-    lines = [
-        "# A", "",
-        "## 4 Behaviour", "intro", "",
-        "### 4.1 Overview", "Names `DeltaConsole/a.x` and `DeltaConsole/a.y` are described.", "",
-        "### 4.2 Surface", s42, "- `@produces: DeltaConsole/a.x`", "",
-        "### 4.3 Other", s43, "- `@produces: DeltaConsole/a.y`" if y_decl else "- (declaration removed)", "",
-        "## 6 Reference", "ref", "",
-    ]
-    if gate_heading:
-        lines += ["## 7 Gates", "", "### 7.2 Gate", gate, ""]
-    return "\n".join(lines)
+def write(repo: Path, name: str, text: str) -> None:
+    target = repo / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text)
 
 
-def consumer_contract(name, producer_comment, gate="gate"):
-    return "\n".join(
-        [
-            f"# {name}", "",
-            "## 4 Behaviour", "intro", "",
-            "## 7 Gates", "", "### 7.2 Gate", gate, "",
-            "## 8.2 Consumed", "", "```",
-            f"from delta_console.a import q  # {producer_comment}",
-            "```", "",
-        ]
+def contract_a(*, body42="Body of 4.2.", declare_y=True, gate="Gate text.", gate_heading=True,
+               appendix="Appendix text."):
+    x = "`@" "produces: DeltaConsole/a.x`"
+    y = "`@" "produces: DeltaConsole/a.y`" if declare_y else "(declaration removed)"
+    heading = "### 7.2 Gate\n\n" if gate_heading else ""
+    return (
+        "# A\n\n## 4. Items\n\nIntro of four.\n\n"
+        "### 4.1 Standing\n\n`DeltaConsole/a.x` and `DeltaConsole/a.y` stand here alone.\n\n"
+        f"### 4.2 Produced X\n\n{x}\n\n{body42}\n\n"
+        f"### 4.3 Produced Y\n\n{y}\n\nBody of 4.3.\n\n"
+        f"## 7. Verification\n\n{heading}{gate}\n\n## 9. Appendix\n\n{appendix}\n"
     )
 
 
-A_GOLDEN = "**Global sections:** §4.1\n\n1. **M1 - A (Covers Contract §4.2).**\n"
+def contract_other(stem, consumed=None, gate="Gate text."):
+    block = ""
+    if consumed is not None:
+        block = f"\n## 8. Layout\n\n### 8.2 Consumed\n\n```text\n{consumed}\n```\n"
+    return (
+        f"# {stem}\n\n## 4. Items\n\n### 4.1 Own\n\nBody of {stem}.\n\n"
+        f"## 7. Verification\n\n### 7.2 Gate\n\n{gate}\n{block}"
+    )
 
 
-class World:
-    """A satellite checkout (contracts A–D, a promotion commit `Plan-Source: p`) and a seeded build."""
-
-    def __init__(self, tmp_path, scope=("A",), golden_a=A_GOLDEN, promote=True):
-        self.src = init_repo((tmp_path / "sat").resolve(), commit=False)
-        self.dir = self.src / ".ai" / "_directives"
-        self.dir.mkdir(parents=True)
-        self.a_text = a_contract()
-        self.write("A", self.a_text)
-        (self.dir / "A.golden.md").write_text(golden_a)
-        self.write("B", consumer_contract("B", "A DeltaConsole/a.x"))
-        self.write("C", consumer_contract("C", "A DeltaConsole/a.y"))
-        self.write("D", consumer_contract("D", "A untagged"))
-        git(self.src, "add", "-A")
-        git(self.src, "commit", "-m", "first tree")
-        self.p = head(self.src)
-        if promote:
-            commit_file(self.src, "promoted.txt", "x\n", f"promote\n\nPlan-Source: {self.p}")
-        self.seed_source = head(self.src)
-        self.build = init_repo((tmp_path / "build").resolve())
-        (self.build / ".ai").mkdir(exist_ok=True)
-        (self.build / ".ai" / "source_root").write_text(f"{self.src}\n")
-        self.seed(scope)
-
-    def write(self, stem, text):
-        (self.dir / f"{stem}.contract.md").write_text(text)
-
-    def commit(self, message="edit"):
-        git(self.src, "add", "-A")
-        git(self.src, "commit", "-m", message)
-
-    def seed(self, scope):
-        git(
-            self.build, "commit", "--allow-empty", "-m", f"seed: carry 0 file(s) for {','.join(scope)}",
-            "-m", f"Seed-Source: {self.seed_source}\nSeed-Scope: {','.join(scope)}",
-        )
+GOLDEN_A = "**Global sections:** §4.1\n\n1. **M1 - First (Covers Contract §4.2).**\n   Detail.\n"
+GOLDEN_OWN = "**Global sections:** §4.1\n\n1. **M1 - Own (Covers Contract §4.1).**\n"
+CONSUMES = {
+    "B": "from delta_console.a import x  # A DeltaConsole/a.x",
+    "C": "from delta_console.a import y  # A DeltaConsole/a.y",
+    "D": "from delta_console.a import z  # A untagged",
+}
 
 
-def check(world, planned=("A",)):
-    return scope_check(world.build, list(planned))
+def write_directives(repo, golden_a=GOLDEN_A):
+    write(repo, ".ai/_directives/A.contract.md", contract_a())
+    write(repo, ".ai/_directives/A.golden.md", golden_a)
+    for stem in "BCD":
+        write(repo, f".ai/_directives/{stem}.contract.md", contract_other(stem, CONSUMES[stem]))
+        write(repo, f".ai/_directives/{stem}.golden.md", GOLDEN_OWN)
 
 
-# ---- 8, 9 -------------------------------------------------------------------------------------
+def promote(repo, plan_source):
+    git(repo, "commit", "--allow-empty", "-m", "promote", "-m", f"Plan-Source: {plan_source}")
+    return head(repo)
 
 
-def test_8_a_covered_edit_attributes_the_change_and_its_consumers(tmp_path):
-    world = World(tmp_path, scope=("A", "B", "D"))
-    world.write("A", a_contract(s42="edited surface"))
-    result = check(world, ["A", "B", "D"])
-    assert isinstance(result, ScopeResult)
-    assert result.changed == ["A"] and result.consumers == ["B", "D"]
-    assert result.minimal == ["A", "B", "D"] and result.plan_source == world.p
-    assert result.seed.source == world.seed_source and result.gates_rerun == []
+def make_world(tmp_path, *, promoted=True, golden_a=GOLDEN_A):
+    repo = init_repo(tmp_path / "checkout")
+    write_directives(repo, golden_a)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", "directives")
+    p = head(repo)
+    seed_source = promote(repo, p) if promoted else p
+    return SimpleNamespace(repo=repo, p=p, seed_source=seed_source)
 
 
-def test_8_the_tag_declaration_is_found_past_the_bare_tag_in_an_earlier_section(tmp_path):
-    world = World(tmp_path)
-    assert tag_section(world.a_text, "DeltaConsole/a.x") == "4.2"
-    assert tag_section(world.a_text, "DeltaConsole/a.y") == "4.3"
-    assert "`DeltaConsole/a.x`" in section_span(world.a_text, "4.1")
+def seeded_build(tmp_path, world, scope, *, source_root=True, seed_source=None):
+    build = init_repo(tmp_path / "build")
+    if source_root:
+        write(build, ".ai/source_root", str(world.repo))
+    git(build, "add", "-A")
+    stems = ",".join(scope)
+    git(
+        build,
+        "commit",
+        "--allow-empty",
+        "-m",
+        f"seed: carry 0 file(s) for {stems}",
+        "-m",
+        f"Seed-Source: {seed_source or world.seed_source}\nSeed-Scope: {stems}",
+    )
+    return build
 
 
-def test_8_a_removed_declaration_names_no_section_and_its_consumer_counts(tmp_path):
-    world = World(tmp_path, scope=("A", "B", "C", "D"))
-    world.write("A", a_contract(s42="edited surface", y_decl=False))
-    result = check(world, ["A", "B", "C", "D"])
+def edit_a(world, **kwargs):
+    write(world.repo, ".ai/_directives/A.contract.md", contract_a(**kwargs))
+
+
+# --- 8, 9, 10, 15, 18, 20, 23, 25: scope_check ---------------------------------------------------
+
+
+def test_carried_8_changed_consumers_and_minimal_from_the_promotion(tmp_path):
+    world = make_world(tmp_path)
+    edit_a(world, body42="Edited body of 4.2.")
+    build = seeded_build(tmp_path, world, ["A", "B", "D"])
+    result = scope_check(build, ["A", "B", "D"])
+    assert result.changed == ["A"]
+    assert result.consumers == ["B", "D"]  # not C: its tag sits in an unchanged section
+    assert result.minimal == ["A", "B", "D"]
+    assert result.plan_source == world.p
+    assert result.gates_rerun == []
+    assert result.seed == SeedRecord(commit=head(build), source=world.seed_source, scope=["A", "B", "D"])
+
+
+def test_carried_8_a_tag_whose_declaration_is_gone_names_no_section_and_its_consumer_counts(tmp_path):
+    world = make_world(tmp_path)
+    edit_a(world, body42="Edited body of 4.2.", declare_y=False)
+    build = seeded_build(tmp_path, world, ["A", "B", "C", "D"])
+    result = scope_check(build, ["A", "B", "C", "D"])
     assert result.changed == ["A"] and result.consumers == ["B", "C", "D"]
 
 
-def test_8_a_declaration_missing_at_the_base_counts_too(tmp_path):
-    world = World(tmp_path, scope=("A", "B", "C", "D"))
-    world.write("A", a_contract(y_decl=False, s42="edited surface"))
-    world.commit()
-    result = check(world, ["A", "B", "C", "D"])
-    assert result.consumers == ["B", "C", "D"]
-
-
-def test_8_nothing_edited_changes_nothing(tmp_path):
-    world = World(tmp_path)
-    result = check(world)
-    assert (result.changed, result.consumers, result.minimal, result.gates_rerun) == ([], [], [], [])
-    assert result.seed == SeedRecord(commit=result.seed.commit, source=world.seed_source, scope=["A"])
-
-
-def test_9_only_a_gate_edit_reruns_the_gate_and_changes_no_scope(tmp_path):
-    world = World(tmp_path)
-    world.write("A", a_contract(gate="edited gate"))
-    result = check(world)
+def test_carried_9_only_a_gate_section_edited_reruns_the_gate_and_changes_nothing(tmp_path):
+    world = make_world(tmp_path)
+    edit_a(world, gate="Edited gate text.")
+    build = seeded_build(tmp_path, world, ["A"])
+    result = scope_check(build, ["A"])
     assert result.changed == [] and result.minimal == [] and result.gates_rerun == ["A"]
 
 
-def test_9_with_no_plan_source_every_stem_is_changed(tmp_path):
-    world = World(tmp_path, scope=("A", "B", "C", "D"), promote=False)
-    result = check(world, ["A", "B", "C", "D"])
+def test_carried_9_with_no_plan_source_every_stem_with_a_contract_is_changed(tmp_path):
+    world = make_world(tmp_path, promoted=False)
+    build = seeded_build(tmp_path, world, ["A", "B", "C", "D"])
+    result = scope_check(build, ["A", "B", "C", "D"])
     assert result.plan_source is None
-    assert result.changed == ["A", "B", "C", "D"] and result.minimal == ["A", "B", "C", "D"]
-    assert result.consumers == []
+    assert result.changed == ["A", "B", "C", "D"]
+    assert result.consumers == [] and result.minimal == ["A", "B", "C", "D"]
 
 
-# ---- 10, 15 -----------------------------------------------------------------------------------
+def test_carried_10_a_build_with_no_seed_commit_is_not_checked(tmp_path):
+    assert scope_check(init_repo(tmp_path / "plain"), ["A"]) is None
 
 
-def test_10_planned_stems_must_equal_the_seeded_scope(tmp_path):
-    world = World(tmp_path, scope=("A", "B"))
-    with pytest.raises(ValueError) as caught:
-        check(world, ["A"])
-    assert str(caught.value) == (
-        "the build was seeded for A, B (Seed-Scope) but plan names A: plan exactly the seeded directives"
+def test_carried_10_a_seed_commit_with_no_source_root_is_refused(tmp_path):
+    world = make_world(tmp_path)
+    build = seeded_build(tmp_path, world, ["A"], source_root=False)
+    with pytest.raises(RuntimeError) as err:
+        scope_check(build, ["A"])
+    assert str(err.value) == (
+        f"{build} has a seed commit but no .ai/source_root: its checkout is unknown"
     )
 
 
-def test_10_a_seeded_scope_below_the_minimal_one_names_the_union(tmp_path):
-    world = World(tmp_path)
-    world.write("A", a_contract(s42="edited surface"))
-    with pytest.raises(ValueError) as caught:
-        check(world)
-    assert str(caught.value) == (
-        f"the seeded scope A is smaller than the minimal scope A,B,D: changed since {world.p[:12]}: A; "
-        "consumers of a changed item: B, D; seed a new build with --scope A,B,D"
+def test_carried_10_planned_stems_that_differ_from_the_seed_scope_are_refused(tmp_path):
+    world = make_world(tmp_path)
+    build = seeded_build(tmp_path, world, ["A"])
+    with pytest.raises(ValueError) as err:
+        scope_check(build, ["B"])
+    assert str(err.value) == (
+        "the build was seeded for A (Seed-Scope) but plan names B: "
+        "plan exactly the seeded directives"
     )
 
 
-def test_10_the_first_promotion_names_itself_when_no_base_exists(tmp_path):
-    world = World(tmp_path, promote=False)
-    with pytest.raises(ValueError) as caught:
-        check(world)
-    assert str(caught.value) == (
-        "the seeded scope A is smaller than the minimal scope A,B,C,D: changed since the first promotion: "
-        "A, B, C, D; consumers of a changed item: none; seed a new build with --scope A,B,C,D"
+def test_carried_10_a_seeded_scope_smaller_than_the_minimal_one_is_refused(tmp_path):
+    world = make_world(tmp_path)
+    edit_a(world, body42="Edited body of 4.2.")
+    build = seeded_build(tmp_path, world, ["A"])
+    with pytest.raises(ValueError) as err:
+        scope_check(build, ["A"])
+    assert str(err.value) == (
+        f"the seeded scope A is smaller than the minimal scope A,B,D: changed since "
+        f"{world.p[:12]}: A; consumers of a changed item: B, D; seed a new build with "
+        f"--scope A,B,D"
     )
 
 
-def test_10_a_build_with_no_seed_commit_returns_none(tmp_path):
-    build = init_repo(tmp_path / "plain")
-    assert scope_check(build, ["A"]) is None
+def test_carried_10_with_no_plan_source_the_refusal_names_the_first_promotion(tmp_path):
+    world = make_world(tmp_path, promoted=False)
+    build = seeded_build(tmp_path, world, ["A"])
+    with pytest.raises(ValueError, match="changed since the first promotion: A, B, C, D; consumers of a changed item: none; seed a new build with --scope A,B,C,D"):
+        scope_check(build, ["A"])
 
 
-def test_10_a_seed_with_no_source_record_is_refused(tmp_path):
-    world = World(tmp_path)
-    (world.build / ".ai" / "source_root").unlink()
-    with pytest.raises(RuntimeError, match="has a seed commit but no .ai/source_root: its checkout is unknown"):
-        check(world)
-
-
-def test_15_planned_stems_beyond_the_seeded_scope_are_refused_too(tmp_path):
-    world = World(tmp_path, scope=("A", "B", "D"))
-    world.write("A", a_contract(s42="edited surface"))
-    assert check(world, ["A", "B", "D"]).minimal == ["A", "B", "D"]
-    with pytest.raises(ValueError) as caught:
-        check(world, ["A", "B", "C", "D"])
-    assert str(caught.value) == (
+def test_carried_15_planned_stems_that_exceed_the_seed_scope_are_refused(tmp_path):
+    world = make_world(tmp_path)
+    edit_a(world, body42="Edited body of 4.2.")
+    build = seeded_build(tmp_path, world, ["A", "B", "D"])
+    assert scope_check(build, ["A", "B", "D"]).minimal == ["A", "B", "D"]
+    assert scope_check(build, ["D", "A", "B"]) is not None
+    with pytest.raises(ValueError) as err:
+        scope_check(build, ["A", "B", "C", "D"])
+    assert str(err.value) == (
         "the build was seeded for A, B, D (Seed-Scope) but plan names A, B, C, D: "
         "plan exactly the seeded directives"
     )
 
 
-# ---- 18, 20, 22, 23 ---------------------------------------------------------------------------
+def test_carried_18_an_edited_golden_in_the_working_tree_changes_its_stem(tmp_path):
+    world = make_world(tmp_path)
+    build = seeded_build(tmp_path, world, ["A", "D"])
+    assert scope_check(build, ["A", "D"]).changed == []
+    write(world.repo, ".ai/_directives/A.golden.md", GOLDEN_A + "A new bullet line.\n")
+    result = scope_check(build, ["A", "D"])
+    assert result.changed == ["A"] and result.consumers == ["D"]  # D consumes an untagged name
+    assert status(world.repo) != ""  # uncommitted: read from the working tree
 
 
-def test_18_an_edit_to_only_the_golden_in_the_working_tree_counts(tmp_path):
-    world = World(tmp_path)
-    (world.dir / "A.golden.md").write_text(A_GOLDEN + "\n2. **M2 - B (Covers Contract §4.3).**\n")
-    assert git(world.src, "diff", "--stat", "--", ".ai/_directives/A.contract.md").stdout == ""
-    with pytest.raises(ValueError, match=r"changed since \w{12}: A;"):
-        check(world)
+def test_carried_13_scope_check_counts_a_carry_named_section_as_changing_its_stem(tmp_path):
+    golden = "**Global sections:** §4.1\n\n1. **M1 - X (Covers Contract §4.1).**\n   *Carry:* §9 1\n"
+    world = make_world(tmp_path, golden_a=golden)
+    build = seeded_build(tmp_path, world, ["A", "D"])
+    assert scope_check(build, ["A", "D"]).changed == []
+    edit_a(world, appendix="Edited appendix.")
+    assert scope_check(build, ["A", "D"]).changed == ["A"]
+    write(world.repo, ".ai/_directives/A.contract.md", contract_a().replace("Body of 4.3.", "Other."))
+    assert scope_check(build, ["A", "D"]).changed == []  # neither covered nor named
 
 
-def test_18_a_golden_missing_now_reads_as_empty(tmp_path):
-    world = World(tmp_path)
-    (world.dir / "A.golden.md").unlink()
-    with pytest.raises(ValueError, match=r"changed since \w{12}: A;"):
-        check(world)
+def test_carried_20_a_section_7_2_at_one_end_only_counts(tmp_path):
+    bare = make_world(tmp_path / "bare", promoted=False)
+    build = seeded_build(tmp_path / "bare", bare, ["A", "B", "C", "D"])
+    assert scope_check(build, ["A", "B", "C", "D"]).gates_rerun == ["A", "B", "C", "D"]
+
+    world = make_world(tmp_path / "since")
+    edit_a(world, gate_heading=False)
+    build = seeded_build(tmp_path / "since", world, ["A"])
+    assert scope_check(build, ["A"]).gates_rerun == ["A"]
 
 
-def test_20_a_gate_section_present_at_one_end_only_counts(tmp_path):
-    world = World(tmp_path / "again", scope=("A", "B", "C", "D"), promote=False)
-    assert check(world, ["A", "B", "C", "D"]).gates_rerun == ["A", "B", "C", "D"]
-    world = World(tmp_path / "third", scope=("A",))
-    world.write("A", a_contract(gate_heading=False))
-    assert check(world).gates_rerun == ["A"]
+def test_carried_23_scope_check_writes_nothing_into_the_checkout(tmp_path):
+    world = make_world(tmp_path)
+    build = seeded_build(tmp_path, world, ["A"])
+    edit_a(world, gate="Edited gate text.")
+    git(world.repo, "add", "-A")
+    git(world.repo, "commit", "-m", "edit A's gate")
+    before = status(world.repo)
+    scope_check(build, ["A"])
+    assert status(world.repo) == before == ""
+    assert not (world.repo / ".ai" / "SCOPE.json").exists()
 
 
-def test_22_the_base_is_the_newest_plan_source_reachable_from_the_seed_source(tmp_path):
-    world = World(tmp_path)
-    assert plan_base(world.src, world.seed_source) == world.p
-    forty_f = "f" * 40
-    commit_file(world.src, "later.txt", "x\n", f"later promotion\n\nPlan-Source: {forty_f}")
-    assert plan_base(world.src, head(world.src)) == forty_f
-    assert plan_base(world.src, world.seed_source) == world.p
-    assert plan_base(world.src, world.p) is None
+def test_carried_25_a_contract_new_since_the_promotion_is_changed(tmp_path):
+    world = make_world(tmp_path)
+    write(world.repo, ".ai/_directives/E.contract.md", contract_other("E"))
+    write(world.repo, ".ai/_directives/E.golden.md", GOLDEN_OWN)
+    build = seeded_build(tmp_path, world, ["E"])
+    result = scope_check(build, ["E"])
+    assert result.changed == ["E"] and result.minimal == ["E"] and result.consumers == []
 
 
-def test_22_a_checkout_with_no_promotion_commit_has_no_base(tmp_path):
-    src = init_repo(tmp_path / "plain")
-    assert plan_base(src, head(src)) is None
+# --- 22: plan_base ----------------------------------------------------------------------------
 
 
-def test_23_the_check_writes_nothing_into_the_source_checkout(tmp_path):
-    world = World(tmp_path)
-    world.write("A", a_contract(gate="edited gate"))
-    world.commit("edit gate")
-    before = snapshot(world.src)
-    result = check(world)
-    assert result.gates_rerun == ["A"]
-    assert snapshot(world.src) == before and status(world.src) == ""
-    assert not (world.src / ".ai" / "SCOPE.json").exists()
-    write_scope(world.build, result)
-    assert not (world.src / ".ai" / "SCOPE.json").exists()
+def test_carried_22_plan_base_is_the_newest_plan_source_reachable_from_the_seed_source(tmp_path):
+    world = make_world(tmp_path)
+    repo = world.repo
+    assert plan_base(repo, world.seed_source) == world.p
+    newer = promote(repo, "f" * 40)
+    assert plan_base(repo, newer) == "f" * 40
+    assert plan_base(repo, world.seed_source) == world.p
+    assert plan_base(repo, world.p) is None
 
 
-# ---- write_scope ------------------------------------------------------------------------------
+def test_carried_22_a_checkout_with_no_promotion_has_no_base(tmp_path):
+    repo = init_repo(tmp_path / "plain")
+    assert plan_base(repo, head(repo)) is None
 
 
-def test_write_scope_has_seven_keys_in_order_and_sorted_lists(tmp_path):
-    seed = SeedRecord(commit="c" * 40, source="s" * 40, scope=["B", "A"])
+# --- write_scope ------------------------------------------------------------------------------
+
+
+def test_write_scope_writes_the_seven_keys_in_order_every_list_sorted(tmp_path):
     result = ScopeResult(
-        seed=seed, plan_source=None, changed=["B", "A"], consumers=["D", "C"],
-        minimal=["D", "B", "A", "C"], gates_rerun=["B", "A"],
+        seed=SeedRecord(commit="c" * 40, source="s" * 40, scope=["B", "A"]),
+        plan_source=None,
+        changed=["B", "A"],
+        consumers=["D", "C"],
+        minimal=["D", "B", "A", "C"],
+        gates_rerun=["B", "A"],
     )
     path = write_scope(tmp_path, result)
     assert path == tmp_path / ".ai" / "SCOPE.json"
-    data = json.loads(path.read_text())
+    text = path.read_text()
+    assert text.endswith("}\n")
+    data = json.loads(text)
     assert list(data) == [
         "seed_source", "plan_source", "seed_scope", "changed", "consumers", "minimal", "gates_rerun",
     ]
-    assert data["plan_source"] is None and data["seed_scope"] == ["A", "B"]
-    assert data["minimal"] == ["A", "B", "C", "D"] and data["gates_rerun"] == ["A", "B"]
-    assert path.read_text() == json.dumps(data, indent=2) + "\n"
+    assert data == {
+        "seed_source": "s" * 40,
+        "plan_source": None,
+        "seed_scope": ["A", "B"],
+        "changed": ["A", "B"],
+        "consumers": ["C", "D"],
+        "minimal": ["A", "B", "C", "D"],
+        "gates_rerun": ["A", "B"],
+    }
+    assert text == json.dumps(data, indent=2) + "\n"
 
 
-# ---- 11, 19: cmd_plan -------------------------------------------------------------------------
+# --- 11, 16, 19: cmd_plan ---------------------------------------------------------------------
 
 
-class PlanBoundary:
-    def __init__(self):
-        self.scripts = []
+def plan_setup(tmp_path, monkeypatch, *, commit_directive=True):
+    root = init_repo(tmp_path / "root", commit=False)
+    (root / ".gitignore").write_text("data/\n")
+    git(root, "add", ".gitignore")
+    git(root, "commit", "-m", "root base")
+    if commit_directive:
+        commit_file(root, ".ai/_directives/d.md", "d\n")
+    else:
+        write(root, ".ai/_directives/d.md", "d\n")
+    target = init_repo(root / "data" / "b1")
+    planner_runs = []
 
-
-@pytest.fixture
-def plan_boundary(monkeypatch, tmp_path):
-    spy = PlanBoundary()
-
-    def preflight_flag(root, key):
+    def preflight_flag(root_, key):
         return "--build"
 
-    async def run_script(root, key, args, on_line):
-        spy.scripts.append(key)
-        if key == "plan":  # a real planner writes milestones: each plan: commit has something to record
-            (root / "data" / args[-1] / f"planned-{len(spy.scripts)}.txt").write_text("x")
+    async def run_script(root_, key, args, on_line):
+        if key == "plan":
+            planner_runs.append(args)
+            (Path(root_) / "data" / "b1" / "planned.txt").write_text("planned\n")
         return 0
 
-    monkeypatch.setattr("delta_console.workflows.preflight_flag", preflight_flag)
-    monkeypatch.setattr("delta_console.workflows.run_script", run_script)
-    monkeypatch.chdir(tmp_path)
-    return spy
+    monkeypatch.setattr(workflows, "preflight_flag", preflight_flag)
+    monkeypatch.setattr(workflows, "run_script", run_script)
+    return root, target, planner_runs
 
 
-def result_for(**over):
-    values = dict(
-        seed=SeedRecord(commit="c" * 40, source="1234567890abcdef" + "0" * 24, scope=["B", "A"]),
-        plan_source="abcdef0123456789" + "0" * 24,
-        changed=["A"], consumers=["B"], minimal=["B", "A"], gates_rerun=[],
-    )
-    values.update(over)
-    return ScopeResult(**values)
-
-
-def plan_root(tmp_path):
-    root = (tmp_path / "fw").resolve()
-    init_repo(root / "data" / "b1")
-    return root
+def run_plan(root, **kwargs):
+    return asyncio.run(workflows.cmd_plan([".ai/_directives/d.md"], "b1", root, **kwargs))
 
 
 def delta_branches(path):
-    return git(path, "for-each-ref", "--format=%(refname:short)", "refs/heads/delta/").stdout.split()
+    return git(path, "branch", "--list", "delta/*", "--format=%(refname:short)").stdout.split()
 
 
-async def test_11_a_refusal_leaves_the_build_on_main_with_no_branch_and_no_planner(plan_boundary, tmp_path):
-    root = plan_root(tmp_path)
-    target = root / "data" / "b1"
+def scope_result(**kwargs):
+    fields = dict(
+        seed=SeedRecord(commit="c" * 40, source="a" * 40, scope=["A", "B"]),
+        plan_source="p" * 40,
+        changed=["A"],
+        consumers=["B"],
+        minimal=["A", "B"],
+        gates_rerun=[],
+    )
+    fields.update(kwargs)
+    return ScopeResult(**fields)
 
-    def refusing(project_dir, planned):
-        raise ValueError("scope refused")
 
-    before = snapshot(target)
-    with pytest.raises(ValueError, match="scope refused"):
-        await cmd_plan(["d.md"], "b1", root, scope=refusing)
-    assert snapshot(target) == before and delta_branches(target) == []
-    assert plan_boundary.scripts == []
+def test_carried_11_a_refusal_leaves_the_build_on_main_with_no_branch_and_no_planner(
+    tmp_path, monkeypatch
+):
+    root, target, planner_runs = plan_setup(tmp_path, monkeypatch)
+
+    def refusing(build_dir, planned):
+        raise ValueError("the seeded scope A is smaller")
+
+    with pytest.raises(ValueError, match="smaller"):
+        run_plan(root, scope=refusing)
+    assert branch_of(target) == "main" and status(target) == ""
+    assert delta_branches(target) == []
+    assert planner_runs == []
 
 
-async def test_11_a_result_prints_the_scope_line_and_commits_scope_json(plan_boundary, tmp_path, capsys):
-    root = plan_root(tmp_path)
-    target = root / "data" / "b1"
-    calls = []
+def test_carried_11_a_result_prints_its_line_and_the_first_plan_commit_holds_scope_json(
+    tmp_path, monkeypatch, capsys
+):
+    root, target, planner_runs = plan_setup(tmp_path, monkeypatch)
+    seen = []
 
-    def scope(project_dir, planned):
-        calls.append((project_dir, planned))
-        return result_for()
+    def scope(build_dir, planned):
+        seen.append((build_dir, planned))
+        return scope_result(changed=["B", "A"], consumers=["D", "C"], minimal=["D", "C", "B", "A"])
 
-    assert await cmd_plan(["x/d.md", "e.md"], "b1", root, scope=scope) == 0
-    assert calls == [(target, ["d", "e"])]
-    lines = capsys.readouterr().out.splitlines()
+    assert run_plan(root, scope=scope) == 0
+    assert seen == [(root / "data" / "b1", ["d"])]
+    out = capsys.readouterr().out.splitlines()
     assert (
-        "[deltactl plan] scope: seeded for B,A at 1234567890ab; base abcdef012345; changed: A; "
-        "consumers: B; minimal: B, A"
-    ) in lines
-    assert not any("gates to run again" in line for line in lines)
-    assert plan_boundary.scripts == ["plan", "plan"]
-    first = git(target, "log", "--reverse", "--format=%H %s", "--grep=^plan: ").stdout.splitlines()[0]
-    assert first.endswith("plan: d")
-    files = git(target, "show", "--name-only", "--format=", first.split()[0]).stdout.split()
-    assert ".ai/SCOPE.json" in files
-    shown = git(target, "show", f"{first.split()[0]}:.ai/SCOPE.json").stdout
+        "[deltactl plan] scope: seeded for A, B at aaaaaaaaaaaa; base pppppppppppp; "
+        "changed: B, A; consumers: D, C; minimal: D, C, B, A"
+    ) in out
+    assert not any("gates to run again" in line for line in out)
+    assert len(planner_runs) == 1
+    assert branch_of(target) == delta_branches(target)[0]
+    assert git(target, "log", "-1", "--format=%s").stdout.strip() == "plan: d"
+    shown = git(target, "show", "HEAD:.ai/SCOPE.json").stdout
     data = json.loads(shown)
     assert list(data) == [
         "seed_source", "plan_source", "seed_scope", "changed", "consumers", "minimal", "gates_rerun",
     ]
-    assert data["seed_scope"] == ["A", "B"] and data["minimal"] == ["A", "B"]
+    assert data["changed"] == ["A", "B"] and data["minimal"] == ["A", "B", "C", "D"]
+    assert status(target) == ""
 
 
-async def test_11_the_gates_line_prints_only_when_gates_rerun_is_not_empty(plan_boundary, tmp_path, capsys):
-    root = plan_root(tmp_path)
-    result = result_for(plan_source=None, changed=[], consumers=[], minimal=[], gates_rerun=["A", "C"])
-    assert await cmd_plan(["d.md"], "b1", root, scope=lambda project_dir, planned: result) == 0
-    lines = capsys.readouterr().out.splitlines()
+def test_carried_11_the_gates_line_prints_only_when_gates_are_to_rerun(tmp_path, monkeypatch, capsys):
+    root, target, _ = plan_setup(tmp_path, monkeypatch)
+    result = scope_result(plan_source=None, changed=[], consumers=[], minimal=[], gates_rerun=["A", "C"])
+    assert run_plan(root, scope=lambda b, p: result) == 0
+    out = capsys.readouterr().out.splitlines()
     assert (
-        "[deltactl plan] scope: seeded for B,A at 1234567890ab; base none; changed: none; "
-        "consumers: none; minimal: none"
-    ) in lines
-    assert "[deltactl plan] gates to run again (§7.2 changed): A, C" in lines
-    assert lines.index("[deltactl plan] gates to run again (§7.2 changed): A, C") == lines.index(
-        next(line for line in lines if line.startswith("[deltactl plan] scope:"))
-    ) + 1
+        "[deltactl plan] scope: seeded for A, B at aaaaaaaaaaaa; base none; "
+        "changed: none; consumers: none; minimal: none"
+    ) in out
+    assert "[deltactl plan] gates to run again (§7.2 changed): A, C" in out
 
 
-async def test_11_a_build_with_no_seed_writes_no_scope_json(plan_boundary, tmp_path):
-    root = plan_root(tmp_path)
-    target = root / "data" / "b1"
-    assert await cmd_plan(["d.md"], "b1", root, scope=lambda project_dir, planned: None) == 0
-    assert not (target / ".ai" / "SCOPE.json").exists()
+def test_carried_11_no_result_prints_nothing_and_writes_no_scope_json(tmp_path, monkeypatch, capsys):
+    root, target, _ = plan_setup(tmp_path, monkeypatch)
+    assert run_plan(root, scope=lambda b, p: None) == 0
+    assert "scope:" not in capsys.readouterr().out
+    assert git(target, "ls-tree", "-r", "--name-only", "HEAD").stdout.find("SCOPE.json") == -1
 
 
-async def test_19_the_source_commit_refusal_comes_before_the_scope_check(plan_boundary, tmp_path):
-    root = (tmp_path / "fw").resolve()
-    target = init_repo(root / "data" / "b1")
-    sat = init_repo((tmp_path / "sat").resolve())
-    commit_file(sat, "held.md", "x\n")
-    commit_file(sat, "held.contract.md", "x\n")
-    commit_file(sat, "held.golden.md", "x\n")
-    commit_file(target, ".ai/source_root", f"{sat}\n")
+def test_carried_19_the_uncommitted_directive_check_comes_before_the_scope_check(
+    tmp_path, monkeypatch
+):
+    root, target, planner_runs = plan_setup(tmp_path, monkeypatch, commit_directive=False)
     called = []
 
-    def scope(project_dir, planned):
+    def scope(build_dir, planned):
         called.append(planned)
-        raise ValueError("scope would refuse")
+        raise ValueError("would refuse")
 
-    before = snapshot(target)
-    with pytest.raises(RuntimeError, match=r"HEAD holds no .*gone\.md.*commit it before planning"):
-        await cmd_plan([str(sat / "held.md"), str(sat / "gone.md")], "b1", root, scope=scope)
-    assert called == [] and snapshot(target) == before
-    assert delta_branches(target) == [] and plan_boundary.scripts == []
-
-
-# ---- 12, 16, 17: cmd_gate_run -----------------------------------------------------------------
-
-FIXED = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    with pytest.raises(RuntimeError, match=r"\?\? .*d\.md.*commit it before planning"):
+        run_plan(root, scope=scope)
+    assert called == []
+    assert branch_of(target) == "main" and delta_branches(target) == []
+    assert planner_runs == []
 
 
-def nothing_checked(build_dir, framework_root):
-    return SimpleNamespace(source="S", directives=[], owned=0, violations=[])
+def test_carried_16_cmd_plan_defaults_to_the_real_scope_check():
+    assert inspect.signature(workflows.cmd_plan).parameters["scope"].default is real_scope_check
 
 
-@pytest.fixture
-def fw(tmp_path):
-    root = (tmp_path / "fw").resolve()
-    scripts = root / "data" / "b1" / "scripts"
-    scripts.mkdir(parents=True)
-    (scripts / "verify_sd01_a.py").write_text("open('ran', 'w').write('x')\nprint('script output')\n")
-    return root
-
-
-def run_gate(fw, **kwargs):
-    out = io.StringIO()
-    kwargs.setdefault("layout", nothing_checked)
-    code = cmd_gate_run(
-        fw, "b1", None, out=out, python=sys.executable, running=lambda: [], clock=lambda: FIXED, **kwargs
+def test_carried_16_a_plan_that_passes_no_scope_runs_the_real_check(tmp_path, monkeypatch):
+    root, target, planner_runs = plan_setup(tmp_path, monkeypatch)
+    # A seed commit with no .ai/source_root: only the real check refuses it.
+    git(
+        target, "commit", "--allow-empty", "-m", "seed: carry 0 file(s) for A",
+        "-m", f"Seed-Source: {'a' * 40}\nSeed-Scope: A",
     )
+    with pytest.raises(RuntimeError, match="has a seed commit but no .ai/source_root"):
+        run_plan(root)
+    assert planner_runs == [] and delta_branches(target) == []
+
+
+# --- 12, 16, 17: cmd_gate_run -----------------------------------------------------------------
+
+
+def gate_build(tmp_path):
+    root = tmp_path / "root"
+    build = root / "data" / "b1"
+    (build / "scripts").mkdir(parents=True)
+    (build / "data" / "subject").mkdir(parents=True)
+    (build / "scripts" / "verify_sd01_a.py").write_text("print('SCRIPT RAN')\n")
+    return root, build
+
+
+def no_layout(build_dir, framework_root):
+    return LayoutResult("S", [], 0, [])
+
+
+def run_gate(root, **kwargs):
+    out = io.StringIO()
+    kwargs.setdefault("layout", no_layout)
+    code = gate.cmd_gate_run(root, "b1", out=out, running=lambda: [], **kwargs)
     return code, out.getvalue()
 
 
-def test_12_a_change_fails_before_any_script_archive_or_index_row(fw):
-    build = fw / "data" / "b1"
-    (build / "data" / "subj").mkdir(parents=True)
-    (build / "data" / "subj" / "keep.txt").write_text("k")
-    code, text = run_gate(fw, carried=lambda build_dir: (3, ["delta_console/a.py"]))
+def test_carried_12_a_changed_carried_path_fails_the_gate_before_any_script(tmp_path):
+    root, build = gate_build(tmp_path)
+    seen = []
+
+    def carried(build_dir):
+        seen.append(build_dir)
+        return 3, ["tests/test_a.py"]
+
+    code, text = run_gate(root, carried=carried)
     assert code == 1
-    assert "[deltactl gate] carried: delta_console/a.py\n" in text
-    assert text.endswith("[deltactl gate] FAILED carried check: 1 path(s) changed; no gate script run\n")
-    assert "gate run summary" not in text and "script output" not in text
-    assert not (build / "ran").exists() and (build / "data" / "subj" / "keep.txt").exists()
+    assert "[deltactl gate] carried: tests/test_a.py\n" in text
+    assert text.endswith(
+        "[deltactl gate] FAILED carried check: 1 path(s) changed; no gate script run\n"
+    )
+    assert "SCRIPT RAN" not in text
+    assert seen == [build]
+    assert (build / "data" / "subject").is_dir()
     assert not (build / "data" / ".gate-archive").exists()
-    assert not (build / ".ai/reports/gate_runs/RUNS.md").exists()
-    assert not (build / ".ai/reports/gate_runs/RUNNING").exists()
+    assert not (build / ".ai" / "reports" / "gate_runs").exists()  # no RUNS.md, no stale lock
 
 
-def test_12_every_change_has_its_own_line_and_the_count(fw):
-    code, text = run_gate(fw, carried=lambda build_dir: (4, ["a (missing)", "b"]))
+def test_carried_12_each_change_prints_a_line_then_the_count(tmp_path):
+    root, _ = gate_build(tmp_path)
+    code, text = run_gate(root, carried=lambda b: (4, ["a.py", "b.py (missing)"]))
     assert code == 1
-    assert text.splitlines()[-3:] == [
-        "[deltactl gate] carried: a (missing)",
-        "[deltactl gate] carried: b",
-        "[deltactl gate] FAILED carried check: 2 path(s) changed; no gate script run",
-    ]
+    assert text.index("carried: a.py\n") < text.index("carried: b.py (missing)\n")
+    assert "FAILED carried check: 2 path(s) changed; no gate script run" in text
 
 
-def test_12_an_unchanged_seeded_build_prints_the_count_and_runs_the_scripts(fw):
-    code, text = run_gate(fw, carried=lambda build_dir: (2, []))
-    assert code == 0 and (fw / "data" / "b1" / "ran").exists()
-    line = "[deltactl gate] carried: 2 carried path(s) unchanged since the seed"
-    assert line in text and text.index(line) < text.index("script output")
+def test_carried_12_an_unchanged_seed_prints_its_line_and_the_scripts_run(tmp_path):
+    root, build = gate_build(tmp_path)
+    code, text = run_gate(root, carried=lambda b: (2, []))
+    line = "[deltactl gate] carried: 2 carried path(s) unchanged since the seed\n"
+    assert code == 0 and text.index(line) < text.index("SCRIPT RAN")
+    assert (build / ".ai" / "reports" / "gate_runs" / "RUNS.md").is_file()
 
 
-def test_12_a_build_with_no_listing_prints_nothing_checked_and_runs_the_scripts(fw):
-    code, text = run_gate(fw, carried=lambda build_dir: (0, []))
-    line = "[deltactl gate] carried: not a seeded build; nothing checked"
-    assert code == 0 and line in text and text.index(line) < text.index("script output")
-    assert (fw / "data" / "b1" / "ran").exists()
+def test_carried_12_a_build_with_no_seed_prints_nothing_checked_and_the_scripts_run(tmp_path):
+    root, _ = gate_build(tmp_path)
+    code, text = run_gate(root, carried=lambda b: (0, []))
+    line = "[deltactl gate] carried: not a seeded build; nothing checked\n"
+    assert code == 0 and text.index(line) < text.index("SCRIPT RAN")
 
 
-def test_12_the_carried_check_comes_after_the_layout_check(fw):
-    calls = []
+def test_carried_12_the_carried_check_comes_after_the_layout_check(tmp_path):
+    root, _ = gate_build(tmp_path)
+    called = []
+    code, text = run_gate(
+        root,
+        layout=lambda b, f: LayoutResult("S", ["A"], 1, ["x.py: stray"]),
+        carried=lambda b: called.append(b) or (1, ["y.py"]),
+    )
+    assert code == 1 and called == []
+    assert "FAILED layout check" in text and "carried" not in text
 
-    def layout(build_dir, framework_root):
-        calls.append("layout")
-        return SimpleNamespace(source="S", directives=["A"], owned=1, violations=["v"])
 
-    code, text = run_gate(fw, layout=layout, carried=lambda build_dir: calls.append("carried") or (0, []))
-    assert code == 1 and calls == ["layout"] and "carried" not in text
+def test_carried_16_the_check_hooks_default_to_the_real_checks():
+    defaults = gate.cmd_gate_run.__kwdefaults__
+    assert defaults["layout"] is gate.check_layout
+    assert defaults["carried"] is check_carried
 
 
-def test_12_the_real_check_fails_a_build_whose_carried_file_changed(fw, tmp_path):
-    build = fw / "data" / "b1"
+def test_carried_16_a_gate_run_that_passes_neither_hook_runs_both_checks(tmp_path):
+    root, build = gate_build(tmp_path)
     init_repo(build)
-    (build / "carried.txt").write_text("original\n")
-    blob = git(build, "hash-object", "carried.txt").stdout.strip()
     (build / ".ai").mkdir()
-    (build / ".ai" / "carried").write_text(f"{blob}  carried.txt\n")
-    assert check_carried(build) == (1, [])
-    code, text = run_gate(fw)
-    assert code == 0 and "carried: 1 carried path(s) unchanged since the seed" in text
-    (build / "carried.txt").write_text("changed\n")
-    (build / "ran").unlink()
-    code, text = run_gate(fw)
-    assert code == 1 and "[deltactl gate] carried: carried.txt\n" in text and not (build / "ran").exists()
+    (build / ".ai" / "carried").write_text(f"{'0' * 40}  tests/gone.py\n")
+    out = io.StringIO()
+    code = gate.cmd_gate_run(root, "b1", out=out, running=lambda: [])
+    assert code == 1
+    assert "[deltactl gate] carried: tests/gone.py (missing)\n" in out.getvalue()
+    assert "SCRIPT RAN" not in out.getvalue()
 
 
-def test_16_each_hook_defaults_to_its_real_check():
-    from delta_console.layout import check_layout
-    from delta_console.scope import scope_check as real_scope
-
-    gate_params = inspect.signature(cmd_gate_run).parameters
-    assert gate_params["carried"].default is check_carried
-    assert gate_params["layout"].default is check_layout
-    assert inspect.signature(cmd_plan).parameters["scope"].default is real_scope
-
-
-def test_17_the_run_lock_comes_before_both_checks(fw):
-    lock = fw / "data" / "b1" / ".ai/reports/gate_runs/RUNNING"
+def test_carried_17_the_run_lock_comes_before_both_checks(tmp_path):
+    root, build = gate_build(tmp_path)
+    lock = build / ".ai" / "reports" / "gate_runs" / "RUNNING"
     lock.parent.mkdir(parents=True)
     lock.write_text("4242\n")
-    calls = []
-
-    def layout(build_dir, framework_root):
-        calls.append("layout")
-        return SimpleNamespace(source="S", directives=["A"], owned=1, violations=["v"])
-
+    called = []
     out = io.StringIO()
     with pytest.raises(RuntimeError, match="4242"):
-        cmd_gate_run(
-            fw, "b1", out=out, python=sys.executable, running=lambda: [], clock=lambda: FIXED,
-            alive=lambda pid: True, layout=layout, carried=lambda build_dir: calls.append("carried") or (1, ["x"]),
+        gate.cmd_gate_run(
+            root,
+            "b1",
+            out=out,
+            running=lambda: [],
+            alive=lambda pid: True,
+            layout=lambda b, f: called.append("layout") or LayoutResult("S", ["A"], 1, ["x: stray"]),
+            carried=lambda b: called.append("carried") or (1, ["y.py"]),
         )
-    assert calls == [] and "layout" not in out.getvalue() and "carried" not in out.getvalue()
+    assert called == []
+    assert "layout" not in out.getvalue() and "carried" not in out.getvalue()
     assert lock.read_text() == "4242\n"

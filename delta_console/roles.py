@@ -1,14 +1,18 @@
-"""The role sessions: which persona a role runs, where, in what environment, with what prompt.
+"""Role sessions: `deltactl session <role>` — every Claude role invoked the same way (framework
+amendment #249).
 
-deltactl session <role> — every Claude role invoked the same way (framework amendment #249).
-
-Everything here reads: the handler in `delta_console.commands.cycle` starts the session.
+This module owns the role constants, persona resolution, the session's working directory and
+environment, the stage prompt a session starts on, and the refusal ladder that runs before any
+interactive Claude session is spawned. `commands/cycle.py` only registers the command and runs
+`claude`; `cli.py` and `session.py` hold none of it.
 """
 
 import difflib
 import os
 import re
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from delta_console.build_records import planned_stems, satellite_root
 from delta_console.cli import did_you_mean_build
@@ -17,7 +21,6 @@ from delta_console.cycle import (
     INTEGRATION,
     PROJECT_ARCHITECT,
     REVIEWER,
-    Cycle,
     build_cycle,
     missing_review_givens,
     missing_satellite_givens,
@@ -33,194 +36,221 @@ SESSION_PERSONAS: dict[str, str] = {
     "integration": "INTEGRATION_ENGINEER.md",
     "coding": "CLAUDE_CODING_AGENT.md",
 }
-PROJECT_PERSONA = "PROJECT_ARCHITECT.md"
-TARGET_ROLES = frozenset({"integration"})
-PARENT_ROLES = frozenset({"architect", "reviewer"})
+PROJECT_PERSONA: str = "PROJECT_ARCHITECT.md"
+TARGET_ROLES: frozenset[str] = frozenset({"integration"})
+PARENT_ROLES: frozenset[str] = frozenset({"architect", "reviewer"})
 OPEN_ROLE_FORM = re.compile(r"[a-z][a-z0-9_]*")
 
-_PERSONA_DIR = Path("blueprints") / "personas"
-_MODE1_PREFIX = "AR_MODE1_PREREVIEW"
-_MODE2_PREFIX = "AR_MODE2_BUILDREVIEW"
+_PERSONAS_DIR = Path("blueprints") / "personas"
+_PROJECT_PREFIX = "PROJECT_"
+_OWNER_BY_ROLE = {"architect": ARCHITECT, "integration": INTEGRATION}
 
 
-# ---- roles ---------------------------------------------------------------------------------------
+# ---------------------------------------------------------------------------------------------
+# Open roles and the near-built-in hint
+# ---------------------------------------------------------------------------------------------
 
 
 def is_open_role(role: str) -> bool:
     return role not in SESSION_PERSONAS
 
 
+def _near_builtin(role: str) -> str:
+    """` Did you mean the built-in role '<m>'?` for a name near one; a built-in never hints itself."""
+    candidates = [name for name in sorted(SESSION_PERSONAS) if name != role]
+    matches = difflib.get_close_matches(role, candidates, n=1, cutoff=0.8)
+    return f" Did you mean the built-in role {matches[0]!r}?" if matches else ""
+
+
 def project_persona(role: str) -> str:
-    return f"PROJECT_{role.upper()}.md"
+    return f"{_PROJECT_PREFIX}{role.upper()}.md"
 
 
 def offered_roles(checkout: Path) -> list[str]:
-    """The roles a checkout's `PROJECT_<ROLE>.md` files name."""
+    """The roles a checkout's `blueprints/personas/PROJECT_*.md` files offer, sorted."""
+    personas = Path(checkout) / _PERSONAS_DIR
+    if not personas.is_dir():
+        return []
     roles = []
-    for path in (Path(checkout) / _PERSONA_DIR).glob("PROJECT_*.md"):
-        role = path.stem.removeprefix("PROJECT_").lower()
-        if OPEN_ROLE_FORM.fullmatch(role) and project_persona(role) == path.name:
-            roles.append(role)
+    for path in personas.glob(f"{_PROJECT_PREFIX}*.md"):
+        if not path.is_file():
+            continue
+        name = path.name[len(_PROJECT_PREFIX) : -len(".md")].lower()
+        if OPEN_ROLE_FORM.fullmatch(name) and project_persona(name) == path.name:
+            roles.append(name)
     return sorted(roles)
 
 
-def _near_builtin(role: str) -> str:
-    if not is_open_role(role):
-        return ""
-    matches = difflib.get_close_matches(role, sorted(SESSION_PERSONAS), n=1, cutoff=0.8)
-    return f" Did you mean the built-in role '{matches[0]}'?" if matches else ""
+def persona_path(
+    framework_root: Path,
+    role: str,
+    satellite: Path | None = None,
+    build: str | None = None,
+) -> Path:
+    """The one place a persona path is built."""
+    framework_root = Path(framework_root)
+    if role == "coding" and build is not None:
+        path = framework_root / "data" / build / _PERSONAS_DIR / SESSION_PERSONAS["coding"]
+        if not path.exists():
+            raise FileNotFoundError(
+                f"the build's coding persona {path} does not exist: the coding agent of {build} "
+                "runs the persona its build holds"
+            )
+        return path
+    if satellite is not None:
+        path = Path(satellite) / _PERSONAS_DIR / project_persona(role)
+        if not path.exists():
+            offered = ", ".join(offered_roles(satellite)) or "none"
+            raise FileNotFoundError(
+                f"the satellite's persona {path} does not exist. "
+                f"Roles this checkout offers: {offered}.{_near_builtin(role)}"
+            )
+        return path
+    if role not in SESSION_PERSONAS:
+        raise ValueError(
+            f"{role!r} is not a built-in role ({', '.join(sorted(SESSION_PERSONAS))}); "
+            f"a checkout's own role needs --project <checkout>.{_near_builtin(role)}"
+        )
+    return framework_root / _PERSONAS_DIR / SESSION_PERSONAS[role]
 
 
-def _require_role_form(role: str) -> None:
+def available_roles(framework_root: Path) -> list[str]:
+    return sorted(
+        role
+        for role in SESSION_PERSONAS
+        if persona_path(framework_root, role).exists()
+    )
+
+
+# ---------------------------------------------------------------------------------------------
+# The refusal ladder: the role's name, --project, the checkout
+# ---------------------------------------------------------------------------------------------
+
+
+def _check_role_form(role: str) -> None:
     if not OPEN_ROLE_FORM.fullmatch(role):
         raise ValueError(
-            f"{role!r} is not a role name: a role is [a-z][a-z0-9_]* (lower case, a letter first)."
-            f"{_near_builtin(role)}"
+            f"{role!r} is not a role name: a role is [a-z][a-z0-9_]* "
+            f"(lower case, a letter first).{_near_builtin(role)}"
         )
 
 
+def refuse_project(role: str, project: str | None) -> None:
+    if project is not None and role in SESSION_PERSONAS and role != "architect":
+        raise ValueError(f"the {role!r} role takes no --project")
+
+
 def _open_role_checkout(role: str, *, build: str | None, project: str | None) -> Path:
-    """The checkout an open role runs in; each refusal comes before any persona path is built."""
-    _require_role_form(role)
+    _check_role_form(role)
     if build is not None:
         raise ValueError(
-            f"the role {role!r} is a checkout's own role: it takes --project <checkout>, never --build"
+            f"the role {role!r} is a checkout's own role: it takes --project <checkout>, "
+            "never --build"
         )
     if project is None:
         raise ValueError(
             f"{role!r} is not a built-in role ({', '.join(sorted(SESSION_PERSONAS))}); "
             f"a checkout's own role needs --project <checkout>.{_near_builtin(role)}"
         )
-    checkout = Path(project).expanduser().resolve()
-    if not checkout.is_dir():
-        raise FileNotFoundError(f"no checkout at {checkout} for the role {role!r}.{_near_builtin(role)}")
-    return checkout
-
-
-# ---- personas ------------------------------------------------------------------------------------
-
-
-def persona_path(
-    framework_root: Path, role: str, satellite: Path | None = None, build: str | None = None
-) -> Path:
-    if satellite is not None:
-        return Path(satellite) / _PERSONA_DIR / project_persona(role)
-    if role == "coding" and build is not None:
-        return Path(framework_root) / "data" / build / _PERSONA_DIR / SESSION_PERSONAS[role]
-    return Path(framework_root) / _PERSONA_DIR / SESSION_PERSONAS[role]
-
-
-def available_roles(framework_root: Path) -> list[str]:
-    return sorted(role for role in SESSION_PERSONAS if persona_path(framework_root, role).is_file())
-
-
-# ---- where a session runs ------------------------------------------------------------------------
-
-
-def refuse_project(role: str, project: str | None) -> None:
-    if project is not None and role in (SESSION_PERSONAS.keys() - {"architect"}):
-        raise ValueError(f"the {role!r} role takes no --project")
+    resolved = Path(project).expanduser().resolve()
+    if not resolved.is_dir():
+        raise FileNotFoundError(
+            f"no checkout at {resolved} for the role {role!r}.{_near_builtin(role)}"
+        )
+    return resolved
 
 
 def session_satellite(
-    framework_root: Path, role: str, *, build: str | None = None, project: str | None = None
+    framework_root: Path,
+    role: str,
+    *,
+    build: str | None = None,
+    project: str | None = None,
 ) -> Path | None:
-    """The checkout whose `PROJECT_<ROLE>.md` the session runs, or None for the framework's own."""
-    if is_open_role(role):
-        _require_role_form(role)
+    """The checkout a session runs for: the architect's satellite or an open role's checkout."""
+    framework_root = Path(framework_root)
+    open_role = is_open_role(role)
+    if open_role:
+        _check_role_form(role)
     if project is not None:
         hint = did_you_mean_build(framework_root, project)
         if hint:
             raise ValueError(
-                f"--project takes a checkout's path, and {project!r} is no directory here"
-                f"{hint}{_near_builtin(role)}"
+                f"--project {project!r} is a build's name, not a checkout's path{hint}"
+                f"{_near_builtin(role) if open_role else ''}"
             )
-    if is_open_role(role):
+    if open_role:
         return _open_role_checkout(role, build=build, project=project)
     if role != "architect":
         return None
     if build is not None and project is not None:
-        raise ValueError("--build and --project each name the architect's satellite: pass one, not both")
-    if build is not None:
-        return satellite_root(Path(framework_root) / "data" / build)
+        raise ValueError("architect takes --build or --project, not both")
     if project is not None:
         return Path(project).expanduser().resolve()
+    if build is not None:
+        build_dir = framework_root / "data" / build
+        if not build_dir.is_dir():
+            raise FileNotFoundError(f"no build directory data/{build} under {framework_root}")
+        return satellite_root(build_dir)
     return None
 
 
-def _build_dir(framework_root: Path, build: str) -> Path:
-    project = Path(framework_root) / "data" / build
-    if not build or not project.is_dir():
-        raise FileNotFoundError(f"no build directory data/{build} under {framework_root}")
-    return project
-
-
 def session_cwd(
-    framework_root: Path, role: str, build: str | None = None, satellite: Path | None = None
+    framework_root: Path,
+    role: str,
+    build: str | None = None,
+    satellite: Path | None = None,
 ) -> Path:
+    framework_root = Path(framework_root)
     if satellite is not None:
-        return satellite
-    if role in TARGET_ROLES:
+        return Path(satellite)
+    if role in TARGET_ROLES or role == "coding":
         if build is None:
+            if role == "coding":
+                return framework_root
             raise ValueError(f"the {role!r} role runs in a build: pass --build <build>")
-        return _build_dir(framework_root, build)
-    if role == "coding" and build is not None:
-        return _build_dir(framework_root, build)
-    if role == "coding" or role in PARENT_ROLES:
-        return Path(framework_root)
-    return satellite
+        build_dir = framework_root / "data" / build
+        if not build_dir.is_dir():
+            raise FileNotFoundError(f"no build directory data/{build} under {framework_root}")
+        return build_dir
+    if role in PARENT_ROLES:
+        return framework_root
+    raise ValueError(
+        f"{role!r} is a checkout's own role: it needs --project <checkout>.{_near_builtin(role)}"
+    )
+
+
+# ---------------------------------------------------------------------------------------------
+# Environment, banner, reach
+# ---------------------------------------------------------------------------------------------
 
 
 def session_env(role: str) -> dict[str, str]:
-    """The environment with the shell guard off for a parent role and unset for every other."""
-    env = dict(os.environ)
-    env.pop(SHELL_GUARD_VAR, None)
+    """`os.environ` without the shell guard; `off` only for a parent role."""
+    env = {key: value for key, value in os.environ.items() if key != SHELL_GUARD_VAR}
     if role in PARENT_ROLES:
         env[SHELL_GUARD_VAR] = "off"
     return env
 
 
-def session_argv(
-    framework_root: Path,
-    role: str,
-    model: str | None = None,
-    satellite: Path | None = None,
-    build: str | None = None,
+def _home_form(path: Path) -> str:
+    path = Path(path)
+    home = Path.home()
+    for base in (home, home.resolve()):
+        try:
+            relative = path.relative_to(base)
+        except ValueError:
+            continue
+        return "~" if not relative.parts else f"~/{relative.as_posix()}"
+    return str(path)
+
+
+def session_banner(
+    role: str, cwd: Path, satellite: Path | None, *, flagged: bool
 ) -> list[str]:
-    path = persona_path(framework_root, role, satellite=satellite, build=build)
-    if not path.is_file():
-        if satellite is not None:
-            offered = ", ".join(offered_roles(satellite)) or "none"
-            raise FileNotFoundError(
-                f"the satellite's persona {path} does not exist. "
-                f"Roles this checkout offers: {offered}.{_near_builtin(role)}"
-            )
-        if role == "coding" and build is not None:
-            raise FileNotFoundError(
-                f"the build's coding persona {path} does not exist: "
-                f"the coding agent of {build} runs the persona its build holds"
-            )
-        available = ", ".join(available_roles(framework_root)) or "none"
-        raise FileNotFoundError(
-            f"role {role!r} persona {path} does not exist. Roles available here: {available}"
-        )
-    argv = ["claude", "--append-system-prompt", path.read_text(encoding="utf-8")]
-    if model is not None:
-        argv += ["--model", model]
-    return argv
-
-
-def session_banner(role: str, cwd: Path, satellite: Path | None, *, flagged: bool) -> list[str]:
-    """Which architect is starting; nothing for any other role."""
     if role != "architect":
         return []
-    shown = str(cwd)
-    # The home as `$HOME` writes it and as it resolves: a `--project` path arrives resolved.
-    for home in (Path.home(), Path.home().resolve()):
-        if Path(cwd).is_relative_to(home):
-            rest = Path(cwd).relative_to(home)
-            shown = "~" if rest == Path(".") else f"~/{rest}"
-            break
+    shown = _home_form(cwd)
     if satellite is not None:
         return [f"Project Architect (satellite) — {shown}"]
     lines = [f"Framework Architect (framework) — {shown}"]
@@ -232,37 +262,61 @@ def session_banner(role: str, cwd: Path, satellite: Path | None, *, flagged: boo
     return lines
 
 
-# ---- stage prompts -------------------------------------------------------------------------------
+def reviewed_satellite(
+    framework_root: Path,
+    role: str,
+    *,
+    plan: str | None = None,
+    build: str | None = None,
+) -> Path | None:
+    """The satellite a reviewer's session reaches into: only for a satellite build's review."""
+    if role == "reviewer" and (plan or build):
+        return satellite_root(Path(framework_root) / "data" / (plan or build))
+    return None
+
+
+# ---------------------------------------------------------------------------------------------
+# Report paths and prompts
+# ---------------------------------------------------------------------------------------------
 
 
 def _report_path(root: Path, prefix: str, build: str) -> Path:
-    """The report to write: never one that exists."""
     reports = Path(root) / ".ai" / "reports"
-    path = reports / f"{prefix}_{build}.md"
-    number = 2
-    while path.exists():
-        path = reports / f"{prefix}_{build}_r{number}.md"
-        number += 1
-    return path
+    first = reports / f"{prefix}_{build}.md"
+    if not first.exists():
+        return first
+    n = 2
+    while (reports / f"{prefix}_{build}_r{n}.md").exists():
+        n += 1
+    return reports / f"{prefix}_{build}_r{n}.md"
 
 
 def review_brief(satellite: Path, build: str) -> Path:
     return Path(satellite) / ".ai" / "reports" / f"REVIEW_BRIEF_{build}.md"
 
 
-def plan_review_prompt(build: str, path: Path) -> str:
+def step_prompt(cycle: Any) -> str:
     return (
-        f"Mode 1 plan review of {build} (data/{build}): its synthesized milestones, before the "
-        f"build. Write the report to {path}."
+        f"Build {cycle.build} (data/{cycle.build}), stage '{cycle.next.stage}'. "
+        f"Your step: {cycle.next.action}."
     )
 
 
-def satellite_plan_review_prompt(framework_root: Path, satellite: Path, build: str, path: Path) -> str:
+def plan_review_prompt(build: str, path: Path) -> str:
     return (
-        f"Mode 1 plan review of {build} ({framework_root}/data/{build}), a build of the satellite "
-        f"{satellite}: its synthesized milestones, before the build. Read the brief "
-        f"{review_brief(satellite, build)} first. The directives are in {satellite}/.ai/_directives. "
-        f"Write the report to {path}."
+        f"Mode 1 plan review of {build} (data/{build}): its synthesized milestones, "
+        f"before the build. Write the report to {path}."
+    )
+
+
+def satellite_plan_review_prompt(
+    framework_root: Path, satellite: Path, build: str, path: Path
+) -> str:
+    return (
+        f"Mode 1 plan review of {build} ({framework_root}/data/{build}), a build of the "
+        f"satellite {satellite}: its synthesized milestones, before the build. "
+        f"Read the brief {review_brief(satellite, build)} first. "
+        f"The directives are in {satellite}/.ai/_directives. Write the report to {path}."
     )
 
 
@@ -274,106 +328,98 @@ def review_prompt(framework_root: Path, build: str, path: Path) -> str:
     )
 
 
-def satellite_review_prompt(framework_root: Path, satellite: Path, build: str, path: Path) -> str:
+def satellite_review_prompt(
+    framework_root: Path, satellite: Path, build: str, path: Path
+) -> str:
     return (
-        f"Mode 2 build review of {build} ({framework_root}/data/{build}), a build of the satellite "
-        f"{satellite}. Read the brief {review_brief(satellite, build)} first. The directives are in "
-        f"{satellite}/.ai/_directives, the anchor records in {satellite}/.ai/reports/anchors/{build}, "
-        f"and the gate reports are {satellite}/.ai/reports/GATE_<directive>_{build}.md. "
-        f"Write the report to {path}."
+        f"Mode 2 build review of {build} ({framework_root}/data/{build}), a build of the "
+        f"satellite {satellite}. Read the brief {review_brief(satellite, build)} first. "
+        f"The directives are in {satellite}/.ai/_directives, the anchor records in "
+        f"{satellite}/.ai/reports/anchors/{build}, and the gate reports are "
+        f"{satellite}/.ai/reports/GATE_<directive>_{build}.md. Write the report to {path}."
     )
 
 
-def step_prompt(cycle: Cycle) -> str:
-    return (
-        f"Build {cycle.build} (data/{cycle.build}), stage '{cycle.next.stage}'. "
-        f"Your step: {cycle.next.action}."
-    )
+def _another_owners_step(cycle: Any, owner: str) -> RuntimeError:
+    lines = "\n".join(f"  {line}" for line in render(cycle)[-2:])
+    return RuntimeError(f"the next step on {cycle.build} is not the {owner}'s:\n{lines}")
 
 
-def _require_step_of(cycle: Cycle, owner: str, *extra: str) -> None:
-    if cycle.next.owner == owner:
-        return
-    lines = [f"the next step on {cycle.build} is not the {owner}'s:"]
-    # `render` already indents its command line, so the command sits at four spaces here.
-    lines += [f"  {line}" for line in render(cycle)[-2:]]
-    raise RuntimeError("\n".join([*lines, *extra]))
+def _require_dir(framework_root: Path, build: str) -> Path:
+    build_dir = Path(framework_root) / "data" / build
+    if not build_dir.is_dir():
+        raise FileNotFoundError(f"no build directory data/{build} under {framework_root}")
+    return build_dir
 
 
-def _plan_stage_prompt(framework_root: Path, build: str) -> str:
-    project = _build_dir(framework_root, build)
-    cycle = build_cycle(framework_root, build)
+def _plan_prompt(framework_root: Path, plan: str) -> str:
+    build_dir = _require_dir(framework_root, plan)
+    cycle = build_cycle(framework_root, plan)
     if not any(stage.name == "plan" and stage.status == "done" for stage in cycle.stages):
-        raise RuntimeError(
-            f"no plan yet (deltactl plan --directive <directive> ... --build {build})"
-        )
+        raise RuntimeError(f"no plan yet (deltactl plan --directive <directive> ... --build {plan})")
     if cycle.started:
         raise RuntimeError(
-            f"the build {build} has started: its review is now "
-            f"`deltactl session reviewer --build {build}`"
+            f"build {plan} has already started: use deltactl session reviewer --build {plan}"
         )
-    satellite = satellite_root(project)
-    if satellite is None:
-        return plan_review_prompt(build, _report_path(framework_root, _MODE1_PREFIX, build))
-    brief = review_brief(satellite, build)
-    if not brief.is_file():
-        raise RuntimeError(
-            f"the Mode 1 review of {build} has no brief yet: {brief} "
-            "(the Project Architect's review brief)"
+    satellite = satellite_root(build_dir)
+    if satellite is not None:
+        brief = review_brief(satellite, plan)
+        if not brief.exists():
+            raise RuntimeError(
+                f"the Mode 1 review of {plan} has no brief yet: {brief} "
+                "(the Project Architect's review brief)"
+            )
+        return satellite_plan_review_prompt(
+            framework_root, satellite, plan, _report_path(satellite, "AR_MODE1_PREREVIEW", plan)
         )
-    path = _report_path(satellite, _MODE1_PREFIX, build)
-    return satellite_plan_review_prompt(framework_root, satellite, build, path)
+    return plan_review_prompt(plan, _report_path(framework_root, "AR_MODE1_PREREVIEW", plan))
 
 
-def _build_review_prompt(framework_root: Path, build: str) -> str:
-    project = _build_dir(framework_root, build)
-    satellite = satellite_root(project)
-    if satellite is None:
-        missing = missing_review_givens(framework_root, build)
+def _reviewer_build_prompt(framework_root: Path, build: str, build_dir: Path) -> str:
+    satellite = satellite_root(build_dir)
+    if satellite is not None:
+        missing = missing_satellite_givens(build, satellite, planned_stems(build_dir))
     else:
-        missing = missing_satellite_givens(build, satellite, planned_stems(project))
+        missing = missing_review_givens(framework_root, build)
     if missing:
         raise RuntimeError(
-            "\n".join([f"the Mode 2 review of {build} is missing:", *(f"  {line}" for line in missing)])
+            f"the Mode 2 review of {build} lacks its givens:\n"
+            + "\n".join(f"  {line}" for line in missing)
         )
-    if satellite is None:
-        path = _report_path(framework_root, _MODE2_PREFIX, build)
-        return review_prompt(framework_root, build, path)
-    path = _report_path(satellite, _MODE2_PREFIX, build)
-    return satellite_review_prompt(framework_root, satellite, build, path)
+    if satellite is not None:
+        return satellite_review_prompt(
+            framework_root,
+            satellite,
+            build,
+            _report_path(satellite, "AR_MODE2_BUILDREVIEW", build),
+        )
+    return review_prompt(
+        framework_root, build, _report_path(framework_root, "AR_MODE2_BUILDREVIEW", build)
+    )
 
 
-def _architect_prompt(framework_root: Path, build: str) -> str:
-    satellite = satellite_root(_build_dir(framework_root, build))
+def _architect_build_prompt(framework_root: Path, build: str, build_dir: Path) -> str:
+    on_satellite = satellite_root(build_dir) is not None
+    owner = PROJECT_ARCHITECT if on_satellite else ARCHITECT
     cycle = build_cycle(framework_root, build)
-    _require_step_of(cycle, ARCHITECT if satellite is None else PROJECT_ARCHITECT)
+    if cycle.next.owner != owner and not cycle.next.handback:
+        raise _another_owners_step(cycle, owner)
+    if cycle.next.handback:
+        cycle = replace(cycle, next=replace(cycle.next, action=cycle.next.handback))
     return step_prompt(cycle)
 
 
-def _integration_prompt(framework_root: Path, build: str) -> str:
-    if satellite_root(_build_dir(framework_root, build)) is not None:
+def _integration_build_prompt(framework_root: Path, build: str, build_dir: Path) -> str:
+    if satellite_root(build_dir) is not None:
         raise RuntimeError(
-            f"{build} is a satellite build, whose gates are the Project Architect's: "
+            f"{build} is a satellite build: its gate span is the Project Architect's — "
             f"deltactl session architect --build {build}"
         )
     cycle = build_cycle(framework_root, build)
-    _require_step_of(cycle, INTEGRATION, "For other integration work, pass --ad-hoc.")
+    if cycle.next.owner != INTEGRATION:
+        error = _another_owners_step(cycle, INTEGRATION)
+        raise RuntimeError(f"{error}\nFor other integration work, pass --ad-hoc.")
     return step_prompt(cycle)
-
-
-def _refuse_review_due(framework_root: Path) -> None:
-    """A bare reviewer is refused while the session's build waits on a review.
-
-    A review is due when that build's next step is the Adversarial Reviewer's.
-    """
-    build = load_session().get("project")
-    if not isinstance(build, str) or not build or not (Path(framework_root) / "data" / build).is_dir():
-        return
-    step = build_cycle(framework_root, build).next
-    if step.owner == REVIEWER:
-        raise RuntimeError(
-            f"a review of {build} is due: {step.command} (or pass --ad-hoc for other review work)"
-        )
 
 
 def session_stage_prompt(
@@ -384,23 +430,67 @@ def session_stage_prompt(
     build: str | None = None,
     ad_hoc: bool = False,
 ) -> str | None:
-    """The first prompt of a session started for a stage; None for a session started bare."""
+    """The prompt a session starts on, or None; a refusal raises before any session starts."""
+    framework_root = Path(framework_root)
     if ad_hoc:
-        if plan is not None or (build is not None and role in PARENT_ROLES):
+        if plan is not None or (build is not None and role in ("reviewer", "architect")):
             raise ValueError("--ad-hoc starts no stage")
         return None
     if plan is not None:
         if role != "reviewer":
-            raise ValueError(f"--plan starts a plan review: it takes the 'reviewer' role, not {role!r}")
-        return _plan_stage_prompt(framework_root, plan)
-    if build is None:
+            raise ValueError("the 'reviewer' role takes --plan")
+        return _plan_prompt(framework_root, plan)
+    if is_open_role(role):
+        return None
+    if build is not None:
+        build_dir = _require_dir(framework_root, build)
         if role == "reviewer":
-            _refuse_review_due(framework_root)
+            return _reviewer_build_prompt(framework_root, build, build_dir)
+        if role == "architect":
+            return _architect_build_prompt(framework_root, build, build_dir)
+        if role == "integration":
+            return _integration_build_prompt(framework_root, build, build_dir)
         return None
     if role == "reviewer":
-        return _build_review_prompt(framework_root, build)
-    if role == "architect":
-        return _architect_prompt(framework_root, build)
-    if role == "integration":
-        return _integration_prompt(framework_root, build)
+        due = load_session().get("project")
+        if due and (framework_root / "data" / str(due)).is_dir():
+            cycle = build_cycle(framework_root, str(due))
+            if cycle.next.owner == REVIEWER:
+                raise RuntimeError(
+                    f"a review is due on {due}: {cycle.next.command} — or pass --ad-hoc "
+                    "to start the reviewer with no stage"
+                )
     return None
+
+
+# ---------------------------------------------------------------------------------------------
+# The command line
+# ---------------------------------------------------------------------------------------------
+
+
+def session_argv(
+    framework_root: Path,
+    role: str,
+    model: str | None = None,
+    satellite: Path | None = None,
+    build: str | None = None,
+    reviewed: Path | None = None,
+) -> list[str]:
+    path = persona_path(framework_root, role, satellite=satellite, build=build)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"the role {role!r} has no persona here: {path.name} ({path}) does not exist. "
+            f"Roles available here: {', '.join(available_roles(framework_root)) or 'none'}"
+        )
+    argv = ["claude"]
+    if reviewed is not None:
+        argv += [
+            "--add-dir",
+            str(reviewed),
+            "--allowedTools",
+            f"Edit(/{Path(reviewed).resolve()}/.ai/reports/**)",
+        ]
+    argv += ["--append-system-prompt", path.read_text()]
+    if model is not None:
+        argv += ["--model", model]
+    return argv

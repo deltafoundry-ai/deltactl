@@ -43,6 +43,7 @@ finds by its convention; this directive never edits Core's `cli.py`. Its handler
 - from DeltaConsoleCore §4.2.1 (`build_records.py`), `CLOSE_PACKET_TRAILER`,
   `SUPERSEDED_BY_TRAILER`, `gate_result`, `accepted_fail`, `planned_stems`, `satellite_root`,
   `satellite_gate_report` and `console_root`;
+- from DeltaConsoleCore §4.6 (`gate.py`), `operator_run_ended`;
 - from DeltaConsoleCore §4.3, the hook `workflows.NEXT_REPORT`, which §4.4's `register` sets.
 
 It reads every other directive's artifacts by value (gate reports, review reports, anchors
@@ -69,7 +70,8 @@ evidence, then the first step not yet taken: whose it is, what it is, and its co
   (`gate_result`, `accepted_fail`, `planned_stems`, `satellite_root`, `satellite_gate_report`,
   `console_root`) are DeltaConsoleCore §4.2.1's (`build_records.py`): imported, never redefined.
 - `@dataclass(frozen=True) Stage(name, status, evidence)` with `status` one of `"done"`, `"todo"`,
-  `"skipped"`; `NextStep(owner, action, command, stage="")` (`command: str | None`; `stage` is the
+  `"skipped"`; `NextStep(owner, action, command, stage="", handback=None)` (`command: str | None`; `handback: str |
+  None`, what the architect records once the Operator's step is done, below; `stage` is the
   name of the stage that named the step, `"closed"` for the step after the last);
   `Cycle(build, stages: tuple[Stage, ...], next: NextStep, started: bool = False)`, `started` being
   the build-started reading of stage 4.
@@ -160,9 +162,11 @@ evidence, then the first step not yet taken: whose it is, what it is, and its co
      positive recorded in `<reports>/PLAN_WARNINGS_<build>.md`, the action naming that path), then
      the plan review.
      When the review exists, the build has not started, and no hand-edit is newer than the newest
-     review report's mtime, the next step is the Framework Architect's: disposition the review's
-     findings, and the action names `deltactl run --build <build>` for the case where none needs an
-     edit.
+     review report's mtime, the next step is the Framework Architect's, its action by value
+     `` disposition the Mode-1 review's findings (<the reports>); the run is then the Operator's
+     (`deltactl run --build <build>`) ``: it names the run for the case where none needs an edit, and
+     never as the architect's own. `<the reports>` is their names joined `, `, or their paths on a
+     satellite build.
   4. **build**: the Foreman started when `<project>/.ai/foreman_state.json` exists or
      `<project>/.claude/` holds a `<thread uuid>.jsonl` directly, not in a subdirectory (Claude
      Code's `claude_code_events.jsonl`
@@ -170,8 +174,9 @@ evidence, then the first step not yet taken: whose it is, what it is, and its co
      `last_processed_milestone` ≥ the highest milestone number and it holds no `operator_review`
      (an object with `milestone` and `summary`).
      An `operator_review` → Framework Architect, command `deltactl session architect --build <build>`
-     (as every Framework Architect step before the closed one); its action names the pause's milestone and summary, the
-     disposition to record, and that `deltactl run --build <build>` then resumes the build. Started
+     (as every Framework Architect step before the closed one); its action is, by
+     value, `` disposition the operator-review pause at milestone <n>: <summary> — resuming is then
+     the Operator's (`deltactl run --build <build>`) ``. Started
      but short → Operator, `deltactl run --build
      <build>` (a failed milestone or usage-limit pause, or still running). Not started → Operator,
      `deltactl run --build <build>`.
@@ -274,10 +279,21 @@ evidence, then the first step not yet taken: whose it is, what it is, and its co
     step's total, counts and stems take the scripted pending rows alone (each stem's evidence
     still counts every pending row). When every pending row is hand-run (`hand_run_commands`), the
     step is the Operator's, its action `the gate span's <total> pending Operator step(s) run by hand
-    (<stem> <n>, …): run each, then the Project Architect records each in its report; or decline
-    each with a reason in its report`, its command those commands, stem by stem in planned order,
+    (<stem> <n>, …): run each, then the Project Architect (`deltactl session architect --build
+    <build>`) records each in its report; or decline each with a reason in its report` (the backticks
+    part of the literal), its command those commands, stem by stem in planned order,
     joined `; `. A hand-run row never makes the command a `DELTA_GATE_OPERATOR=1` rerun, which runs
     the directive's whole gate script again;
+    **the hand-back**: a stem's scripted pending rows are run once `operator_run_ended(project, stem)`
+    (DeltaConsoleCore §4.6) is later than its report's modification time, whatever the run's outcome.
+    The Operator's scripted step then counts and names only the stems not yet run. With no such stem
+    left and at least one run, the step is the Project Architect's, `deltactl session architect --build
+    <build>`, its action `record the Operator's results in <report> (step(s) <row>, <row>); <report>
+    (step(s) …): ask the Operator for each, and keep the row of one not done OPERATOR, with why in its
+    evidence`: each such report's path and its scripted pending rows' first cells. Recording changes
+    the report, so a row kept `OPERATOR` is the Operator's again. The console sees no hand run, so a step of hand-run rows alone
+    stays the Operator's and carries that same text over those rows as its `handback`. A factory
+    report is written once every step has run, so its step never leaves the Integration Engineer;
   - **givens**: `missing_satellite_givens(build, satellite, stems)`: the brief
     `<satellite>/.ai/reports/REVIEW_BRIEF_<build>.md` (`(the Project Architect's review brief)`), and
     an anchors record `anchors.record_path(satellite, build, stem)` (in the satellite, where `eval
@@ -317,8 +333,8 @@ synthetic framework root and build with real git:
    --build <build>`), the PA's warnings (the action naming `PLAN_WARNINGS_<build>.md`),
    the Mode-1 review after a hand-edit (its action holding `of the edited plan`, its command
    `deltactl session reviewer --plan <build>`), the PA's
-   Mode-1 dispositions while no hand-edit is newer than the review, `run` after one is, the PA on an
-   operator-review pause (its milestone and summary in the action), `run` on a short build, the IE
+   Mode-1 dispositions while no hand-edit is newer than the review (the action by value), `run`
+   after one is, the PA on an operator-review pause (the action by value), `run` on a short build, the IE
    on a finished build (its action, by value, `the §7.2 gate span (preflight, every directive's
    gate, cleanup)`, and its command `deltactl session integration --build <build>`), the IE again
    while a gate report reads `FAIL` (the evidence shows it), the PA naming the preconditions, by
@@ -358,13 +374,15 @@ synthetic framework root and build with real git:
     with no `Superseded-By` leaves it superseded.
 13. A satellite build's cycle, each lettered item a case of its own:
     (a) walked through every stage, it names the Project Architect for the PA's and IE's steps, each
-    with the command `deltactl session architect --build <build>` (its gates action, by value, naming
+    with the command `deltactl session architect --build <build>` (its Mode-1 dispositions and pause
+    actions by value, the first naming the report's path in the satellite; its gates action, by value, naming
     `deltactl gate run` within its backticks (`` through `deltactl gate run`, cleanup) ``) and
     `<satellite>/.ai/reports/GATE_<directive>_<build>.md`), and the reviewer for the reviews,
     `deltactl session reviewer --plan <build>` and `deltactl session reviewer --build <build>`; a satellite gate report and anchors record count, and the closed
-    step's action is, by value, `the cycle is closed: promote the build into the satellite
-    <satellite> (its dry run, then without --dry-run), or plan the next build`, and its command
-    `deltactl promote satellite --build <build> --repo <satellite> --dry-run`;
+    step's owner is the Project Architect, its action, by value, `the cycle is closed: promote the
+    build into the satellite <satellite> (its dry run, then without --dry-run), or plan the next
+    build`, and its command `deltactl promote satellite --build <build> --repo <satellite>
+    --dry-run`;
     (b) and (c) its plan review stays the Project Architect's, naming the brief, while the warnings
     are dispositioned but the brief is absent: (b) dispositioned by a hand-edit, (c) by the record
     alone;
@@ -428,15 +446,30 @@ synthetic framework root and build with real git:
     hand); deltactl reap` `` keeps the stage not done, its evidence counting the row, and the next step
     is the Operator's with the command `deltactl reap --yes`, by value, and the hand-run action by
     value `the gate span's <total> pending Operator step(s) run by hand (<stem> <n>, …): run each,
-    then the Project Architect records each in its report; or decline each with a reason in its
-    report`; never a `DELTA_GATE_OPERATOR=1` command;
+    then the Project Architect (`deltactl session architect --build <build>`) records each in its
+    report; or decline each with a reason in its report`; never a `DELTA_GATE_OPERATOR=1` command;
     (j) with a scripted and a hand-run row in one report and a hand-run row in another, the step is
     the `DELTA_GATE_OPERATOR=1` rerun naming the first stem alone, its total 1; once the scripted row
     is recorded, the step's command is both hand-run commands joined `; `, its action counting one
     per stem;
     (k) with two stems' reports, `A` then `B` in planned order, each holding a scripted pending row,
     the step's command is `DELTA_GATE_OPERATOR=1 deltactl gate run --build <build> --directive A B`, by
-    value, the stems joined by one space.
+    value, the stems joined by one space;
+    (l) with a scripted `OPERATOR` row, a `DECLINED` one with no reason and a hand-run row in one
+    report, and an `operator` run of its script that ended after it changed, `exit 0`, `exit 1` and
+    `interrupted` each its own case, the step is the Project Architect's, its evidence still counting
+    all three, and its action the recording text, by value `record the Operator's results in <report>
+    (step(s) <row>, <row>): ask the Operator for each, and keep the row of one not done OPERATOR,
+    with why in its evidence`, `<report>` the report's path and each `<row>` a scripted pending row's
+    first cell;
+    (m) an `—` run ended after the report, or an `operator` run ended before it, each its own case, beside
+    another stem's `operator` run, leaves the step the Operator's, naming the first stem;
+    (n) of two stems with a scripted row each, the first run, the Operator's step names and counts
+    the second alone, with `handback` None; both run, the architect's action is
+    (l)'s text with both reports before its one `:`, joined `; `
+    (`<report> (step(s) <row>); <report> (step(s) <row>): ask …`);
+    (o) with only hand-run rows, in two reports, the step is the Operator's and its `handback` is
+    (l)'s recording text by value, over both reports' hand-run rows, joined as in (n).
 18. A scoped build's rerun gate, on a satellite build whose one planned stem's report reads `PASS`:
     with `.ai/SCOPE.json` reading `{"gates_rerun": ["<other>"]}`, the gates stage is not done, its
     evidence by value `<planned> PASS · <other> missing (rerun: §7.2 changed)`, and the next step
@@ -490,7 +523,9 @@ synthetic framework root and build with real git:
     (l) a manifest with `published_branch = "main"`: `refs/remotes/public/release` at the release
     keeps `released`, and `refs/remotes/public/main` there reads `published`;
     (m) with the ref at the release, no manifest, a manifest that is not TOML, and a `[satellite]`
-    table with no `threshold`, each a case of its own, keep `released`.
+    table with no `threshold`, each a case of its own, keep `released`;
+    (n) the release tagged `v1.0.0` and `v1.0.1` reads `<sha[:12]> v1.0.0, v1.0.1`, and its command
+    names `--tag <tag>`, neither of the two.
 22. `render` names the Operator by value: on a build with no `.git`, its next-step line begins
     `Next — Operator: `, the literal, and the line after it is `  deltactl init <build>`.
 23. A factory build's rerun gate: with its one planned stem `SD_01_<x>`'s
@@ -513,13 +548,18 @@ synthetic framework root and build with real git:
     with no `data/`, it is `[]`.
 27. With no `--build` and an empty session, `next` exits `2`, printing no cycle, and its stderr
     holds, by value, `` error: no build — pass --build or run `deltactl plan` first ``.
+28. A `MILESTONE_1.md` at the build's root, with none under `.ai/milestones/`, is no plan: the plan
+    stage is not done, and the next step is the Operator's plan.
+29. `REVIEWER` is `Adversarial Reviewer`, by value; and with a `run` that records its keywords,
+    `released_by` on a real repository passes `stdin=subprocess.DEVNULL` and `timeout=10` to every
+    git call.
 
 `@produces: DeltaConsole/cycle.next_step`
 `@produces: DeltaConsole/commands.cycle_next`
 
 ### 4.2 Role Sessions — `session` (`delta_console/roles.py`)
 
-**`deltactl session <role>` — every Claude role invoked the same way (framework amendment #249).** `SESSION_PERSONAS = {"architect": "FRAMEWORK_ARCHITECT.md", "reviewer": "ADVERSARIAL_REVIEWER.md", "integration": "INTEGRATION_ENGINEER.md", "coding": "CLAUDE_CODING_AGENT.md"}`, the four built-in roles (the architect of a satellite, below, routes `architect` to a satellite; every other name is an open role, below); `persona_path(framework_root, role) -> Path` is a role's persona file, `<root>/blueprints/personas/<file>` (the architect of a satellite, below, adds a satellite's branch); `session_argv` and `available_roles` read every persona path through it, never one built for themselves. `session_argv(framework_root, role, model=None) -> list[str]` returns `["claude", "--append-system-prompt", <the text of persona_path(framework_root, role)>]` (the documented flag; it works interactively) (+ `["--model", model]` when given). `SESSION_PERSONAS` is the set of built-in roles, and a framework root may ship any subset of their personas: `available_roles(framework_root) -> list[str]` returns, sorted, the roles whose `persona_path` file exists, and a role whose persona is missing raises `FileNotFoundError` naming the role, its persona file and `Roles available here: <those roles, comma-separated, or none>` (exit `2` through the error boundary); `session --build <name>` and `session_cwd(framework_root, role, build) -> Path` decide where it runs. `TARGET_ROLES = frozenset({"integration"})` work inside a build: the cwd is `<framework root>/data/<build>`, and running without `--build` is a `ValueError` naming `--build <build>`. `PARENT_ROLES = frozenset({"architect", "reviewer"})` work from the parent: the cwd is the framework root, and their `--build` names the build whose stage they start (below). `coding` runs in either place: in `data/<build>` with `--build`, at the framework root without. A build with no directory under `data/` is a `FileNotFoundError`. `--project` is a checkout's path, taken only by the architect of a satellite and an open role (below): every other built-in role given it is refused by `refuse_project(role, project) -> None`, defined in `roles.py`, with a `ValueError` naming `the <role!r> role takes no --project`; `_cmd_session` calls it right after `session_satellite`, which returns None for such a role. For every role, a `--project` that names no directory from the cwd while `<root>/data/<it>` is a directory is a `ValueError` ending with DeltaConsoleCore §4.1's `did_you_mean_build` (an open role's near-built-in hint, below, after it), raised in `session_satellite`: after an open role's `OPEN_ROLE_FORM` check and before every other refusal, `refuse_project`'s and the open-role ladder's steps 2–4 included. Every refusal happens before any session starts. The persona text is the framework root's canonical copy (below, revised for a satellite's architect, and for `coding --build`). `_cmd_session` echoes the role, the persona file (not the text), the cwd and `shell guard off` or `shell guard on` to stderr, then runs it in that cwd with `env=session_env(role)` (interactive; returns claude's exit code). `session_env(role) -> dict` is `os.environ` without `SHELL_GUARD_VAR` (`"DELTA_SHELL_GUARD"`, DeltaConsoleCore §4.2), plus `SHELL_GUARD_VAR: "off"` for a `PARENT_ROLES` role: a factory tree's shell guard is off for the parent roles only, whatever the operator's shell exports. `coding --build <build>` appends the persona the Foreman appends to each of that build's coding invocations: `persona_path(framework_root, "coding", build=<build>)` is `<framework root>/data/<build>/blueprints/personas/CLAUDE_CODING_AGENT.md` (a satellite build's copy is its satellite's, a factory build's a byte copy of the root's), and `session_argv(..., build=<build>)` reads it; a build without that file raises `FileNotFoundError`: `the build's coding persona <path> does not exist: the coding agent of <build> runs the persona its build holds`, no session started, and the echo's persona file is that path. Without `--build`, `coding` runs the root's. The root `CLAUDE.md` names no role, so a session started without `deltactl session` has none. REQUIRED tests, by property (12 to 29, below, continue the numbering):
+**`deltactl session <role>` — every Claude role invoked the same way (framework amendment #249).** `SESSION_PERSONAS = {"architect": "FRAMEWORK_ARCHITECT.md", "reviewer": "ADVERSARIAL_REVIEWER.md", "integration": "INTEGRATION_ENGINEER.md", "coding": "CLAUDE_CODING_AGENT.md"}`, the four built-in roles (the architect of a satellite, below, routes `architect` to a satellite; every other name is an open role, below); `persona_path(framework_root, role) -> Path` is a role's persona file, `<root>/blueprints/personas/<file>` (the architect of a satellite, below, adds a satellite's branch); `session_argv` and `available_roles` read every persona path through it, never one built for themselves. `session_argv(framework_root, role, model=None) -> list[str]` returns `["claude", "--append-system-prompt", <the text of persona_path(framework_root, role)>]` (the documented flag; it works interactively) (+ `["--model", model]` when given). `SESSION_PERSONAS` is the set of built-in roles, and a framework root may ship any subset of their personas: `available_roles(framework_root) -> list[str]` returns, sorted, the roles whose `persona_path` file exists, and a role whose persona is missing raises `FileNotFoundError` naming the role, its persona file and `Roles available here: <those roles, comma-separated, or none>` (exit `2` through the error boundary); `session --build <name>` and `session_cwd(framework_root, role, build) -> Path` decide where it runs. `TARGET_ROLES = frozenset({"integration"})` work inside a build: the cwd is `<framework root>/data/<build>`, and running without `--build` is a `ValueError` naming `--build <build>`. `PARENT_ROLES = frozenset({"architect", "reviewer"})` work from the parent: the cwd is the framework root, and their `--build` names the build whose stage they start (below). `coding` runs in either place: in `data/<build>` with `--build`, at the framework root without. A build with no directory under `data/` is a `FileNotFoundError`. `--project` is a checkout's path, taken only by the architect of a satellite and an open role (below): every other built-in role given it is refused by `refuse_project(role, project) -> None`, defined in `roles.py`, with a `ValueError` naming `the <role!r> role takes no --project`; `_cmd_session` calls it right after `session_satellite`, which returns None for such a role. For every role, a `--project` that names no directory from the cwd while `<root>/data/<it>` is a directory is a `ValueError` ending with DeltaConsoleCore §4.1's `did_you_mean_build` (an open role's near-built-in hint, below, after it), raised in `session_satellite`: after an open role's `OPEN_ROLE_FORM` check and before every other refusal, `refuse_project`'s and the open-role ladder's steps 2–4 included. Every refusal happens before any session starts. The persona text is the framework root's canonical copy (below, revised for a satellite's architect, and for `coding --build`). `_cmd_session` echoes the role, the persona file (not the text), the cwd and `shell guard off` or `shell guard on` to stderr, then runs it in that cwd with `env=session_env(role)` (interactive; returns claude's exit code). `session_env(role) -> dict` is `os.environ` without `SHELL_GUARD_VAR` (`"DELTA_SHELL_GUARD"`, DeltaConsoleCore §4.2), plus `SHELL_GUARD_VAR: "off"` for a `PARENT_ROLES` role: a factory tree's shell guard is off for the parent roles only, whatever the operator's shell exports. `coding --build <build>` appends the persona the Foreman appends to each of that build's coding invocations: `persona_path(framework_root, "coding", build=<build>)` is `<framework root>/data/<build>/blueprints/personas/CLAUDE_CODING_AGENT.md` (a satellite build's copy is its satellite's, a factory build's a byte copy of the root's), and `session_argv(..., build=<build>)` reads it; a build without that file raises `FileNotFoundError`: `the build's coding persona <path> does not exist: the coding agent of <build> runs the persona its build holds`, no session started, and the echo's persona file is that path. Without `--build`, `coding` runs the root's. The root `CLAUDE.md` names no role, so a session started without `deltactl session` has none. REQUIRED tests, by property (12 to 31, below, continue the numbering):
 (1) the argv, with and without `--model`.
 (2) a missing persona raises.
 (3) a role the tree does not ship exits `2` naming the role, its persona file and the roles the tree
@@ -585,6 +625,22 @@ framework root with the framework root's reviewer persona, so one reviewer's mem
 and satellite reviews. `--ad-hoc` stays for review work that is no build's step. Since a satellite build's gates are never the Integration Engineer's,
 `integration --build` on one is refused naming `deltactl session architect --build <build>` with
 the build's name.
+
+**The reviewer of a satellite's build reaches the satellite.** The session runs at the framework
+root, and its brief, directives and report are in the satellite, outside it.
+`reviewed_satellite(framework_root, role, *, plan=None, build=None) -> Path | None` (`roles.py`) is
+`satellite_root(<root>/data/<build>)` for the `reviewer` given `--plan` or `--build`, and None for
+every other session: another role, a bare or `--ad-hoc` reviewer, a factory build. When it is
+`<satellite>`, `_cmd_session` passes it as `session_argv(…, reviewed=<satellite>)`, whose argv
+begins `["claude", "--add-dir", "<satellite>", "--allowedTools",
+"Edit(/<satellite>/.ai/reports/**)", "--append-system-prompt", …]`:
+- `--add-dir` lets the session read the satellite without a prompt; an edit there still asks. The one
+  allow rule pre-approves writes in the satellite's `.ai/reports/`, where the report goes, and
+  nowhere else: the directives, the oracle and the ledger still ask. `Edit(…)` covers every tool that
+  writes a file, and a rule's absolute path takes one more leading `/` (`Edit(//Users/…)`).
+- Both options come BEFORE `--append-system-prompt`, NEVER after it: each takes every argument up to
+  the next option, so one placed last would take the stage prompt as its own value.
+- The stderr echo gains, after the shell guard, `; added <satellite> (writes its .ai/reports/)`.
 
 - **A checkout's own role (an open role).** A role name not in `SESSION_PERSONAS` is an open role
   (`is_open_role(role) -> bool`): the `role` argument is any string, never an argparse `choices`
@@ -655,7 +711,8 @@ not None; every refusal raises before any session starts (exit 2):
   `Mode 2 build review of <build> (data/<build>): the preconditions are <preconditions_path(root,
   build)>, the anchor records are in <root>/.ai/reports/anchors/<build>. Write the report to
   <path>.`, `<path>` being `_report_path(root, "AR_MODE2_BUILDREVIEW", build)`, and the session runs at the framework root. The `architect` role starts only when the cycle's next step is the Framework
-  Architect's, else a refusal on another owner's step (below). Its prompt is `step_prompt(cycle)`,
+  Architect's (a satellite build's, the Project Architect's), or carries a `handback` (§4.1), which
+  its prompt then gives as the action, else a refusal on another owner's step (below). Its prompt is `step_prompt(cycle)`,
   the whole string by value: `Build <build> (data/<build>), stage '<stage>'. Your step:
   <action>.`, with the next step's stage and action.
 - `integration --build <build>` without `--ad-hoc` starts only when the cycle's next step is
@@ -716,7 +773,12 @@ framework root and build with real git:
     `satellite_plan_review_prompt`'s prompt last, by value, naming the satellite's `_r2` report
     when the satellite holds the first, whatever the framework root holds;
     (e) `reviewer --plan` on a satellite build with no plan yet is refused naming `no plan`, and on
-    one that has started, naming `deltactl session reviewer --build <build>`.
+    one that has started, naming `deltactl session reviewer --build <build>`;
+    (f) with a report whose only pending row is hand-run, `architect --build <build>` starts with
+    the stage prompt, stage `gates`, its action §4.1's recording text, by value `record the
+    Operator's results in <report> (step(s) <row>): ask the Operator for each, and keep the row of one
+    not done OPERATOR, with why in its evidence`; with a scripted pending row beside it, not yet run,
+    it is refused naming the Operator.
 18. The architect between builds, each a case of its own, every refusal starting no session:
     (a) a bare `architect` runs the framework root's persona at the framework root;
     (b) `architect --project <satellite root>` as an absolute path and (c) as `~/<…>` under a
@@ -799,6 +861,16 @@ session started:
     <the build's file>;`; (b) with the build's file absent it exits `2` naming `the build's coding
     persona <that path> does not exist`, no session started; (c) bare `coding` runs the root's
     text, and the echo names the root's file.
+31. The reviewer's reach, each a case of its own: (a) on a satellite build, `reviewer --build`, and
+    `reviewer --plan` with `--model <m>`, each run the whole argv by value: `--add-dir <satellite>
+    --allowedTools Edit(/<satellite>/.ai/reports/**)`, then `--append-system-prompt <text>`, then
+    `--model <m>` when given, the stage prompt last; the cwd is the framework root, and the echo ends
+    `; added <satellite> (writes its .ai/reports/)`; (b) beside that satellite, `reviewer --ad-hoc`,
+    `architect --project <satellite>` and `coding` each start with `--append-system-prompt` first
+    and no `added` in the echo; (c) a factory build's `reviewer --plan` adds nothing.
+32. `reviewer --build` on a factory build with its givens names `<root>/.ai/reports/
+    AR_MODE2_BUILDREVIEW_<build>.md` as the report to write, and, once that file exists,
+    `AR_MODE2_BUILDREVIEW_<build>_r2.md` beside it.
 
 `@produces: DeltaConsole/commands.cycle_session_stage`
 
@@ -839,8 +911,9 @@ in the build.
   none: `fields.get("What I did", "")`, never a `KeyError`; else the text), `proposal` (`Suggested
   spec tightening`, else empty), `parent_refs` (distinct, first-seen, over the fields and the text:
   a backticked `<path>.py` with an optional `:<line>` or `::<symbol>`, or a section citation
-  `SD-0<n>[ab] §<n.n>`, both `_PARENT_REF_RE`) and `key` (build, milestone, kind and the first 80
-  characters of the whitespace-collapsed summary). The pattern, exactly:
+  `SD-0<n>[ab] §<n.n>`, both `_PARENT_REF_RE`) and `key` (build, milestone, kind and the summary
+  key `append_backlog` defines below, of the cell as written: never of the raw summary). The
+  pattern, exactly:
   `` _PARENT_REF_RE = re.compile(r"`([A-Za-z0-9_./-]+\.py(?::\d+|::[A-Za-z_][A-Za-z0-9_.]*)?)`" r"|(SD-0\d[ab]?\s*§\s*[\d.]+[\d])") ``.
   A backticked command line (`` `python modules/x/init.py` ``) is not a parent ref: no space
   inside the path.
@@ -1006,7 +1079,8 @@ prescription of its own, holding that line's anchors.
 titles)` reads the golden with its code masked, as the planning engine reads it: `_mask_code(text)
 -> str`, defined in `anchors.py` (never imported: the rule is DeltaConsoleCore §4.9's `mask_code`,
 by value), replaces each fenced block (a line matching `^\s*`{3,}` toggles the fence, an unclosed
-one runs to the end) and each inline span matching `(`+)([^`]*)\1` with spaces, every length,
+one runs to the end) and each inline span matching `(`+)([^`]*)\1`, its backticks paired within one
+line (the pattern runs on each line alone, never over the whole text), with spaces, every length,
 offset and newline kept. The globals, the plan entries and their coverage are read from the masked
 text; a title is cut from its line as written. It reads the globals from the FIRST `**Global sections:**` line
 (`_GLOBAL_SECTIONS = re.compile(r"\*\*Global sections:\*\*\s*(.+)")`, its first match: a later line
@@ -1238,6 +1312,10 @@ REQUIRED tests, each specified by the PROPERTY it asserts:
     then `3. **M3 - Third (Covers Contract §4.3).**`: `globals == ["8"]`, `per_milestone ==
     {1: ["4.1"], 3: ["4.3"]}`, `titles[1]` is ``Quoting `(Covers Contract §4.9)` first`` with its
     backticks, and §4.8 and §4.9 route nowhere.
+(21) an unclosed backtick hides no later entry: a plan entry M1 whose line holds one unpaired
+    backtick, then an entry M2, then an entry M3 whose line holds a paired span, gives
+    `per_milestone` the keys 1, 2 and 3; paired over the whole text, M1's backtick would close on
+    M3's and mask M2.
 
 ### 4.6 Golden Value Carry — `eval anchors --golden` (`delta_console/golden_carry.py`)
 
@@ -1336,8 +1414,10 @@ carried section into them: it holds the golden bullet itself, so every value wou
 `MilestoneCarry` gains `has_carried: bool = False` (its file holds the heading), `in_carried:
 list[str]` (the `missing` values `_present` in the carried section) and `tests_in_carried:
 list[str]` (the `tests_missing` values present there), each `[]` without one, and `delivered`
-(values less `missing` plus `in_carried`, over values; `None` as `carry` is). `GoldenCarryReport`
-gains `delivered` (pooled as `carry`) and `carried_files` (the milestones with `has_carried`). When
+(values less `missing` plus `in_carried`, over values; `None` only where `carry` is, so a bullet
+whose file has no carried section has `delivered` equal to `carry`). `GoldenCarryReport`
+gains `delivered` (pooled as `carry`) and `carried_files: int` (the number of milestones with
+`has_carried`, a count, never a list), as `AnchorReport.carried_files` is. When
 `carried_files` is not 0 the command prints `<stem>: delivered carry <pct> with the carried section
 of <n> milestone file(s)` after the pooled line, and a missing value the carried section holds reads
 `        missing: <value>  (in the carried section)` or `        not in the test list: <value>  (in
@@ -1431,7 +1511,10 @@ REQUIRED tests, each specified by the PROPERTY it asserts:
     Acceptance Criteria block holding `case_one` and `case_three` nowhere, `tests_missing` is
     `["case_three"]` and `tests_ac_only` is `["case_one"]` (the AC-only values are read over the
     carried values whatever is missing, never only when none is), and the command prints
-    `        only in the acceptance criteria: case_one` under the `DROPPED` tests line.
+    `        only in the acceptance criteria: case_one` under the `DROPPED` tests line; (15f) one
+    AC-only value with none missing: with a spec naming `case_two` and `case_three` and an Acceptance
+    Criteria block holding `case_one`, `tests_missing` is `[]`, `tests_ac_only` is `["case_one"]`, and
+    the milestone is in the report's `tests_ac_only` and not in `tests_dropped`.
 (16) the contract pointer: (16a) a test spec whose line is `- Implement tests satisfying Contract
     §7.1 items (7), (8), (9), (10).`, and one whose line is `- Implement the required properties from
     Contract §7.1.`, each holding none of the clause's values, set `tests_pointer` to that line, and the
@@ -1456,7 +1539,9 @@ REQUIRED tests, each specified by the PROPERTY it asserts:
     test list: case_two  (in the carried section)`, and exits 2 with `1 weak, 1 tests dropped`; a test
     list opened only below the heading is no test list (`tests_carry` 0.0, both values in
     `tests_in_carried`); a line `## Carried from the directive (draft)` splits nothing; the offset is
-    read above the heading (§4.5 (15)'s `Alphatoken` fixture routes the bullet to file 2).
+    read above the heading (§4.5 (15)'s `Alphatoken` fixture routes the bullet to file 2); a scored bullet whose file has no carried
+    section has `delivered` equal to its `carry` (0.5), an unscored one `None`, and the report's is
+    `None`.
 (20) with no carried section the CLI's whole output EQUALS, for a bullet of `alpha_value`,
     `beta_value` and the clause value `case_one` over a milestone holding only `alpha_value`:
     `S: golden carry 33% pooled over 3 value(s) in 1 bullet(s)`, `M1 → file 1: 33% of 3  WEAK`,
@@ -1558,8 +1643,8 @@ which as markup would raise `MarkupError`. REQUIRED, by property: §4.5 (13) and
 ### 7.1 Automated Verification
 
 - `pytest` passes with 0 failures, no timeouts.
-- **Next (§4.1):** the twenty-five REQUIRED properties listed in §4.1.
-- **Session (§4.2):** the REQUIRED properties listed in §4.2, (1)–(11) and 12–29; each role helper's
+- **Next (§4.1):** the twenty-nine REQUIRED properties listed in §4.1.
+- **Session (§4.2):** the REQUIRED properties listed in §4.2, (1)–(11) and 12–32; each role helper's
   defining module is `delta_console.roles` (a callable's `__module__`), none is defined in
   `cli.py`, `session.py` or `delta_console.commands.cycle`, and `_cmd_session` is defined in
   `delta_console.commands.cycle`.
@@ -1665,6 +1750,7 @@ Every test of this directive is in one of these seven test files.
    from delta_console import cli  # DeltaConsoleCore DeltaConsole/cli.main
    from delta_console import session  # DeltaConsoleCore DeltaConsole/session.state
    from delta_console.gate import GateScript  # DeltaConsoleCore DeltaConsole/gate.discovery
+   from delta_console.gate import operator_run_ended  # DeltaConsoleCore DeltaConsole/gate.run_record
    from delta_console.framework import SHELL_GUARD_VAR  # DeltaConsoleCore DeltaConsole/framework.env_isolation
    from delta_console.build_records import CLOSE_PACKET_TRAILER, SUPERSEDED_BY_TRAILER, accepted_fail, console_root, gate_result, planned_stems, satellite_gate_report, satellite_root  # DeltaConsoleCore DeltaConsole/build_records.readers
    from delta_console import workflows  # DeltaConsoleCore DeltaConsole/workflows.next_report
@@ -1677,6 +1763,7 @@ Every test of this directive is in one of these seven test files.
 
 | artifact, by value | producer | producer-side guard |
 |---|---|---|
+| `B/.ai/reports/gate_runs/RUNS.md`, read through `operator_run_ended` | `gate run` (DeltaConsoleCore §4.6) | DeltaConsoleCore §4.6 47, 48 |
 | `B/.ai/SCOPE.json`: an object whose `gates_rerun` is a list of stems | DeltaConsoleCore's scope check at `plan` | Core's REQUIRED test of the record's keys |
 | `<records root>/.ai/reports/anchors/<build>/<stem>.json` | this directive's §4.5 (`write_record`, at `record_path`) | §4.5's record tests |
 | commit trailers `Close-Packet: <build>`, `Superseded-By: <new>` | the close packet (DeltaConsoleCore §9.5) | DeltaConsoleCore §4.2.1's trailer constants and their tests |

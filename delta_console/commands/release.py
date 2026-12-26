@@ -1,8 +1,9 @@
-"""`promote satellite`, `records`, `release`, `publish` and `framework`: a repository's promotion, its build's records, its release and its publication.
+"""`promote satellite`, `promote records`, `promote release`, `promote publish` and `promote
+framework`: a closed build's build-owned paths and records carried into a satellite repository, or
+a closed factory build promoted in place into the framework repository ($0: git and file work only;
+only `promote publish` pushes).
 
-Every dynamic value (a build, a path, a threshold, a branch) reaches `rich` as `Text`, never inside a
-markup string, so a glob class or a style tag renders as given. Each handler imports what it needs
-before it plans, so nothing is imported once `apply_promotion` has begun writing.
+Every data value renders as a literal `Text`, never markup.
 """
 
 import argparse
@@ -14,46 +15,49 @@ from rich.console import Console
 from rich.text import Text
 
 from delta_console.cli import CommandRegistry, resolve_framework_root
+from delta_console.inplace import plan_framework_promotion, promote_framework
+from delta_console.satellite import (
+    apply_docs_release,
+    apply_promotion,
+    apply_publish,
+    apply_records,
+    apply_release,
+    plan_docs_release,
+    plan_promotion,
+    plan_publish,
+    plan_records_commit,
+    plan_release,
+)
+from delta_console.steps import FAIL, PASS, StepResult
 
-_DRY_RUN_LINE = "dry run — nothing written"
-
-
-def _console() -> Console:
-    return Console(emoji=False, highlight=False)
-
-
-def _say(console: Console, line: str) -> None:
-    console.print(Text(line), soft_wrap=True)
+_GIT_TIMEOUT = 60
+_DRY_RUN_NOTE = "dry run — nothing written"
 
 
 def _satellite_repo(repo: Path | None) -> Path:
-    """`--repo`, or the git top level of the current directory; never the current directory itself."""
+    """`--repo`, or the git top level of the current directory; never the directory itself."""
     if repo is not None:
         return Path(repo).resolve()
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=30,
+    done = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=_GIT_TIMEOUT,
+    )
+    top = done.stdout.strip()
+    if done.returncode != 0 or not top:
+        raise ValueError(
+            "not inside a git repository: run from the satellite's working tree or pass --repo"
         )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise ValueError(f"could not run git to find the repository: {exc}") from exc
-    top = result.stdout.strip()
-    if result.returncode != 0 or not top:
-        raise ValueError("not inside a git repository: pass --repo")
     return Path(top).resolve()
 
 
-def _print_plan(console: Console, plan, place: str) -> None:
-    """The plan both promotions show before they write; `place` labels the repository's line."""
-    _say(console, f"Build: {plan.build}")
-    _say(console, f"{place}: {plan.repo}")
-    _say(console, f"Working branch: {plan.manifest.branch}")
-    _say(console, f"Threshold: {plan.manifest.threshold} (the Operator's call)")
-    _say(console, f"Build HEAD: {plan.build_head}")
-    _say(console, f"Close packet: {plan.close_packet}")
+def _say(console: Console, text: str) -> None:
+    console.print(Text(text), soft_wrap=True)
+
+
+def _say_plan_source(console: Console, plan) -> None:
     if plan.plan_source is not None:
         _say(console, f"plan source {plan.plan_source} (Plan-Source)")
     else:
@@ -62,185 +66,94 @@ def _print_plan(console: Console, plan, place: str) -> None:
             f"no Plan-Source: {plan.plan_source_why}; a release publishes the "
             'publish = "plan" paths as the promotion holds them',
         )
+
+
+def _render_records(console: Console, records, *, label: bool) -> None:
+    if label:
+        _say(console, f"Records: {records.summary()}")
+    else:
+        _say(console, records.summary())
+    for item in records.added:
+        _say(console, f"  record {item.path}")
+
+
+def handle_promote_satellite(args: argparse.Namespace) -> int:
+    framework_root = resolve_framework_root(args.framework_root)
+    repo = _satellite_repo(args.repo)
+    plan = plan_promotion(framework_root, args.build, repo)
+    console = Console()
+
+    manifest = plan.manifest
+    _say(console, f"Build: {plan.build}")
+    _say(console, f"Repository: {repo}")
+    _say(console, f"Working branch: {manifest.branch}")
+    _say(console, f"Threshold: {manifest.threshold} (the Operator's call)")
+    _say(console, f"Build HEAD: {plan.build_head}")
+    _say(console, f"Close packet: {plan.close_packet}")
+    _say_plan_source(console, plan)
     triage = plan.triage()
     _say(console, f"Triage: {len(triage)} file(s) the carry deletes or replaces under build-owned paths")
     for line in triage:
         _say(console, line)
     if plan.untracked:
-        _say(console, f"{len(plan.untracked)} untracked file(s) under repository-owned paths, never staged:")
+        _say(
+            console,
+            f"{len(plan.untracked)} untracked file(s) under repository-owned paths, never staged:",
+        )
         for path in plan.untracked:
             _say(console, f"left untracked {path}")
     _say(console, f"carry: {plan.summary()}")
-
-
-def _confirm(question: str, yes: bool, refusal: str) -> None:
-    """Without `-y`: `refusal` off a terminal, and on one a prompt that only `y`/`yes` passes."""
-    if yes:
-        return
-    if not sys.stdin.isatty():
-        raise ValueError(refusal)
-    if input(f"{question} [y/N] ").strip().lower() not in ("y", "yes"):
-        raise ValueError("Aborted by user")
-
-
-def _cmd_promote_satellite(args: argparse.Namespace) -> int:
-    from delta_console.satellite import apply_promotion, plan_promotion
-
-    framework_root = resolve_framework_root(args.framework_root)
-    repo = _satellite_repo(args.repo)
-    plan = plan_promotion(framework_root, args.build, repo)
-    console = _console()
-    _print_plan(console, plan, "Repository")
     if plan.records is not None:
-        _say(console, f"Records: {plan.records.summary()}")
-        for file in plan.records.added:
-            _say(console, f"  record {file.path}")
+        _render_records(console, plan.records, label=True)
+
     if args.dry_run:
-        _say(console, _DRY_RUN_LINE)
+        _say(console, _DRY_RUN_NOTE)
         return 0
-    _confirm(
-        f"Promote {plan.build} into {plan.repo}?",
-        args.yes,
-        "Refusing to promote in a non-interactive environment without -y/--yes",
-    )
-    commit_sha = apply_promotion(plan)
-    _say(console, commit_sha)
+
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise ValueError("Refusing to promote in a non-interactive environment without -y/--yes")
+        answer = input(f"Promote {plan.build} into {repo}? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            raise ValueError("Aborted by user")
+
+    sha = apply_promotion(plan)
+    _say(console, sha)
     _say(
         console,
-        "Next: the satellite's own check on the promoted tree (its persona names it), then "
-        f"deltactl promote release --tag <tag> --repo {repo}",
+        "Next: the satellite's own check on the promoted tree (its persona names it), "
+        f"then deltactl promote release --tag <tag> --repo {repo}",
     )
     return 0
 
 
-def _handle_promote_framework(args: argparse.Namespace) -> int:
-    from delta_console.inplace import plan_framework_promotion, promote_framework
-    from delta_console.steps import FAIL, PASS
-
-    framework_root = resolve_framework_root(args.framework_root)
-    console = _console()
-    plan = None
-    if args.resume_from is None:
-        plan = plan_framework_promotion(framework_root, args.build)
-        _print_plan(console, plan, "Root")
-    else:
-        _say(console, f"resuming at {args.resume_from}: the plan and the refusals are not re-read")
-    if not args.dry_run:
-        _confirm(
-            f"Promote {args.build} into {framework_root}?",
-            args.yes,
-            "Refusing to promote in a non-interactive environment without -y",
-        )
-
-    def render_step(step) -> None:
-        detail = f"  {step.detail}" if step.detail else ""
-        _say(console, f"{step.status:<8}{step.name}{detail}")
-
-    result = promote_framework(
-        framework_root,
-        args.build,
-        plan,
-        dry_run=args.dry_run,
-        stop_after=args.stop_after,
-        resume_from=args.resume_from,
-        on_step=render_step,
-    )
-    if not result.success:
-        failed = next(step.name for step in result.steps if step.status == FAIL)
-        _say(
-            console,
-            f"promote FAILED at {failed}. Nothing is committed until seal:commit. Fix the cause, "
-            f"then re-enter with --resume-from {failed}",
-        )
-        if failed == "carve:write":
-            _say(
-                console,
-                "carve:write cannot resume without the plan: restore the root's working tree, then "
-                "run without --resume-from",
-            )
-        return 2
-    if args.dry_run:
-        _say(console, _DRY_RUN_LINE)
-        return 0
-    if result.status_of("seal:commit") == PASS:
-        _say(console, f"promoted {args.build} into {framework_root} (trailer Promoted-Build: {args.build})")
-        _say(
-            console,
-            "Next: the framework's own check on the promoted tree, then "
-            f"deltactl promote release --tag <tag> --repo {framework_root}",
-        )
-    return 0
-
-
-def _cmd_promote_records(args: argparse.Namespace) -> int:
-    from delta_console.satellite import apply_records, plan_records_commit
-
+def handle_promote_records(args: argparse.Namespace) -> int:
     framework_root = resolve_framework_root(args.framework_root)
     repo = _satellite_repo(args.repo)
     plan = plan_records_commit(framework_root, args.build, repo)
-    console = _console()
+    console = Console()
+
     _say(console, f"Build: {plan.records.build}")
-    _say(console, f"Repository: {plan.records.repo}")
+    _say(console, f"Repository: {repo}")
     _say(console, f"Working branch: {plan.branch}")
     _say(console, f"Close packet: {plan.close_packet}")
-    _say(console, f"Records: {plan.records.summary()}")
-    for file in plan.records.added:
-        _say(console, f"  record {file.path}")
+    _render_records(console, plan.records, label=True)
+
     if args.dry_run:
-        _say(console, _DRY_RUN_LINE)
+        _say(console, _DRY_RUN_NOTE)
         return 0
-    commit_sha = apply_records(plan)
-    _say(console, f"Committed: {commit_sha}")
+
+    sha = apply_records(plan)
+    _say(console, f"Committed: {sha}")
     return 0
 
 
-def _print_claims(console: Console, unread: list[str], claims: list, summary: str) -> None:
-    _say(console, "Claims:")
-    for line in unread:
-        _say(console, line)
-    for claim in claims:
-        _say(console, claim.render())
-    _say(console, summary)
-
-
-def _release_tag(args: argparse.Namespace, repo: Path) -> int:
-    from delta_console.satellite import apply_release, plan_release
-
-    plan = plan_release(repo, args.tag, commit=args.commit)
-    console = _console()
-    _say(console, f"Repository: {plan.repo}")
-    _say(console, f"Tag: {plan.tag}")
-    _say(console, f"Working branch: {plan.branch}")
-    _say(console, f"Release branch: {plan.release}")
-    _say(console, f"Commit: {plan.commit}")
-    _say(console, f"Promotion: {plan.promotion} ({plan.build})")
-    _say(console, f"Published: {len(plan.entries)} path(s)")
-    _say(console, f"Release tip: {plan.tip if plan.tip is not None else 'none: the first release'}")
-    if plan.plan_source:
-        _say(
-            console,
-            f"{plan.plan_entries} of them from Plan-Source {plan.plan_source}, "
-            "the commit the build was planned from",
-        )
-    if plan.plan_note:
-        _say(console, plan.plan_note)
-    _print_claims(console, plan.claims_unread, plan.claims, plan.claims_summary())
-    if args.dry_run:
-        _say(console, _DRY_RUN_LINE)
-        return 0
-    sha = apply_release(plan)
-    _say(console, f"released {plan.tag} as {sha} on {plan.release}; nothing pushed")
-    return 0
-
-
-def _release_docs(args: argparse.Namespace, repo: Path) -> int:
-    from delta_console.satellite import apply_docs_release, plan_docs_release
-
-    plan = plan_docs_release(repo, commit=args.commit)
-    console = _console()
-    _say(console, f"Repository: {plan.repo}")
+def _handle_docs_release(args: argparse.Namespace, repo: Path) -> int:
+    plan = plan_docs_release(repo, args.commit)
+    console = Console()
+    _say(console, f"Repository: {repo}")
     _say(console, "Tag: none: a docs release")
-    _say(console, f"Working branch: {plan.branch}")
+    _say(console, f"Branch: {plan.branch}")
     _say(console, f"Release branch: {plan.release}")
     _say(console, f"Commit: {plan.commit}")
     _say(console, f"Release tip: {plan.tip}")
@@ -250,9 +163,12 @@ def _release_docs(args: argparse.Namespace, repo: Path) -> int:
     _say(console, f"Held for the next release: {len(plan.held)}")
     for path in plan.held or ["none"]:
         _say(console, f"  {path}")
-    _print_claims(console, plan.claims_unread, [], "no references outside the published tree")
+    _say(console, "Claims:")
+    for line in plan.claims_unread:
+        _say(console, line)
+    _say(console, "no references outside the published tree")
     if args.dry_run:
-        _say(console, _DRY_RUN_LINE)
+        _say(console, _DRY_RUN_NOTE)
         return 0
     sha = apply_docs_release(plan)
     _say(
@@ -262,36 +178,58 @@ def _release_docs(args: argparse.Namespace, repo: Path) -> int:
     return 0
 
 
-def _cmd_promote_release(args: argparse.Namespace) -> int:
+def _handle_release(args: argparse.Namespace) -> int:
     repo = _satellite_repo(args.repo)
     if args.docs:
-        return _release_docs(args, repo)
-    return _release_tag(args, repo)
+        return _handle_docs_release(args, repo)
+    plan = plan_release(repo, args.tag, args.commit)
+    console = Console()
+    _say(console, f"Repository: {repo}")
+    _say(console, f"Tag: {plan.tag}")
+    _say(console, f"Branch: {plan.branch}")
+    _say(console, f"Release branch: {plan.release}")
+    _say(console, f"Commit: {plan.commit}")
+    _say(console, f"Promotion: {plan.promotion} ({plan.build})")
+    _say(console, f"Published: {len(plan.entries)} path(s)")
+    if plan.plan_source:
+        _say(
+            console,
+            f"{plan.plan_entries} of them from Plan-Source {plan.plan_source}, "
+            "the commit the build was planned from",
+        )
+    elif plan.plan_note:
+        _say(console, plan.plan_note)
+    _say(console, f"Release tip: {plan.tip if plan.tip is not None else 'none'}")
+    _say(console, "Claims:")
+    for line in plan.claims_unread:
+        _say(console, line)
+    for claim in plan.claims:
+        _say(console, claim.render())
+    _say(console, plan.claims_summary())
+    if args.dry_run:
+        _say(console, _DRY_RUN_NOTE)
+        return 0
+    sha = apply_release(plan)
+    _say(console, f"released {plan.tag} as {sha} on {plan.release}; nothing pushed")
+    return 0
 
 
-def publish_handler(args: argparse.Namespace) -> int:
-    from delta_console.satellite import apply_publish, plan_publish
-
-    # `--framework-root` is carried by the registry and never resolved here.
+def _handle_publish(args: argparse.Namespace) -> int:
     repo = _satellite_repo(args.repo)
-    plan = plan_publish(repo, args.tag, args.remote)
-    console = _console()
-    if plan.tag is not None:
-        _say(console, f"Tag: {plan.tag}")
-    else:
-        _say(console, "Tag: none: the release branch alone")
+    plan = plan_publish(repo=repo, tag=args.tag, remote=args.remote)
+    console = Console()
     _say(console, f"Repository: {plan.repo}")
+    if plan.tag is None:
+        _say(console, "Tag: none: the release branch alone")
     _say(console, f"Remote: {plan.remote} ({plan.remote_url})")
-    _say(console, f"Release tip: {plan.tip}")
-    _say(console, f"Remote branch: now {plan.remote_branch or 'absent'}")
+    _say(console, f"{plan.release} tip: {plan.tip}, remote branch: now {plan.remote_branch or 'absent'}")
     if plan.tag is not None:
-        _say(console, f"Tag object: {plan.tag_object}")
-        _say(console, f"Remote tag: {plan.remote_tag or 'absent'}")
+        _say(console, f"Tag: {plan.tag} ({plan.tag_object}), remote tag: now {plan.remote_tag or 'absent'}")
     if plan.published:
-        if plan.tag is not None:
-            _say(console, f"already published: {plan.remote} holds both refs; nothing pushed")
-        else:
+        if plan.tag is None:
             _say(console, f"already published: {plan.remote} holds the release branch; nothing pushed")
+        else:
+            _say(console, f"already published: {plan.remote} holds both refs; nothing pushed")
         return 0
     _say(console, f"push: {' '.join(plan.argv())}")
     if args.dry_run:
@@ -299,11 +237,85 @@ def publish_handler(args: argparse.Namespace) -> int:
         return 0
     changes = apply_publish(plan)
     for ref, old, new in changes:
-        _say(console, f"{ref}: {old if old else '(none)'} → {new}")
-    if plan.tag is not None:
-        _say(console, f"published {plan.tag} to {plan.remote}")
-    else:
+        _say(console, f"{ref}: {old} → {new}")
+    if plan.tag is None:
         _say(console, f"published {plan.published_branch} to {plan.remote}; no tag")
+    else:
+        _say(console, f"published {plan.tag} to {plan.remote}")
+    return 0
+
+
+def _step_line(result: StepResult) -> str:
+    line = f"{result.status:<8}{result.name}"
+    return f"{line}  {result.detail}" if result.detail else line
+
+
+def _handle_promote_framework(args: argparse.Namespace) -> int:
+    framework_root = resolve_framework_root(args.framework_root)
+    console = Console()
+    plan = None
+    if not args.resume_from:
+        plan = plan_framework_promotion(framework_root, args.build)
+        manifest = plan.manifest
+        _say(console, f"Build: {plan.build}")
+        _say(console, f"Root: {framework_root}")
+        _say(console, f"Working branch: {manifest.branch}")
+        _say(console, f"Threshold: {manifest.threshold} (the Operator's call)")
+        _say(console, f"Build HEAD: {plan.build_head}")
+        _say(console, f"Close packet: {plan.close_packet}")
+        _say_plan_source(console, plan)
+        triage = plan.triage()
+        _say(console, f"Triage: {len(triage)} file(s) the carry deletes or replaces under build-owned paths")
+        for line in triage:
+            _say(console, line)
+        if plan.untracked:
+            _say(
+                console,
+                f"{len(plan.untracked)} untracked file(s) under repository-owned paths, never staged:",
+            )
+            for path in plan.untracked:
+                _say(console, f"left untracked {path}")
+        _say(console, f"carry: {plan.summary()}")
+    else:
+        _say(console, "resuming: the plan and its refusals are not re-read")
+
+    if not args.dry_run and not (args.yes or getattr(args, "y", False)):
+        if not sys.stdin.isatty():
+            raise ValueError("Refusing to promote in a non-interactive environment without -y")
+        answer = input(f"Promote {args.build} into {framework_root}? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            raise ValueError("Aborted by user")
+
+    def show(result: StepResult) -> None:
+        _say(console, _step_line(result))
+
+    result = promote_framework(
+        framework_root,
+        args.build,
+        plan,
+        dry_run=args.dry_run,
+        stop_after=args.stop_after,
+        resume_from=args.resume_from,
+        on_step=show,
+    )
+    if not result.success:
+        failed = next(step.name for step in result.steps if step.status == FAIL)
+        _say(console, "promote FAILED")
+        _say(console, "nothing is committed until seal:commit passes")
+        _say(console, f"re-enter with --resume-from {failed}")
+        return 2
+    if args.dry_run:
+        _say(console, _DRY_RUN_NOTE)
+        return 0
+    if result.status_of("seal:commit") == PASS:
+        _say(console, f"promoted {args.build} into {framework_root} (trailer Promoted-Build: {args.build})")
+        _say(
+            console,
+            "Next: the framework's own check on the promoted tree, "
+            f"then deltactl promote release --tag <tag> --repo {framework_root}",
+        )
+    else:
+        _say(console, "nothing committed: seal:commit did not run")
     return 0
 
 
@@ -311,74 +323,80 @@ def register(registry: CommandRegistry) -> None:
     group = registry.group("promote")
     satellite = group.command(
         "satellite",
-        help="promote a closed build's build-owned paths into the satellite repository ($0, no push)",
-        handler=_cmd_promote_satellite,
+        help="carry a closed build's build-owned paths into its satellite repository ($0)",
+        handler=handle_promote_satellite,
     )
-    satellite.add_argument("--build", required=True, type=str, help="build name under data/")
+    satellite.add_argument("--build", required=True, type=str, help="the build under data/")
     satellite.add_argument(
-        "--repo", type=Path, default=None, help="the satellite repository (default: the git top level)"
-    )
-    satellite.add_argument(
-        "--dry-run", action="store_true", default=False, help="plan and print; write nothing"
+        "--repo", type=Path, default=None, help="the satellite (default: the git top level)"
     )
     satellite.add_argument(
-        "-y", "--yes", action="store_true", default=False, help="promote without the prompt"
+        "--dry-run", action="store_true", default=False, help="plan and print, write nothing"
+    )
+    satellite.add_argument(
+        "-y", "--yes", dest="yes", action="store_true", default=False, help="do not prompt"
     )
     records = group.command(
         "records",
-        help="commit a closed build's milestones and retrospective alone ($0, no push)",
-        handler=_cmd_promote_records,
+        help="commit a closed build's milestones and retrospective alone ($0)",
+        handler=handle_promote_records,
     )
-    records.add_argument("--build", required=True, type=str, help="build name under data/")
+    records.add_argument("--build", required=True, type=str, help="the build under data/")
     records.add_argument(
-        "--repo", type=Path, default=None, help="the satellite repository (default: the git top level)"
+        "--repo", type=Path, default=None, help="the satellite (default: the git top level)"
     )
     records.add_argument(
-        "--dry-run", action="store_true", default=False, help="plan and print; write nothing"
+        "--dry-run", action="store_true", default=False, help="plan and print, write nothing"
     )
     release = group.command(
         "release",
-        help="release the published paths of a promotion on the release branch ($0, no push)",
-        handler=_cmd_promote_release,
+        help="release a promoted satellite's published paths on its release branch ($0, no push)",
+        handler=_handle_release,
     )
-    kind = release.add_mutually_exclusive_group(required=True)
-    kind.add_argument("--tag", type=str, default=None, help="release under this tag")
-    kind.add_argument(
+    mode = release.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--tag", type=str, default=None, help="release the published paths under this tag")
+    mode.add_argument(
         "--docs", action="store_true", default=False, help="release the docs paths alone, with no tag"
     )
     release.add_argument(
-        "--repo", type=Path, default=None, help="the satellite repository (default: the git top level)"
+        "--repo", type=Path, default=None, help="the satellite (default: the git top level)"
     )
     release.add_argument(
         "--commit", type=str, default=None, help="the commit to release (default: the working branch's tip)"
     )
     release.add_argument(
-        "--dry-run", action="store_true", default=False, help="plan and print; write nothing"
+        "--dry-run", action="store_true", default=False, help="plan and print, write nothing"
     )
     publish = group.command(
         "publish",
-        help="push the release branch and, with --tag, its release tag to the release remote",
-        handler=publish_handler,
-    )
-    publish.add_argument("--tag", type=str, default=None, help="publish this release tag with the branch")
-    publish.add_argument("--remote", required=True, type=str, help="the remote to push to")
-    publish.add_argument(
-        "--repo", type=Path, default=None, help="the satellite repository (default: the git top level)"
+        help="push a released satellite's release branch and tag to its remote, atomically",
+        handler=_handle_publish,
     )
     publish.add_argument(
-        "--dry-run", action="store_true", default=False, help="plan and print; push nothing"
+        "--tag", type=str, default=None, help="the release's tag (default: the release branch alone)"
+    )
+    publish.add_argument("--remote", required=True, type=str, help="the remote to publish to")
+    publish.add_argument(
+        "--repo", type=Path, default=None, help="the satellite (default: the git top level)"
+    )
+    publish.add_argument(
+        "--dry-run", action="store_true", default=False, help="plan and print, push nothing"
     )
     framework = group.command(
         "framework",
         help="promote a closed framework build in place into the framework root and commit it once",
         handler=_handle_promote_framework,
     )
-    framework.add_argument("--build", required=True, type=str, help="build name under data/")
+    framework.add_argument("--build", required=True, type=str, metavar="<b>", help="the build under data/")
     framework.add_argument(
-        "--dry-run", action="store_true", default=False, help="plan and print; write nothing"
+        "--dry-run", action="store_true", default=False, help="plan and print, write nothing"
     )
     framework.add_argument(
-        "-y", "--yes", action="store_true", default=False, help="promote without the prompt"
+        "-y", "--yes", dest="yes", action="store_true", default=False, help="do not prompt"
     )
-    framework.add_argument("--stop-after", type=str, default=None, help="stop after this step or phase")
-    framework.add_argument("--resume-from", type=str, default=None, help="resume at this step or phase")
+    framework.add_argument(
+        "--stop-after", type=str, default=None, metavar="<s>", help="stop after this step or phase (the last match)"
+    )
+    framework.add_argument(
+        "--resume-from", type=str, default=None, metavar="<s>", help="start at this step or phase (the first match)"
+    )

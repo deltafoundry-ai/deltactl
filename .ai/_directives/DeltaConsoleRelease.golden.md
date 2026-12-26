@@ -33,6 +33,8 @@ literal rendering are cross-cutting CLI discipline every milestone respects, so 
    - NO suite, install, container or venv, and NEVER a push;
    - the satellite profile is build-owned `drop`/`build` or repository-owned `carry`/`parent`,
      NOTHING else, and every rule states `publish`;
+   - `-y` means no prompt at all, on a terminal or off; without it a terminal is asked
+     `Promote <build> into <repo>? [y/N]`, and no terminal is refused;
    - every refusal of `plan_promotion` comes before any write, in §4.2's order: a build NAME
      directly under `data/`, its `.ai/source_root` resolving to the repository, the repository on
      its working branch and clean but for untracked files under repository-owned paths
@@ -141,14 +143,16 @@ literal rendering are cross-cutting CLI discipline every milestone respects, so 
      branch, a remote tag at another object, a non-fast-forward (or a remote tip it lacks), and a
      remote holding one ref at the push's value but not the other (a tag behind the tip, pushed
      alone, is allowed); both refs already there is `already published`, exit 0;
-   - after the push it reads both refs back and prints old → new; it NEVER adds a remote, and no
+   - it refuses a remote whose push URLs are not exactly its fetch URL, BEFORE reading it;
+   - after the push it reads both refs back and prints old → new; a read-back that FAILS raises saying
+     the push succeeded, NEVER the bare `ls-remote` error; it NEVER adds a remote, and no
      other command runs it;
    - with NO `--tag` it pushes the release branch ALONE, fast-forward only, and REFUSES when any
      commit the remote lacks is not a docs release (`Docs-Source`), naming its tag.
 
    Tests (one test per case, every fixture by value, named by the builder; each refusal its own
    case): the properties carried below; of property 36, only the `promote publish` case.
-   *Carry:* §7.1 [`promote publish`] 19, 67–68, 75, 82; §7.1 [Directives] 36
+   *Carry:* §7.1 [`promote publish`] 19, 67–68, 75, 82, 84–85; §7.1 [Directives] 36
    *Carry:* §8.2 1
    `@produces: DeltaConsole/satellite.publish` `@produces: DeltaConsole/commands.release_publish`
 
@@ -179,8 +183,8 @@ literal rendering are cross-cutting CLI discipline every milestone respects, so 
      through M1's `promotion_message` (`Plan-Source` included), ending `Promoted-Build: <build>`; an untracked repository-owned file stays untracked; a staged
      path it did not stage (one `git add`ed by hand before `--resume-from seal:commit`) raises
      `ValueError` naming it, NEVER committed;
-   - `--resume-from` runs with no plan and re-reads no refusal; a window reaching `carve:write`
-     with no plan fails.
+   - `--resume-from` runs with no plan and re-reads no refusal, but a live resumed run still asks
+     unless `-y`, as a planned one does; a window reaching `carve:write` with no plan fails.
 
    Tests (one test per case, every fixture by value, on a real git framework repository with its
    build in `data/`; Promote's `promote_build.run` replaced for every command but `git`, and
