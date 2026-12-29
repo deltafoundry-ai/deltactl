@@ -73,7 +73,7 @@ functional gate, intentionally mapped to no milestone.)
    below, §7.1 [Flat layout] 1–4 included.
    *Carry:* §7.1 [Verdict] 1; §7.1 [Tier 1 extraction] 1–2; §7.1 [Tier 1b extraction] 1–4
    *Carry:* §7.1 [Tier 1b through] 1; §7.1 [Tier 2] 1; §7.1 [Prose] 1–4
-   *Carry:* §7.1 [Detector] 1–5; §7.1 [Commands] 1–4; §7.1 [The build's prose root] 1–2
+   *Carry:* §7.1 [Detector] 1–6; §7.1 [Commands] 1–4; §7.1 [The build's prose root] 1–2
    *Carry:* §7.1 [Flat layout] 1–4; §7.1 [Literal rendering] 1, 7
    *Carry:* §8.2 1
    `@produces: DeltaConsole/promotion.detector` `@produces: DeltaConsole/promotion.tier1_constants` `@produces: DeltaConsole/promotion.tier1b_comparisons` `@produces: DeltaConsole/promotion.tier2_symbols` `@produces: DeltaConsole/promotion.suppression` `@produces: DeltaConsole/commands.promote_gaps` `@produces: DeltaConsole/commands.promote_check`
@@ -103,7 +103,7 @@ functional gate, intentionally mapped to no milestone.)
      missing `.env` key or `name:` line; `carve:rewrite_env` rewrites `HOST_PROJECT_ROOT` ONLY,
      NEVER `LANGCHAIN_PROJECT`, and SKIPS a symlinked `.env` with a note, NEVER writing through it;
      a `.env` with no `HOST_PROJECT_ROOT` line passes with `no HOST_PROJECT_ROOT line in .env —
-     nothing repointed`, writing nothing, NEVER claiming `HOST_PROJECT_ROOT repointed`;
+     nothing repointed`, writing nothing, NEVER claiming `HOST_PROJECT_ROOT repointed to <dest>`;
    - `carve:rewrite_compose` injects the `/app/data` mount only when the text holds no
      `:/app/data` at all: a factory compose file spells it `${HOST_PROJECT_ROOT}/data:/app/data`,
      so testing for `<dest>/data:/app/data` writes a second mount into every parent (REQUIRED test,
@@ -170,6 +170,10 @@ functional gate, intentionally mapped to no milestone.)
    `docker_rebuild(dest)`, `container_poetry_install(dest, module)`, `verify_host_import(dest)`
    and `verify_container_import(dest)`, each returning its step's detail.
 
+   *Settled:* the genesis commit uses the Operator's git identity and needs no fallback: with none
+   configured git refuses it and the step fails naming that. Whether a build is native is read from
+   the source, since the moved copy always looks native. Neither needs a declaration.
+
    Tests (one test per case, every fixture by value), each named by the builder: every executor
    item below, each LETTERED sub-item a case of its own with its fixture as the item gives it,
    never one test per property that states the claim. M4 builds executor 6 (e) (it needs a
@@ -208,6 +212,9 @@ functional gate, intentionally mapped to no milestone.)
    it); every other unknown top-level key still raises. `publish` is `true`, `false` or the string
    `"plan"` (`PUBLISH_PLAN`), NEVER any other string; `docs` is a boolean, `true` ONLY on a
    `source = "parent"`, `publish = true` rule.
+
+   *Settled:* a finding's detail text is the builder's wherever the contract gives none by value: a
+   finding is identified by its kind and subject. Any wording is accepted without a declaration.
 
    Tests (one test per case, every fixture by value), each named by the builder: every item
    below.
@@ -301,6 +308,9 @@ functional gate, intentionally mapped to no milestone.)
      function, never only its `docker compose` call; only the restart property runs the real step,
      with `subprocess.run` faked for `docker compose` and `docker ps`.
 
+   *Settled:* the carved path set renames the packages of the modules the carve moves, and no other
+   module's, because it predicts what the carve writes. This needs no declaration.
+
    Tests (one test per case, every fixture by value), each named by the builder: every carry item
    below, each LETTERED sub-item a case of its own; of the executor items below, only 6 (e), 8's
    with-parent shape up to `carry:restart_container` (its 21 names asserted as a prefix, since M5
@@ -362,6 +372,10 @@ functional gate, intentionally mapped to no milestone.)
      file), NEVER `SyntaxError` alone;
    - a test's line is its node's `lineno`, the `def` line, never a decorator's;
    - never import a test file.
+
+   *Settled:* this command module does not take Core's build-flag helper, which its import list omits.
+   A missing build may be refused by argparse or by Core: both exit 2. Either is accepted without a
+   declaration.
 
    Tests (one test per case, every fixture by value), each named by the builder: every item
    below; and §5.1's Core §4.1's subcommand-flag case (1) over this directive's six `promote`

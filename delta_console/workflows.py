@@ -1,8 +1,4 @@
-"""The host-orchestrated workflow commands: `init`, `plan` and `run`.
-
-Each handler is given the framework root its dispatcher resolved, then calls `preflight` (sync) and
-streams the factory's script through `run_script`. No factory Python is imported.
-"""
+"""The `init`, `plan` and `run` workflows over the framework boundary."""
 
 import re
 from collections.abc import Callable
@@ -19,9 +15,9 @@ from delta_console.framework import (
 )
 from delta_console.gitflow import (
     PLAN_THREAD_TRAILER,
-    SOURCE_COMMIT_TRAILER,
     _git,
     _reason,
+    _source_status,
     create_delta_branch,
     ensure_on_main_clean,
     locate_directive,
@@ -30,262 +26,267 @@ from delta_console.gitflow import (
     scaffold_commit,
     source_commit,
     source_has_commit,
-    source_status,
 )
-from delta_console.scope import ScopeResult, scope_check, write_scope
+from delta_console.scope import scope_check, write_scope
 from delta_console.seed import apply_seed, parse_scope, plan_seed
 from delta_console.session import load_session, update_session
 
-# The reporter a later directive installs: `(framework_root, project) -> lines to print`.
+# A later directive sets this; with None there is no report.
 NEXT_REPORT: Callable[[Path, str], list[str]] | None = None
 
+_ROOT_LINE = re.compile(r"^HOST_PROJECT_ROOT=.*$", re.MULTILINE)
 _THREAD_PREFIX = "Thread: "
-_HOST_ROOT_LINE = re.compile(r"^HOST_PROJECT_ROOT=.*$", re.MULTILINE)
-
-
-def echo(line: str) -> None:
-    print(line, flush=True)
 
 
 def print_next(framework_root: Path, project: str) -> None:
-    """Print the reporter's lines; nothing when no reporter is installed."""
-    if NEXT_REPORT is None:
-        return
-    for line in NEXT_REPORT(framework_root, project):
-        print(line)
+    if NEXT_REPORT is not None:
+        for line in NEXT_REPORT(framework_root, project):
+            print(line)
 
 
 def seed_target_env(framework_root: Path, name: str) -> Path:
-    """Write `<root>/data/<name>/.env`: the framework `.env` with `HOST_PROJECT_ROOT` overridden."""
-    target_env = Path(framework_root) / "data" / name / ".env"
-    host_line = f"HOST_PROJECT_ROOT={Path(framework_root) / 'data' / name}"
-    framework_env = Path(framework_root) / ".env"
-    if not framework_env.is_file():
-        target_env.write_text(host_line + "\n", encoding="utf-8")
-        return target_env.resolve()
-    content = framework_env.read_text(encoding="utf-8")
-    content, count = _HOST_ROOT_LINE.subn(lambda m: host_line, content)
-    if count == 0:
-        if content and not content.endswith("\n"):
-            content += "\n"
-        content += host_line + "\n"
-    target_env.write_text(content, encoding="utf-8")
-    return target_env.resolve()
+    """Write the target's `.env`: the framework's, with `HOST_PROJECT_ROOT` set to the target.
+
+    The sole writer of that file. The target directory must already exist.
+    """
+    target = framework_root.resolve() / "data" / name
+    root_line = f"HOST_PROJECT_ROOT={target}"
+    framework_env = framework_root / ".env"
+    if not framework_env.exists():
+        content = f"{root_line}\n"
+    else:
+        content = framework_env.read_text(encoding="utf-8")
+        if _ROOT_LINE.search(content):
+            # A callable: a backslash in the path is no escape and no group reference.
+            content = _ROOT_LINE.sub(lambda _: root_line, content)
+        else:
+            if content and not content.endswith("\n"):
+                content += "\n"
+            content += f"{root_line}\n"
+    env_path = target / ".env"
+    env_path.write_text(content, encoding="utf-8")
+    return env_path
 
 
-def _template_names(scaffold: Path) -> list[str]:
-    if not scaffold.is_dir():
-        return []
-    return sorted(path.name for path in scaffold.iterdir() if path.is_dir())
-
-
-def source_template(source: Path | str, template: str | None = None) -> str:
-    """The scaffold template `init` forwards: the named one, or the source's only one."""
-    source_path = Path(source).resolve()
-    scaffold = source_path / "scaffold"
-    names = _template_names(scaffold)
-    listed = ", ".join(names) if names else "none"
+def source_template(source: Path | str, template: str | None) -> str:
+    """The template of `source` that `init` is to use; `ValueError` if it names none."""
+    scaffold = Path(source) / "scaffold"
+    names = sorted(p.name for p in scaffold.iterdir() if p.is_dir()) if scaffold.is_dir() else []
+    listed = ", ".join(names) or "none"
     if template is not None:
         if not (scaffold / template).is_dir():
             raise ValueError(
-                f"{source_path}/scaffold/{template} does not exist: init.py would make a bare "
-                f"project (templates in {source_path}/scaffold: {listed})"
+                f"{source}/scaffold/{template} does not exist: init.py would make a bare project "
+                f"(templates in {source}/scaffold: {listed})"
             )
         return template
-    if len(names) == 1:
-        return names[0]
-    raise ValueError(
-        f"{source_path} holds {len(names)} templates under scaffold/ ({listed}): "
-        f"name one with --template"
-    )
+    if len(names) != 1:
+        raise ValueError(
+            f"{source} holds {len(names)} templates under scaffold/ ({listed}): "
+            "name one with --template"
+        )
+    return names[0]
 
 
 async def cmd_init(
     name: str,
-    framework_root: Path,
+    root: Path,
     *,
     source: str | None = None,
     template: str | None = None,
+    echo: Callable[[str], None] = print,
     scope: str | None = None,
 ) -> int:
-    extra: list[str] = []
-    seed_plan = None
-    if scope is not None and source is None:
-        raise ValueError("--scope needs --source: a scoped build is seeded from a checkout")
+    init_args = ["--name", name, "--no-runtime"]
     if source is not None:
-        source_path = Path(source).resolve()
-        if source_path == Path(framework_root).resolve():
+        resolved_source = Path(source).resolve()  # against the operator's cwd, not the root
+        if resolved_source == root.resolve():
             raise ValueError(
-                f"{source_path} is the framework root: a framework build takes no --source; "
-                f"omit it"
+                f"{root.resolve()} is the framework root: a framework build takes no --source; "
+                "omit it"
             )
-        selected = source_template(source_path, template)
-        extra = ["--source", str(source_path), "--template", selected]
-        if scope is not None:
-            seed_plan = plan_seed(source_path, parse_scope(scope))
-    elif template is not None:
-        extra = ["--template", template]
+        template = source_template(resolved_source, template)
+        init_args += ["--source", str(resolved_source)]
+    if template is not None:
+        init_args += ["--template", template]
 
-    preflight(framework_root, "init")
-    rc = await run_script(framework_root, "init", ["--name", name, "--no-runtime", *extra], echo)
-    if rc != 0:
-        return rc
+    seed = None
+    if scope is not None:  # every refusal of the seed comes before anything is made
+        if source is None:
+            raise ValueError("--scope needs --source: a scoped build is seeded from a checkout")
+        seed = plan_seed(Path(source).resolve(), parse_scope(scope))
 
-    env_path = seed_target_env(framework_root, name)
-    print(f"seeded {env_path}")
+    preflight(root, "init")
+    code = await run_script(root, "init", init_args, echo)
+    if code != 0:
+        return code
+    env_path = seed_target_env(root, name)
 
-    target_dir = Path(framework_root) / "data" / name
-    if (target_dir / ".git").is_dir():
-        scaffold_commit(target_dir)
-    if seed_plan is not None:
-        if not (target_dir / ".git").exists():
-            raise RuntimeError(
-                f"{target_dir} is not a git repository: a scoped build needs its seed commit"
-            )
-        commit = apply_seed(target_dir, seed_plan)
-        print(
-            f"seeded {len(seed_plan.carried)} carried file(s) for {','.join(seed_plan.scope)} "
-            f"from {seed_plan.source} at {seed_plan.head[:12]}: {commit[:12]}"
+    target = root / "data" / name
+    # Before the install: a failed one must still leave the commit `plan` needs.
+    if (target / ".git").is_dir():
+        scaffold_commit(target)
+    elif seed is not None:
+        raise RuntimeError(
+            f"{target} is not a git repository: a scoped build needs its seed commit"
         )
-    if host_direct(target_dir):
-        install_rc = await venv_install(target_dir, echo)
-        if install_rc != 0:
-            print(
-                f"[FAILED] venv install exited {install_rc}\n"
-                f"Remedy: python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'"
-            )
-            return install_rc
+    if seed is not None:
+        commit = apply_seed(target, seed)
+        echo(
+            f"seeded {len(seed.carried)} carried file(s) for {','.join(seed.scope)} from "
+            f"{seed.source} at {seed.head[:12]}: {commit[:12]}"
+        )
+    if host_direct(target):
+        code = await venv_install(target, echo)
+        if code != 0:
+            echo(f"[FAILED] venv install exited {code}")
+            echo(f"In {target}: python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'")
+            return code
     else:
-        install_rc = await host_install(target_dir, echo)
-        if install_rc != 0:
-            print(f"[FAILED] poetry install exited {install_rc}\nRemedy: poetry install in target")
-            return install_rc
+        code = await host_install(target, echo)
+        if code != 0:
+            echo(f"[FAILED] poetry install exited {code}")
+            echo(f"In {target}: poetry install")
+            return code
 
-    print("Next: deltactl plan")
+    echo(f"Seeded {env_path}")
+    echo("Next: deltactl plan")
     return 0
 
 
-def _short(sha: str | None) -> str:
-    return "uncommitted changes" if sha is None else sha[:7]
+def _uncommitted(directive: str, source: Path, files: list[str]) -> str:
+    """Why `plan` refuses a directive whose files the source's `HEAD` does not hold."""
+    why = ", ".join(_source_status(source, files).stdout.splitlines())
+    if not why:
+        if source_has_commit(source):
+            why = f"HEAD holds no {files[0]}"
+        else:
+            why = "git found no commit there"
+    return f"{directive} is not committed in {source}: {why}; commit it before planning"
 
 
-def _refuse_uncommitted(source: Path, files: list[str], stem: str) -> None:
-    """Raise the reason `source_commit` found no commit for a directive's files."""
-    status = source_status(source, files)
-    lines = [line for line in status.stdout.splitlines() if line.strip()] if status.returncode == 0 else []
-    if lines:
-        raise RuntimeError(
-            f"directive {stem} in {source} is not committed: {'; '.join(lines)}; "
-            f"commit it before planning"
-        )
-    if source_has_commit(source):
-        raise RuntimeError(
-            f"directive {stem} in {source}: HEAD holds no {files[0]}; commit it before planning"
-        )
-    raise RuntimeError(
-        f"directive {stem} in {source}: git found no commit there; commit it before planning"
-    )
+async def _check_carry(
+    framework_root: Path, directives: list[str], echo: Callable[[str], None]
+) -> int:
+    """Run the carry check on each directive with a golden sidecar; return a failure's code."""
+    for directive in directives:
+        stem = Path(directive).stem
+        if not (framework_root / directive).with_suffix(".golden.md").is_file():
+            echo(f"[deltactl plan] carry check skipped for {stem}: no golden sidecar")
+            continue
+        code = await run_script(framework_root, "check_carry", ["--directive", directive], echo)
+        if code != 0:
+            echo(
+                f"[deltactl plan] carry check failed for {stem} (exit {code}): "
+                "no branch made, no planner run"
+            )
+            return code
+    return 0
 
 
 async def cmd_plan(
     directives: list[str],
     name: str,
     framework_root: Path,
-    *,
-    scope: Callable[[Path, list[str]], ScopeResult | None] = scope_check,
+    echo: Callable[[str], None] = print,
+    scope: Callable = scope_check,
 ) -> int:
-    root = Path(framework_root)
-    flag = preflight_flag(root, "plan")
-    project_dir = root / "data" / name
+    """Plan each directive on one new delta branch of the build, one commit each."""
+    # Every refusal comes before the branch: a failed one must leave none behind.
+    flag = preflight_flag(framework_root, "plan")
+    project_dir = framework_root / "data" / name
     ensure_on_main_clean(project_dir)
 
-    located = [locate_directive(root, project_dir, d) for d in directives]
-    sources = [planned_source(root, project_dir, d) for d in located]
-    for d, source in zip(located, sources):
+    plans = []
+    for given in directives:
+        directive = locate_directive(framework_root, project_dir, given)
+        plans.append((directive, planned_source(framework_root, project_dir, directive)))
+    for directive, source in plans:
         if source is not None and source_commit(*source) is None:
-            _refuse_uncommitted(source[0], source[1], Path(d).stem)
-
-    scope_res = scope(project_dir, [Path(d).stem for d in directives])
-    if scope_res is not None:
-        base = scope_res.plan_source[:12] if scope_res.plan_source else "none"
-        print(
-            f"[deltactl plan] scope: seeded for {', '.join(scope_res.seed.scope)} at "
-            f"{scope_res.seed.source[:12]}; base {base}; "
-            f"changed: {', '.join(scope_res.changed) or 'none'}; "
-            f"consumers: {', '.join(scope_res.consumers) or 'none'}; "
-            f"minimal: {', '.join(scope_res.minimal) or 'none'}"
+            raise RuntimeError(_uncommitted(directive, *source))
+    scoped = scope(project_dir, [Path(d).stem for d in directives])
+    if scoped is not None:
+        echo(
+            f"[deltactl plan] scope: seeded for {', '.join(scoped.seed.scope)} at "
+            f"{scoped.seed.source[:12]}; base "
+            f"{scoped.plan_source[:12] if scoped.plan_source else 'none'}; "
+            f"changed: {', '.join(scoped.changed) if scoped.changed else 'none'}; "
+            f"consumers: {', '.join(scoped.consumers) if scoped.consumers else 'none'}; "
+            f"minimal: {', '.join(scoped.minimal) if scoped.minimal else 'none'}"
         )
-        if scope_res.gates_rerun:
-            print(
-                f"[deltactl plan] gates to run again (§7.2 changed): "
-                f"{', '.join(scope_res.gates_rerun)}"
+        if scoped.gates_rerun:
+            echo(
+                "[deltactl plan] gates to run again (§7.2 changed): "
+                f"{', '.join(scoped.gates_rerun)}"
             )
-
-    for d in located:
-        stem = Path(d).stem
-        golden = Path(d).with_suffix(".golden.md")
-        if not golden.is_absolute():
-            golden = root / golden
-        if not golden.is_file():
-            print(f"[deltactl plan] carry check skipped for {stem}: no golden sidecar")
-            continue
-        rc = await run_script(root, "check_carry", ["--directive", d], echo)
-        if rc != 0:
-            print(
-                f"[deltactl plan] carry check failed for {stem} (exit {rc}): "
-                f"no branch made, no planner run"
-            )
-            return rc
+    code = await _check_carry(framework_root, [directive for directive, _ in plans], echo)
+    if code != 0:
+        return code
 
     create_delta_branch(project_dir, name)
-    if scope_res is not None:
-        write_scope(project_dir, scope_res)
+    if scoped is not None:
+        write_scope(project_dir, scoped)  # the first `plan:` commit holds it
+    for directive, source in plans:
+        code = await _plan_one(framework_root, name, directive, source, flag, echo)
+        if code != 0:
+            return code
 
-    for d, source in zip(located, sources):
-        stem = Path(d).stem
-        before = source_commit(*source) if source is not None else None
-        captured: list[str] = []
-
-        def collector(line: str) -> None:
-            echo(line)
-            if line.startswith(_THREAD_PREFIX):
-                thread = line[len(_THREAD_PREFIX) :].strip()
-                if thread:
-                    captured.append(thread)
-                    update_session(project=name, directive=d, thread=thread)
-
-        rc = await run_script(root, "plan", ["--directive", d, flag, name], collector)
-        if rc != 0:
-            return rc
-
-        trailers: list[str] = []
-        if source is not None:
-            after = source_commit(*source)
-            if before is not None and before == after:
-                trailers.append(f"{SOURCE_COMMIT_TRAILER}: {before}")
-            else:
-                print(
-                    f"{source[0]} changed during the plan of {stem} "
-                    f"({_short(before)} -> {_short(after)}): no Source-Commit recorded"
-                )
-        if captured:
-            trailers.append(f"{PLAN_THREAD_TRAILER}: {captured[-1]}")
-
-        added = _git(project_dir, ["add", "-A"])
-        if added.returncode != 0:
-            raise RuntimeError(f"git add -A failed in {project_dir}: {_reason(added)}")
-        message = ["commit", "-m", f"plan: {stem}"]
-        if trailers:
-            message += ["-m", "\n".join(trailers)]
-        committed = _git(project_dir, message)
-        if committed.returncode != 0:
-            raise RuntimeError(f"git commit failed in {project_dir}: {_reason(committed)}")
-
-    print(f"milestones: {project_dir / '.ai' / 'milestones'}")
+    echo(f"Milestones: {project_dir / '.ai' / 'milestones'}")
     if NEXT_REPORT is not None:
-        print_next(root, name)
+        print_next(framework_root, name)
     else:
-        print(f"Next: deltactl run --build {name}")
+        echo(f"Next: deltactl run --build {name}")
+    return 0
+
+
+async def _plan_one(
+    framework_root: Path,
+    name: str,
+    directive: str,
+    source: tuple[Path, list[str]] | None,
+    flag: str,
+    echo: Callable[[str], None],
+) -> int:
+    """Run the planner on one directive and commit its plan; a non-zero code commits nothing."""
+    project_dir = framework_root / "data" / name
+    stem = Path(directive).stem
+    threads: list[str] = []
+
+    def collect(line: str) -> None:
+        echo(line)
+        if line.startswith(_THREAD_PREFIX):
+            thread = line.removeprefix(_THREAD_PREFIX).strip()
+            threads.append(thread)
+            update_session(project=name, directive=directive, thread=thread)
+
+    before = source_commit(*source) if source is not None else None
+    code = await run_script(
+        framework_root, "plan", ["--directive", directive, flag, name], collect
+    )
+    if code != 0:
+        return code
+
+    trailers = []
+    if source is not None:
+        after = source_commit(*source)
+        if before is not None and before == after:
+            trailers.append(f"Source-Commit: {before}")
+        else:
+            was, now = (sha[:7] if sha else "uncommitted changes" for sha in (before, after))
+            echo(
+                f"{source[0]} changed during the plan of {stem} ({was} -> {now}): "
+                "no Source-Commit recorded"
+            )
+    if threads and threads[-1]:
+        trailers.append(f"{PLAN_THREAD_TRAILER}: {threads[-1]}")
+
+    commit = ["commit", "-m", f"plan: {stem}"]
+    if trailers:
+        commit += ["-m", "\n".join(trailers)]
+    for step, args in (("add -A", ["add", "-A"]), ("commit", commit)):
+        result = _git(project_dir, args)
+        if result.returncode != 0:
+            raise RuntimeError(f"git {step} failed in {project_dir}: {_reason(result)}")
     return 0
 
 
@@ -298,42 +299,42 @@ async def cmd_run(
     model: str | None = None,
     effort: str | None = None,
     phase1_effort: str | None = None,
+    echo: Callable[[str], None] = print,
 ) -> int:
     session = load_session()
-    if not name:
-        name = session.get("project")
+    name = name or session["project"]
     if not name:
         raise ValueError("no project")
-    if not thread:
-        thread = planned_thread(Path(framework_root) / "data" / name)
-    if not thread and session.get("project") == name:
-        thread = session.get("thread")
+    # The build's own record of its plan outranks the session, which follows the cwd.
+    thread = thread or planned_thread(framework_root / "data" / name)
+    # Only this build's thread: another project's is never lent.
+    if not thread and session["project"] == name:
+        thread = session["thread"]
     if not thread:
         raise ValueError(f"no thread recorded for {name} — plan it first or pass --thread")
 
     flag = preflight_flag(framework_root, "foreman")
-
-    target_dir = Path(framework_root) / "data" / name
-    if host_direct(target_dir):
-        echo(f"{target_dir} has no docker-compose.yml: a host-direct build, no container to start")
+    target = framework_root / "data" / name
+    if host_direct(target):
+        echo(f"{target} has no docker-compose.yml: a host-direct build, no container to start")
     else:
-        up_rc = await compose_up(target_dir, echo)
-        if up_rc != 0:
-            return up_rc
+        up_code = await compose_up(target, echo)
+        if up_code != 0:
+            return up_code
 
+    # Passed through as given: the factory's foreman owns precedence and defaults.
     foreman_args = ["--thread", thread, flag, name]
-    if phase1_model is not None:
-        foreman_args += ["--phase1-model", phase1_model]
-    if phase1_model_map is not None:
-        foreman_args += ["--phase1-model-map", phase1_model_map]
-    if model is not None:
-        foreman_args += ["--model", model]
-    if effort is not None:
-        foreman_args += ["--effort", effort]
-    if phase1_effort is not None:
-        foreman_args += ["--phase1-effort", phase1_effort]
+    for option, value in (
+        ("--phase1-model", phase1_model),
+        ("--phase1-model-map", phase1_model_map),
+        ("--model", model),
+        ("--effort", effort),
+        ("--phase1-effort", phase1_effort),
+    ):
+        if value is not None:
+            foreman_args += [option, value]
 
-    rc = await run_script(framework_root, "foreman", foreman_args, echo)
-    if rc in (0, 2):
+    code = await run_script(framework_root, "foreman", foreman_args, echo)
+    if code in (0, 2):
         print_next(framework_root, name)
-    return rc
+    return code

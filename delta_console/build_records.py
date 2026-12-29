@@ -1,4 +1,4 @@
-"""Read-only readers for the records a directive run leaves in a build."""
+"""Readers of what a build records about itself. Nothing here writes."""
 
 import re
 from pathlib import Path
@@ -6,18 +6,19 @@ from pathlib import Path
 CLOSE_PACKET_TRAILER = "Close-Packet"
 SUPERSEDED_BY_TRAILER = "Superseded-By"
 
-_SOURCE_RECORD = Path(".ai") / "source_root"
-_LEGACY_SATELLITE_PERSONA = "blueprints/personas/CONSOLE_ARCHITECT.md"
 _ACCEPTED_RE = re.compile(r"^\*\*Accepted by the Operator:\*\*[ \t]*(.*)$", re.MULTILINE)
-_RESULT_RE = re.compile(r"\*\*Overall Result:\*\*[ \t]*([A-Z]+)")
+_SOURCE_RECORD = Path(".ai") / "source_root"
+_LEGACY_SATELLITE_PERSONA = Path("blueprints/personas/CONSOLE_ARCHITECT.md")
 
 
 def gate_result(report: str) -> str:
-    match = _RESULT_RE.search(report)
+    """The word after `**Overall Result:**` in a gate report, else `UNREADABLE`."""
+    match = re.search(r"\*\*Overall Result:\*\*\s*([A-Z]+)", report)
     return match.group(1) if match else "UNREADABLE"
 
 
 def accepted_fail(report: str) -> str | None:
+    """The reason the Operator accepted a failed gate for, if the report gives one."""
     match = _ACCEPTED_RE.search(report)
     if match is None:
         return None
@@ -26,32 +27,32 @@ def accepted_fail(report: str) -> str | None:
 
 
 def planned_stems(project_dir: Path) -> list[str]:
+    """The stems of the build's `.ai/milestones/MILESTONE_PLAN_<stem>.md` overlays, sorted."""
     milestones = project_dir / ".ai" / "milestones"
     if not milestones.is_dir():
         return []
-    prefix = "MILESTONE_PLAN_"
     return sorted(
-        path.name[len(prefix) : -len(".md")]
-        for path in milestones.glob(f"{prefix}*.md")
-        if path.is_file()
+        path.stem.removeprefix("MILESTONE_PLAN_")
+        for path in milestones.glob("MILESTONE_PLAN_?*.md")
     )
 
 
 def console_root() -> Path:
+    """The checkout the running console is installed from."""
     return Path(__file__).resolve().parent.parent
 
 
 def satellite_root(project_dir: Path) -> Path | None:
+    """The satellite checkout a build was made from, or None for a factory build."""
     record = project_dir / _SOURCE_RECORD
     if record.is_file():
-        text = record.read_text(encoding="utf-8").strip()
-        if text:
-            return Path(text)
-        # An empty record is no record: fall through to the pre-record rule.
-    if (
-        not (project_dir / "docker-compose.yml").exists()
-        and (project_dir / _LEGACY_SATELLITE_PERSONA).is_file()
-    ):
+        source = record.read_text(encoding="utf-8").strip()
+        if source:  # a blank record is no record: Path("") would name the cwd
+            return Path(source)
+    if (project_dir / "docker-compose.yml").exists():
+        return None
+    # A console build from before the record existed.
+    if (project_dir / _LEGACY_SATELLITE_PERSONA).exists():
         return console_root()
     return None
 

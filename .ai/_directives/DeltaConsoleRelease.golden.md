@@ -65,10 +65,14 @@ literal rendering are cross-cutting CLI discipline every milestone respects, so 
    `plan: `, its first word NEVER required to be a planned stem (`plan: Release, <build> plan
    review rows R1-R10`); every rule's `publish` is `true`, `false` or `"plan"`.
 
+   *Settled:* a missing build may be refused by argparse or by Core: both exit 2, and Core's
+   build-flag helper is not on this directive's import list. Either is accepted without a
+   declaration.
+
    Tests (one test per case, every fixture by value, named by the builder): the properties
    carried below; of property 36, only the `promote satellite` case, since M2 and M3 build the
    other two commands.
-   *Carry:* §7.1 [The manifest] 1–10, 39–40, 42, 45–47, 49–58, 62–66, 77, 80–81; §7.1 [Directives] 35–36; §7.1 [Literal] 37
+   *Carry:* §7.1 [The manifest] 1–10, 39–40, 42, 45–47, 49–58, 62–66, 77, 80–81; §7.1 [Directives] 33, 35–36; §7.1 [Literal] 37
    *Carry:* §8.2 1
    `@produces: DeltaConsole/satellite.manifest` `@produces: DeltaConsole/satellite.promotion` `@produces: DeltaConsole/commands.release_satellite`
 
@@ -181,10 +185,16 @@ literal rendering are cross-cutting CLI discipline every milestone respects, so 
    - nothing is committed before `seal:commit`, which stages ONLY paths a build-owned rule
      classifies (HEAD's, the carved build's, `LOCKFILES`) and makes ONE `--allow-empty` commit
      through M1's `promotion_message` (`Plan-Source` included), ending `Promoted-Build: <build>`; an untracked repository-owned file stays untracked; a staged
-     path it did not stage (one `git add`ed by hand before `--resume-from seal:commit`) raises
-     `ValueError` naming it, NEVER committed;
-   - `--resume-from` runs with no plan and re-reads no refusal, but a live resumed run still asks
+     path outside those (one `git add`ed by hand before `--resume-from seal:commit`) raises
+     `ValueError` naming it, NEVER committed. It names to `git add -A -f` ONLY paths in the index or
+     on disk (NEVER one HEAD alone holds: a refused seal's staged deletion would match nothing), and
+     a carved path the root ignores is staged, NEVER skipped in silence;
+   - `--resume-from` runs with no plan and re-reads no refusal, refusal 8 included, but a live resumed run still asks
      unless `-y`, as a planned one does; a window reaching `carve:write` with no plan fails.
+
+   *Settled:* a missing build may be refused by argparse or by Core: both exit 2, and Core's
+   build-flag helper is not on this directive's import list. Either is accepted without a
+   declaration.
 
    Tests (one test per case, every fixture by value, on a real git framework repository with its
    build in `data/`; Promote's `promote_build.run` replaced for every command but `git`, and

@@ -104,7 +104,7 @@ Use `field(default_factory=…)` for every mutable default (never an `__init__` 
 **Tree resolution:**
 - `resolve_tree_root(framework_root, build) -> Path` — the tree to scan: the framework root
   itself (the parent), unchecked, when `build is None`, else `framework_root/data/<build>`
-  (`FileNotFoundError` if absent). The source always comes from this tree.
+  (`FileNotFoundError` naming the build if absent). The source always comes from this tree.
 - `resolve_prose_root(framework_root, tree_root) -> Path` — where the directives and the allowlist
   come from: `tree_root` when it holds `.ai/_directives/`, else the framework root. A cde build
   holds no directives (its planner read the parent's), so its code is scored against the parent's
@@ -160,7 +160,8 @@ booleans, dicts, and non-`_UPPER` names are ignored.
 `extract_comparison_literals(source, source_file) -> list[ConstantGap]` AST-parses the source
 (`SyntaxError` → `[]`) and walks the **whole tree, descending into function bodies** — unlike
 Tier 1, which reads module level only. For every `Compare` node with at least one op in
-`_COMPARISON_OPS`, each string operand (left or comparator) becomes a unit when its stripped text
+`_COMPARISON_OPS`, each string operand (left or comparator, of a chain every one, whichever op
+stands beside it) becomes a unit when its stripped text
 reaches `_MIN_UNIT_LEN`: a string `Constant`, and each string element of a literal
 `List`/`Tuple`/`Set` operand (`reason not in ("MAX_TOKENS", "LENGTH")` yields both). Units are **deduplicated per enclosing scope** and emitted as ONE `ConstantGap` per
 scope with `kind="comparison"`, `name` = the nearest enclosing function's name (innermost wins for
@@ -217,7 +218,8 @@ constants, a suppressed one included with its verdict reading `GAP (suppressed)`
 (suppressed)`; a summary line (`<n> gating finding(s), <m> suppressed`, `<m>` counting the
 suppressed GAP/PARTIAL constants only: an allowlist entry whose constant now reads COVERED
 suppresses nothing); and — only under `--tier2` — a
-second table headed **`Tier 2 — symbol leads`** labelled as a lead generator. **Always exit 0** — a read-only report never
+second table headed **`Tier 2 — symbol leads`** labelled as a lead generator, its columns Symbol,
+File:Line and Kind. **Always exit 0** — a read-only report never
 gates.
 
 **Command — `promote check`:** `promote check [--build <name>] [--tier2] [--framework-root]` → the
@@ -327,7 +329,7 @@ through it.
 - Never rewrite `scaffold/`, `blueprints/` or `.ai/`. The templates author `delta`-era targets, and
   `.ai/` is the historical record of what the build said.
 
-`verify_namespace(root, paths=None) -> list[str]` parses `.py` files only, with `ast`: without `paths`, every `*.py` under `_RENAME_DIRS` that is a regular file and not a symlink; given `paths` (relative to `root`), only the listed paths that are `.py` files under `_RENAME_DIRS`, regular and not symlinks, never walking a tree: an in-place promotion's tree holds ignored environments under `modules/` (DeltaConsoleRelease §4.5). A file of any other suffix (a `.md`, a module `pyproject.toml`, a `poetry.lock`) is never parsed, listed or not. It
+`verify_namespace(root, paths=None) -> list[str]` parses `.py` files only, with `ast`: without `paths`, every `*.py` under `_RENAME_DIRS` that is a regular file and not a symlink, an entry that is itself a symlink never walked; given `paths` (relative to `root`), only the listed paths that are `.py` files under `_RENAME_DIRS`, regular and not symlinks, never walking a tree: an in-place promotion's tree holds ignored environments under `modules/` (DeltaConsoleRelease §4.5). A file of any other suffix (a `.md`, a module `pyproject.toml`, a `poetry.lock`) is never parsed, listed or not. It
 reports each of the following as `<file>:<line>: <reason>` (an unparseable file as `<file>:
 unparseable (<error>)`), the file relative to `root`:
 - an `import delta` / `import delta.*` or `from delta[.*] import`;
@@ -362,9 +364,9 @@ function is an attribute (`mod.startswith("delta")`). **Negations:**
 | `carve:move_packages` | Moves `modules/<m>/src/delta` to `app`, or does nothing for a native build. `FileExistsError` if both exist. |
 | `carve:rename_namespace` | Applies §4.2.3 to `iter_rename_targets`, or does nothing for a native build. |
 | `carve:rewrite_pyproject` | In the root and module `pyproject.toml`: `{include = "delta"` → `{include = "app"`; a `name` key whose whole value, quoted, is the source name → the destination name, by `re.sub(r"^(\s*name\s*=\s*)([\"'])" + re.escape(source_name) + r"\2[ \t]*$", …, flags=re.M)` with a callable replacement, never a replacement of the source name throughout the text, since a source named `src`, `app` or `core` would rewrite `from = "src"` or `modules/core/src`; and `{{PROJECT_NAME}}` → the destination name. REQUIRED tests: §7.1 executor properties 4 (k) and 20. |
-| `carve:rewrite_env` | `HOST_PROJECT_ROOT=<dest>` only, written literally (a `\` in the destination is itself, never a regex group reference) over the line `.env` already has; the key is not added when `.env` lacks it, and every other line (a `LANGCHAIN_PROJECT` one among them) travels unchanged. It passes with `HOST_PROJECT_ROOT repointed`; with no `.env`, with a skip note. A `.env` with no `HOST_PROJECT_ROOT` line passes with `no HOST_PROJECT_ROOT line in .env — nothing repointed`, writes nothing, and never claims `HOST_PROJECT_ROOT repointed`. A `.env` that is a symlink, dangling or not, is skipped the same way, `.env is a symlink — skipped, nothing written through it`, and nothing is written through it: no write leaves the destination. |
+| `carve:rewrite_env` | `HOST_PROJECT_ROOT=<dest>` only, written literally (a `\` in the destination is itself, never a regex group reference) over the line `.env` already has; the key is not added when `.env` lacks it, and every other line (a `LANGCHAIN_PROJECT` one among them) travels unchanged. It passes with `HOST_PROJECT_ROOT repointed to <dest>`; with no `.env`, with `no .env — nothing repointed`. A `.env` with no `HOST_PROJECT_ROOT` line passes with `no HOST_PROJECT_ROOT line in .env — nothing repointed`, writes nothing, and never claims `HOST_PROJECT_ROOT repointed`. A `.env` that is a symlink, dangling or not, is skipped the same way, `.env is a symlink — skipped, nothing written through it`, and nothing is written through it: no write leaves the destination. |
 | `carve:rewrite_compose` | `name: "<dest name>"`, written literally as in `carve:rewrite_env` over an existing `name:` line, and none is added; every occurrence of the source path → the destination path. If the text holds no `:/app/data` (the substring, so the factory's own `${HOST_PROJECT_ROOT}/data:/app/data` counts as a mount), inserts `- <dest>/data:/app/data` before the docker-socket line at the same indent; testing for `<dest>/data:/app/data` instead would write a second mount into every factory parent. REQUIRED tests: §7.1 executor property 4 (j) and (n). With no socket line, the detail carries a `WARNING` and the step still passes. `FileNotFoundError` with no compose file. A `docker-compose.yml` that is a symlink is skipped, its detail naming the symlink, and nothing is written through it. REQUIRED test: §7.1 executor property 18. |
-| `carve:rewrite_gitignore` | Removes every line that is exactly `poetry.lock`, since a parent commits its locks. |
+| `carve:rewrite_gitignore` | Removes every line that is exactly `poetry.lock`, since a parent commits its locks. With no `.gitignore` it passes and writes none. |
 | `carve:verify_namespace` | `RuntimeError` on any §4.2.3 finding, showing the first eight. |
 | `carve:git_init` | `git init -b main`, `git add -A`, commit `feat: promote <source name> to <dest name>`: a fresh history. |
 | `wire:host_poetry_install` | `poetry install --no-interaction` in the destination, run with `_host_env()`: the caller's environment minus `VIRTUAL_ENV` and `POETRY_ACTIVE`, with every `PATH` entry naming the activated venv's `bin/` removed, compared by `os.path.normpath` (`<venv>/bin/` and `<venv>/./bin` are that entry; `<venv>/binaries` is not). An activated venv otherwise makes Poetry use that venv and its Python instead of creating the destination's own environment. REQUIRED test: §7.1 executor property 9. |
@@ -461,6 +463,8 @@ executor property 13.
 - **Exit codes:**
   - Failure returns 2, with a hint to re-enter with `--resume-from <step>`; a dry run with a
     `FAIL` step included.
+  - `promote`'s `ValueError` (an unknown selector, an empty window) is not caught by the handler: it
+    reaches `main`'s error boundary (`error: …` on stderr, exit 2), with no hint.
   - A dry run with no `FAIL` returns 0 and writes nothing.
   - Success returns 0.
 
@@ -647,7 +651,7 @@ and is not counted), and `<p>` the paths copied from the parent.
 **The gate.** It runs in `carve:check_carry` and again at the start of `carry:copy_assets`:
 - `check_assets(parent)` must have no findings, else `RuntimeError`.
 - `git status --porcelain --untracked-files=no` in the parent must be empty, else `RuntimeError`
-  naming uncommitted changes. The commit names the parent's HEAD, so it must carry exactly that.
+  naming uncommitted changes and the changed paths. The commit names the parent's HEAD, so it must carry exactly that.
 
 `carve:check_carry` then previews `plan_carry` against the source and `carved_paths(source)`. Any
 `case_collisions` raise `RuntimeError` naming the pairs (rename one side, then re-run). Its detail
@@ -883,7 +887,7 @@ test files as text through `ast.parse`, never by importing them.
   an undecodable byte is parsed as its replacement, never a failure. A file either tree cannot
   read or parse goes to `unparsed`, never raises: a `SyntaxError`, a `ValueError`, a
   `RecursionError` or `MemoryError` (a nesting too deep for the parser), or an `OSError` reading
-  it. A missing `build_root` is `FileNotFoundError`.
+  it. A missing `build_root` is `FileNotFoundError` naming it.
 
 **Command — `promote tests --build <name> [--framework-root]`:** parent = the framework root, build =
 `<root>/data/<name>`; a heading naming both roots, `Same-named tests — <parent root> against
@@ -978,7 +982,8 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
   3. `promote assets --from`'s carry preview: each listed path, and the source in the heading,
      given as a `--from` whose name holds `[b]`.
   4. `promote refs`: the dangling table's Target and Cited-from cells, each asserted with a value
-     only that cell prints, never one the memory table prints too, and the memory table's header;
+     only that cell prints, never one the memory table prints too, the memory table's file cell
+     (`mem/[bold]only[/bold].md`), and the memory table's header;
      and the summary line, from a report whose `summary()` is `[bold]summary[/bold] line`, printed
      as that whole line.
   5. `promote tests`: the file, the test name, the roots and the `not parsed:` notice.
@@ -992,17 +997,26 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
   1. `extract_constants` pulls a string constant (units = its non-blank stripped lines), a
      `re.compile(...)` pattern (`kind="regex"`, one unit), and a list/tuple/set of strings
      (`kind="collection"`); ignores non-`_UPPER` names, numeric/boolean values, a bare
-     `compile("…")` call, and units below `_MIN_UNIT_LEN`; returns `[]` on `SyntaxError`.
+     `compile("…")` call, and units below `_MIN_UNIT_LEN`; returns `[]` on `SyntaxError`. An
+     upper-case name with no leading underscore (`PUBLIC_NAME = 'public value'`) and a `_LOCAL`
+     assigned inside a function body yield nothing.
   2. REQUIRED, by property: a unit is measured after stripping, so `"500 "`, a collection element
-     `"  ab  "` and a Tier-1b operand (`x == "  42  "`) are each dropped, in every tier.
+     `"  ab  "` and a Tier-1b operand (`x == "  42  "`) are each dropped, in every tier. A kept
+     unit's text is the stripped text: the element `"  abcd  "` is `abcd`, the operand
+     `"  4242  "` is `4242`.
 - **Tier 1b extraction (§4.1):**
   1. `extract_comparison_literals` pulls string operands of `in`/`not in`/`==`/`!=` from **inside
      function bodies** as well as module level, groups them by nearest enclosing function
      (innermost for nested), deduplicates within a scope, honours `_MIN_UNIT_LEN`, and returns
      `[]` on `SyntaxError`. A literal Tier 1 cannot see because it was never hoisted to a constant
-     is caught here.
+     is caught here. An `async def` is a scope as a `def` is: `async def waiter(z): return z ==
+     "async literal"` gives one gap named `waiter`. Each of the four operators alone yields its
+     operand (`x != 'one operand'`).
   2. REQUIRED, by property: each string element of a literal list/tuple/set operand is a unit
-     (`not in ("MAX_TOKENS", "LENGTH")` yields both), and a non-string element yields none.
+     (`not in ("MAX_TOKENS", "LENGTH")` yields both, and so does the list `in ["list_one",
+     "list_two"]`), and a non-string element yields none. A
+     chain with one matching op yields every string operand: `'low end' < x == 'top end'` gives
+     `low end` and `top end`.
   3. REQUIRED, by property: two same-named functions in one file (`A.run`, `B.run`) are two gaps,
      each at its own line, and one allowlist entry for the name (`[allow]` `run = "reviewed"`)
      suppresses both, neither gating.
@@ -1017,10 +1031,12 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
 - **Tier 2 (§4.1):**
   1. `extract_symbols` returns module-level functions/classes **including `_`-private ones**
      (`kind="private function"`/`"private class"`) plus public methods; excludes dunders and
-     private methods.
+     private methods. A method's lead is its bare name: class `Shown`'s `run` gives `run`, never
+     `Shown.run`. A statement that is neither (`x = 1`) ends nothing: a `class` after it is
+     still a lead. A `def` inside a function is no lead.
 - **Prose + suppression (§4.1):**
   1. `load_directive_prose` unions multiple `.md` files and raises when the dir is missing or
-     empty.
+     empty. `a.md` ending `here` with no newline and `b.md` starting `beta` read `here beta`.
   2. REQUIRED, by property: a literal only a nested `.ai/_directives/archive/` file states is
      absent from the prose and its constant gates.
   3. `load_suppressions` returns `{}` when the file is absent, parses a valid `[allow]` table, and
@@ -1034,24 +1050,33 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
      missing literal into the prose flips that constant's verdict `GAP → COVERED`**
      (falsifiability — the check that distinguishes a detector from a vacuous assertion).
   2. A suppressed gap is marked `suppressed`/`suppress_reason` and is **removed from
-     `report.gaps`** (no longer gates).
-  3. A Tier-2 lead appears iff the symbol name is absent from the prose.
+     `report.gaps`** (no longer gates). `has_findings` is the bool `True` before, `False` after.
+  3. A Tier-2 lead appears iff the symbol name is absent from the prose, by substring: prose
+     holding `` `named_function()` `` and `unnamed_functions` leaves no lead for `named_function`
+     or `unnamed_function`.
   4. REQUIRED, by property: `_score` compares normalized text, so a unit holding runs of spaces
      (`"multi    word   literal"`) is covered by prose that states it single-spaced (`multi word
      literal`).
   5. REQUIRED, by property: over `delta_console/promotion.py`'s AST, no `import` or absolute
      `from` import has `rich` as its root module (§6: rendering lives in the command module).
+  6. REQUIRED, by property: `report.constants` sorts both tiers together by `(source_file,
+     lineno)`: a function's comparison at line 2 comes before a constant at line 3 of its file.
 - **Commands (§4.1):**
   1. `_cmd_promote_gaps` returns 0 and calls `build_report(build=<arg>)`; `_cmd_promote_check`
      returns **2** when the report has findings and **0** when clean; a failing check prints the
      gating constant's row and the summary line before `check FAILED`; `main(["promote", "gaps"])`
-     and `main(["promote", "check"])` reach those handlers.
+     and `main(["promote", "check"])` reach those handlers. `promote check --build b1` scores
+     `data/b1`: it exits 2 on that build's gap while the root alone passes. A `--build` that names
+     no build exits 2, its error naming it.
   2. `promote gaps`/`check` parse `--build` (default `None`) and `--tier2` (default `False`). The
      table's heading names the scanned tree and, when it differs, `directives and
-     promotion-gaps.toml from <prose root>`.
+     promotion-gaps.toml from <prose root>`. Each table's header row is, by equality,
+     `Constant / Scope`, `File:Line`, `Kind`, `Verdict`, `Missing literal(s)`, and under `--tier2`
+     `Symbol`, `File:Line`, `Kind`, each lead's row holding the three.
   3. REQUIRED, by property: with one suppressed GAP and an allowlist entry for a COVERED constant,
      `promote gaps` prints the GAP's row reading `GAP (suppressed)`, no row for the COVERED
-     constant, and `0 gating finding(s), 1 suppressed.`
+     constant, and `0 gating finding(s), 1 suppressed.` A suppressed PARTIAL constant's verdict
+     reads `PARTIAL (suppressed)`.
   4. REQUIRED, by property: `delta_console/commands/promote.py`'s `register(registry)`, given a
      registry with no `promote` group, creates it with §5.1's help, by value `promotion: the gap
      report and gate, the executor, and the hard-asset, reference and same-named test reports
@@ -1066,7 +1091,9 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
      allowlist (a constant the root's prose names is covered, one the root's allowlist names is
      suppressed, the rest gate), and `promote gaps --build` exits 0 naming the gap and the prose
      root.
-  2. A build holding its own directives is scored against them and not the root's.
+  2. A build holding its own directives is scored against them and not the root's. One whose
+     `.ai/_directives/` is empty still holds its own: `resolve_prose_root` returns the build, and
+     `build_report` raises `FileNotFoundError`, never scoring it against the root's.
 - **Flat layout (§4.1, `iter_source_files`), REQUIRED tests by property:**
   1. A root under a `tests` directory yields its source file and still drops its own `tests/`
      file.
@@ -1075,25 +1102,33 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
      with none, a nested package (`scaffold/console/pkg/`, under a directory with no
      `__init__.py`) and a loose top-level `.py`.
   3. A tree with both `modules/` and a top-level package yields the `modules/` source alone.
-  4. A tree with neither raises.
+  4. A tree with neither raises, its message `no modules/ directory and no top-level package under
+     <tree_root>` by equality.
 - **Executor (§4.2): REQUIRED tests, each specified by the PROPERTY it asserts, NOT by a test name**
   (the names are the builder's):
   1. **Runner:** fail-fast, so the steps after a FAIL are SKIP and still reported. Under dry run a
      `readonly` step really runs and every other step is PLANNED. `resume_from` takes the FIRST match
      and `stop_after` the LAST, by step name or by phase. An unknown selector and an empty window
-     each raise `ValueError`.
+     each raise `ValueError`, a window empty by one step (`resume_from` the step just after
+     `stop_after`) included. `on_step` receives the SKIPs after a FAIL too: what it saw equals
+     `result.steps`. Through `main`, `promote build … --stop-after nope` exits 2 with
+     stderr starting `error: ` and holding `nope`, and no `error:` on stdout.
   2. **The signature control:** on a tree holding the attribute-position form
      (`len(delta.core.__all__)`), the rename followed by `verify_namespace` is clean, while the same
      tree rewritten by the three-prefix substitution (`from delta.`, `import delta.`, `"delta.`)
      is flagged by `verify_namespace`. A verifier that cannot fail on a known-bad input proves
      nothing.
   3. **Referents.** Each lettered item is a case of its own:
-     (a) every rename form in §4.2.3 is rewritten, and the service `delta`, `delta.db` and
-         `include = "delta"` survive;
+     (a) every rename form in §4.2.3 is rewritten, a join with more than one space
+         (`root /  "delta"`) and `delta/` before each `_PACKAGE_DIRS` entry included, and the service `delta`, `delta.db`, `include = "delta"`,
+         `delta/other` (no `_PACKAGE_DIRS` entry) and `mysrc/delta` survive;
      (b) the verifier reports `mod.startswith("delta")` and does not report the plain call
-         `run_in_container("delta", "pytest")`;
+         `run_in_container("delta", "pytest")`, nor any other string in a join or a method call
+         (`root / "app"`, `mod.startswith("x")`);
      (c) prose that mentions `delta` passes the verifier;
-     (d) a module that defines a `delta` fixture and takes `delta` parameters passes it too;
+     (d) a module that defines a `delta` fixture and takes `delta` parameters passes it too, and
+         so does each binding form alone, each its own case: a `def`, an `async def`, a `class`, an
+         assignment in a function, an `except … as delta` and an `import … as delta`;
      (e) a `delta` bound in one function does not cover an unbound `delta.core` in another,
          which is flagged;
      (f) a class body that binds `delta` covers its own reads and a method's default, but not a
@@ -1101,13 +1136,18 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
      (g) an enclosing function's binding still covers a method.
   4. **Carve, on a synthetic `delta.*` build with untracked residue and a nested `data/` target.**
      Each lettered item is a case of its own:
-     (a) only tracked files travel, plus `.env`, its `HOST_PROJECT_ROOT` repointed and its
+     (a) only tracked files travel, plus `.env`, its `HOST_PROJECT_ROOT` repointed (the step's
+         detail, by equality: `HOST_PROJECT_ROOT repointed to <dest>`) and its
          `LANGCHAIN_PROJECT` line unchanged;
-     (b) the packages move to `app`;
+     (b) the packages move to `app`; resumed at `carve:move_packages` with a module holding both
+         `src/delta` and `src/app`, that step is `FAIL`, its detail naming the `src/app` path, and
+         both directories are as they were;
      (c) `modules/` and `scripts/` are rewritten;
      (d) the scaffold, `blueprints/` and `.ai/` keep `delta.*`;
      (e) pyproject, compose (with the `/app/data` mount injected before the socket line) and
-         `.gitignore` are rewritten as in §4.2.4;
+         `.gitignore` are rewritten as in §4.2.4, a module `pyproject.toml` holding `include =
+         "delta"` under each `MODULES` entry included; a build with no `.gitignore` carves and
+         gains none;
      (f) a destination whose name holds a `\` is written as itself in `.env` and in the compose
          `name:`;
      (g) the genesis commit is the only commit, on `main`;
@@ -1133,7 +1173,8 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
      (m) a `.env` holding only `LANGCHAIN_PROJECT=keep`: the carve passes,
          `carve:rewrite_env`'s detail is `no HOST_PROJECT_ROOT line in .env — nothing
          repointed` by equality, and the destination's `.env` is `LANGCHAIN_PROJECT=keep`
-         unchanged;
+         unchanged; with no `.env`, the detail is `no .env — nothing repointed` by equality and
+         the destination has none;
      (n) a compose file whose `name:` line is not the source's name (`name: other-stack`, the
          source `b-1`): the destination's first line is exactly `name: "<dest name>"` and the
          old name is gone. `carve:rewrite_compose` writes over any existing `name:` line; the
@@ -1160,7 +1201,10 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
      (f) a copy that fails after writing a file leaves no destination, and `--resume-from
          carve:copy_tree` then carves;
      (g) a source that is not a git repo is refused;
-     (h) a dry run writes nothing yet still reports a bad source as FAIL.
+     (h) a dry run writes nothing yet still reports a bad source as FAIL;
+     (i) a source missing one module's package is refused naming `modules/<m>/src/delta (or
+         src/app)` for that module and no present one, and a source with no `modules/` naming it for
+         every `MODULES` entry.
   7. **Native:** an `app.*`-native build carves without a move or a rename, and keeps the service
      literal.
   8. **Shape:** without a parent, the step names equal §4.2.4's table, in its order:
@@ -1184,7 +1228,8 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
      (b) it holds neither `VIRTUAL_ENV` nor `POETRY_ACTIVE`, nor the venv's `bin/` on `PATH`;
      (c) every other variable is kept;
      (d) `_host_env` drops the venv's `bin/` however `PATH` spells it (`<venv>/bin/`,
-         `<venv>/./bin`) and keeps `<venv>/binaries`.
+         `<venv>/./bin`) and keeps `<venv>/binaries`; with no `VIRTUAL_ENV`, a `PATH` of
+         `/a:/b/` is returned as it is, never normalized.
   10. **Compose environment, per step** (`wire:docker_rebuild`, both `wire:container_poetry_*`,
       `wire:verify_container_import`, and §4.4's `carry:restart_container`). The fixture sets
       `HOST_PROJECT_ROOT` to another directory (a decoy) in the caller's environment. Each
@@ -1241,7 +1286,8 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
       (a) `promote` with `~/<x>` hands the steps `$HOME/<x>` (`HOME` monkeypatched);
       (b) a relative destination from another working directory (`../out/./<x>`) is handed over
           absolute against the cwd, `.` and `..` collapsed;
-      (c) `promote build --from ~/<b> --to ~/<x>` passes both expanded;
+      (c) `promote build --from ~/<b> --to ~/<x>` passes both expanded; with `--from` or `--to` missing,
+          each its own case, the parser exits 2;
       (d) `promote` with a relative source (`b`) and a parent of `.`, from another working
           directory, hands the steps both resolved against that directory;
       (e) an absolute destination holding `..` after a symlinked directory
@@ -1278,17 +1324,24 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
       (`wire:host_poetry_install`: `` `poetry install --no-interaction` exited 3: boom ``); with
       a blank stderr, the tail is the last 400 characters of the stripped stdout.
   16. **The rewrites as text, and the sweep by path.** Each lettered item is a case of its own:
-      (a) `rewrite_pyproject_text` renames a whole-value `name` and `{include = "delta"`;
+      (a) `rewrite_pyproject_text` renames a whole-value `name` and `{include = "delta"`, and
+      leaves every other `delta` alone (`name = "delta-core"` stays); `iter_rename_targets` yields
+      the files under each `_RENAME_DIRS` entry sorted, whatever order the directory lists them in;
       `rewrite_compose_text` names the destination and injects `<dest>/data:/app/data` before the
-      socket line, noting it; `rewrite_gitignore_text` drops a `poetry.lock` line and keeps the
-      rest; `is_rename_target` holds for `modules/x/a.py`, `scripts/b.md` and `README.md`, and
-      not for `docs/a.py`, `modules/x/a.txt` or `x/README.md`;
+      socket line, at that line's own indent (eight spaces, given eight), noting it;
+      `rewrite_gitignore_text` drops a `poetry.lock` line and keeps the rest; `is_rename_target`
+      holds for `modules/x/a.py`, `scripts/b.md` and `README.md`, and not for `docs/a.py`,
+      `modules/x/a.txt` or `x/README.md`;
       (b) given `paths`, `verify_namespace` reports a listed file's `import delta.core`, and
       neither an unlisted file under `modules/` holding one, nor a listed file outside
       `_RENAME_DIRS`, nor a listed path that does not exist, nor a listed
       `modules/core/pyproject.toml` holding `packages = [{include = "app", from = "src"}]`, which
       `ast` cannot parse (not `.py`, so never parsed: no `unparseable` finding); without `paths` it
-      reports both `.py` files under `_RENAME_DIRS`, and nothing for that `pyproject.toml`.
+      reports both `.py` files under `_RENAME_DIRS`, and nothing for that `pyproject.toml`; with
+      `modules` a symlink to a directory holding such a file, it reports nothing;
+      (c) with 12 findings in one file (`p0 = delta.thing` … `p11 = delta.thing` in
+      `scripts/bad.py`), `carve:verify_namespace`'s detail holds `12 namespace finding(s)` and
+      names exactly the first eight, never the ninth.
   17. **The shared runner.** Each lettered item is a case of its own: (a) `run([...], timeout=5)`
       over a child printing `  out  ` returns `"out"`, the stripped stdout, never a process
       object; (b) `run([...])` with no timeout, and `run([...], 5)` with it positional, each raise
@@ -1306,7 +1359,8 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
       `de-99`; (b) a `docker-compose.yml` holding `name:` and nothing else, beside a `compose.yml`
       holding `name: 'de-98'`, gives `de-98`; (c) `name: de-97  # the stack` gives `de-97`; (d)
       `name: "de 96 # kept"` gives `de 96 # kept`; (e) no file holding a name gives the
-      destination's directory name.
+      destination's directory name; (f) with every `_COMPOSE_FILE_NAMES` entry present, each
+      holding its own name, the first in that order is probed, and so on as each is absent.
   20. **A whole-value `name` followed by blanks.** `rewrite_pyproject_text` renames it and drops
       the blanks, and leaves a longer value and another key alone: given
       `'name = "b-1-extra"\nother = "b-1"\n[x]\n  name = "b-1"  \n'`, `"b-1"` and `"de-99"`, it
@@ -1319,13 +1373,14 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
       `branded-x`.
 - **Manifest (§4.3): REQUIRED tests, by PROPERTY, not by name:**
   1. **Matcher:** `**` spans zero or more segments; `*` never crosses `/`; a sibling prefix
-     (`docsx/`) does not match `docs/**`; an exact path matches only itself.
+     (`docsx/`) does not match `docs/**`; an exact path matches only itself (`docs` does not
+     match `docs/a.md`, nor `docs/a.md` match `docs`).
   2. **Order:** first match wins. A specific rule before a broad one takes its paths, so reversing
      the order changes the classification.
   3. **Malformed:** each structural error raises `ValueError` naming `rule 1`: an unknown key, bad
      `paths`, a missing or unknown `promote`, an unknown `source`, a `publish` that is neither a boolean nor `"plan"`, a
-     missing or blank `reason`. So do an unknown top-level key, and a missing file
-     (`FileNotFoundError`).
+     missing or blank `reason`. So do an unknown top-level key, a `rule` that is no array of
+     tables (`rule = [1, 2]`, `rule = 3`), and a missing file (`FileNotFoundError`).
   4. **Default-deny:** on a fixture parent with untracked decoys (a `data/` target and a scratch
      file), a fully classified tree has zero
      findings. A newly tracked file no rule covers is the single `unclassified` finding, and the
@@ -1335,26 +1390,36 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
      matching nothing is not stale.
   6. **Reproduced:** `source = "parent"` on a rule matching `modules/` is a `reproduced` finding
      per path. The same source outside `modules/` is not. So is `promote = "exclude"` on a rule
-     matching `modules/`.
+     matching `modules/`. In a tree with a finding of each kind, whatever the rules' order, the
+     findings come `unclassified`, then `reproduced`, then `stale`.
   7. **Command:** exit 0 and `assets PASSED` when clean; exit 2 and `assets FAILED`, naming the
-     path, on a finding; a malformed manifest is an `error:` with a non-zero exit.
+     path, on a finding; a malformed manifest is an `error:` with a non-zero exit. A rule's Matched
+     cell counts the paths it is first match for: `2` for a rule with one pattern and two such
+     paths, `0` for one with two patterns and none. By equality: the rules table's header row (`#`,
+     `Paths`, `Promote`, `Source`, `Publish`, `Matched`, `Reason`), the findings table's
+     (`Finding`, `Subject`, `Detail`), the Publish cells `yes`, `no` and `—`, and the last two
+     lines of a clean run, `3 tracked path(s), 1 rule(s), 0 finding(s).` and `assets PASSED`; a
+     failing run's last line is `assets FAILED`.
   8. **Git fails:** `tracked_paths` raises `RuntimeError` naming the tree when `git ls-files`
      exits non-zero, times out, or cannot be launched (no git on `PATH`), each a case; a tree with
-     no `.git` is still `FileNotFoundError`.
+     no `.git` is still `FileNotFoundError`, and so is a subdirectory of a repository. A worktree,
+     whose `.git` is a file, is a root: its tracked paths are listed.
   9. **A `[satellite]` table:** a manifest holding one, whatever it holds, loads its rules; a
      manifest holding any other unknown top-level table is still refused. `publish = "plan"`
-     loads as `"plan"`, and `publish = "Plan"` is refused naming `rule 1`.
+     loads as `"plan"`, and `publish = "Plan"` is refused naming `rule 1`. A top-level
+     `satellite = 3` is no table: `has_satellite_table` is False.
   10. **The satellite profile:** with a `[satellite]` table, a `carry`/`parent` rule first matching
      a `modules/` path, before a `drop` rule for `modules/**`, gives no finding, and the same
      manifest without the table gives that path's `reproduced` finding; an `archive` rule with
      `source = "parent"` on `modules/` is still `reproduced` with the parent-wins detail; a
      `carry`/`parent` rule no tracked path matches is not stale, and a rule wholly shadowed by an
      earlier one is the single `stale` finding, its detail `every tracked path the rule matches is
-     first matched by an earlier rule`; a `drop` rule and an `exclude` rule, each wholly shadowed
-     by an earlier rule, give no finding.
+     first matched by an earlier rule`, also when an unmatched rule stands before it; a `drop` rule
+     and an `exclude` rule, each wholly shadowed by an earlier rule, give no finding.
   11. **A segment holding `**` and more is a plain star:** only a whole `**` segment spans
      directories, so `match_path("a/b**/c", "a/bx/c")` is `True`
-     and `match_path("a/b**/c", "a/bx/y/c")` is `False`.
+     and `match_path("a/b**/c", "a/bx/y/c")` is `False`, as is
+     `match_path("a/**b/c", "a/x/y/b/c")`.
   12. **`docs`:** `docs = true` on a `carry`/`parent`/`publish = true` rule loads as `True`, and a
      rule without it as `False`; `docs = true` with `source = "build"`, with `publish = false`,
      with `publish = "plan"` and with no `publish` is each refused naming `rule 1` and
@@ -1367,6 +1432,8 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
   item is a case of its own.
   1. **Plan:** each parent path lands in carry, archive or drop by its rule; a shared path lands in
      identical, parent wins or build kept by content and `source`; an unclassified path raises.
+     With twelve paths under an `exclude` rule, some in each tree, ahead of a parent-only `b/f`
+     under a `carry` rule, `exclude` holds the twelve sorted and `carry` is `["b/f"]`.
      A parent link and a build file holding the bytes it reaches are not identical (under a
      parent-source rule, a parent win, and the carry places the link); two links to different
      targets holding the same bytes are not identical; two links with the same target text are.
@@ -1381,7 +1448,9 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
          identical, never as build kept, in the plan against the build;
      (c) the same in `carve:check_carry`'s detail, which names the build by its directory name
          (`preview against <source.name>: `);
-     (d) the same in `promote assets --from`.
+     (d) the same in `promote assets --from`, whose output holds, each once and in this order, the
+         tables, `Carry preview — into a parent carved from `, the plan, the summary line
+         (`… tracked path(s), …`) and `assets PASSED`.
   3. **Applied:**
      (a) carried files equal the parent's bytes;
      (b) archived, dropped and untracked files are absent;
@@ -1411,7 +1480,8 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
   6. **Gate:**
      (a) an unclassified parent file fails `carve:check_carry` with the destination never
          created;
-     (b) a dirty parent fails it, while the untracked decoy alone does not;
+     (b) a dirty parent fails it, its detail naming the changed path (`docs/guide.md`), while the
+         untracked decoy alone does not;
      (c) a dry run runs it for real, with the exact preview summary, and plans the carry: every
          `carry:` step, `carry:check_references` included, is PLANNED;
      (d) a resume from `carry` re-gates, so a parent edited after the carve is refused;
@@ -1435,7 +1505,8 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
      (a) a build-only file and a file both trees hold are each in `exclude` and absent after the
          carry;
      (b) a decoy build-only file under the broader carry rule survives;
-     (c) the carve's detail ends `; 2 left out by <parent>'s manifest; 2 taken from <parent>`;
+     (c) the carve's detail ends `; 2 left out by <parent>'s manifest; 2 taken from <parent>`, and
+         still does when the parent also holds an excluded path the build does not;
      (d) neither excluded path is in any commit of the new parent or named in any commit message;
      (e) the carry's first body line reads `1 excluded, 0 removed` (the parent's own copy);
      (f) a second carry is `nothing to carry`;
@@ -1498,15 +1569,22 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
       (b) the fixture build with one tracked, build-kept file deleted from its working tree and not
           committed, carved WITH the fixture parent: the carve passes, `carve:check_carry` is
           `PASS`, and the destination lacks the file. Executor property 5 states the same case
-          without a parent; this one reaches §4.4's preview.
+          without a parent; this one reaches §4.4's preview;
+      (c) the same with a parent-wins file deleted: the carve passes, and the destination holds
+          the parent's copy.
 - **References (§4.5): REQUIRED tests, by PROPERTY, not by name:**
   1. A cited path the tree holds, or the tail of one, is silent. A missing one is a `path`. A
-     sentence-ending period is not part of the path.
+     sentence-ending period is not part of the path. A silent citation never hides a dangling one
+     after it in the same file, each its own case: a held path, name and link, a placeholder, a
+     run-state path and name, a URL, an anchor and the tree root.
   2. Placeholders (`MILESTONE_N`, `SD-XX`, `...`, `SDxx`, `<N>`) and run state
-     (`.ai/RETROSPECTIVE.md`, `.ai/synthesis/`, `MILESTONE_12.md`) are never reported, nor are the
+     (`.ai/RETROSPECTIVE.md`, `.ai/synthesis/`, `MILESTONE_12.md`, and the bare names
+     `RETROSPECTIVE.md`, `INDEX.md` and `SYSTEM.md`, each a case) are never reported, nor are the
      gate's run records: the names `RUNS.md` and `CLEANUP.md` and a path under
      `.ai/reports/gate_runs/`, each a case.
-  3. A bare name resolves by basename anywhere in the tree. A missing path is reported once, as
+  3. A bare name resolves by basename anywhere in the tree, a dotted one included: with
+     `CORE.contract.md` tracked, `PROMOTE.contract.md` is a `name` finding and `CORE.contract.md`
+     none. A missing path is reported once, as
      `path`, never also as `name`.
   4. Links resolve against the citing file's directory, including a directory target, and a
      dangling link's target is its resolved path (two spellings of one missing file are one
@@ -1517,32 +1595,38 @@ as `docs/[abc]*.md`, never `docs/*.md`, and the refs memory table's header reads
   6. The tree scan reads tracked `.md` only (a `.py` citation is never scanned). A file on disk but
      untracked dangles when cited. The summary string is exact. A tracked `.md` holding an
      undecodable byte is scanned and its citation reported.
-  7. `promote refs` exits 0 and names the target and `file:line`. In a carry where a carried doc
-     cites an archived report, `carry:check_references` passes with a detail starting `1 dangling
-     citation(s) to 1 target(s) in 1 file(s)` and naming `deltactl promote refs --framework-root`.
-     Over a new parent that is a directory with no `.git`, the step's `run` returns a detail
-     starting `references not checked:`, never raising. `deltactl promote refs` over a
+  7. `promote refs` exits 0 and names the target and `file:line`. Targets cited equally often sort
+     by `(kind, target)`: a `link` to `docs/mm.md` before a `path` to `docs/aa.md`, and that before
+     one to `docs/zz.md`. The memory table's rows are, by equality, each file and its count (`z.md`,
+     `2`; `a.md`, `1`; `b.md`, `1`). In a carry where a carried doc
+     cites an archived report, `carry:check_references` passes with the detail, by equality, `1 dangling
+     citation(s) to 1 target(s) in 1 file(s); 0 memory link(s) in 0 file(s) — details: deltactl
+     promote refs --framework-root <dest>`.
+     Over a new parent that is a directory with no `.git`, the step's `run` returns, by
+     equality, `references not checked: <error> — details: deltactl promote refs --framework-root
+     <dest>`, never raising. `deltactl promote refs` over a
      `--framework-root` that is a directory with no `.git` exits `2` through `main`'s error
      boundary, its stderr starting `error: `, never a scan that exits 0.
 - **Same-named tests (§4.6): REQUIRED tests, by PROPERTY, not by name:**
   1. A weaker body under a parent test's name, in the same test file, is listed with the file,
      its name, the parent's line and the build's line. A decorated test's line is its `def` line.
   2. A moved but unchanged test is not listed; a docstring, comment or formatting difference is
-     not listed, and a docstring-only body equals `pass`. A string statement after a body's first
+     not listed, and a docstring-only body equals `pass`, an `async def`'s too. A string statement after a body's first
      statement is code: a test that differs only by one is listed.
   3. A method of a module-level `Test*` class is listed as `Class::test_x`: the method's own name
      is filtered, never the class's.
   4. A changed decorator or argument list is listed.
   5. Only names and files both trees hold are compared; a file outside `TEST_GLOB` is not read.
   6. A file that does not parse is reported, not raised. A file holding an undecodable byte is
-     compared, never unparsed. A missing build raises, and the command maps it to exit 2. Each a
+     compared, never unparsed. A missing build raises naming it, and the command maps it to exit 2. Each a
      case of its own, each `unparsed`: a source nested too deep for the parser (a
      `RecursionError`), and one whose parse runs out of memory (a `MemoryError`), and a file that
      cannot be read (an `OSError`).
   7. `promote tests` exits 0 with the rows and the summary, and writes nothing. With no differing
      test and one unparsed file, it prints no table, `not parsed: <path>` and the summary `0
      same-named test(s) with a different body, of 0 compared in 1 shared test file(s); 1 file(s)
-     not parsed`.
+     not parsed`, one whole line with `COLUMNS=40`. The table's header row is `File`, `Test`,
+     `Parent line`, `Build line`, by equality.
 
 ### 7.2 Functional Gate (operator)
 

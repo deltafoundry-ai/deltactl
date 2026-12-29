@@ -1,17 +1,21 @@
-"""The `next`, `session` and `harvest` commands: the cycle of one build, the role sessions it
-points to, and the harvest of its retrospective."""
+"""`deltactl next`: where a build stands and whose move it is. It never writes or bills.
+
+`deltactl session <role>`: the interactive Claude session of one role.
+
+`deltactl harvest`: the declarations of a build's retrospective, to a report and the backlog. It
+never writes into the build and never bills.
+"""
 
 import argparse
 import subprocess
 import sys
 from pathlib import Path
 
-from delta_console import workflows
+from delta_console import cycle, harvest, workflows
 from delta_console.build_records import satellite_root
 from delta_console.cli import CommandRegistry, add_build_flag, resolve_framework_root
-from delta_console.cycle import cmd_next, next_report
-from delta_console.framework import SHELL_GUARD_VAR
 from delta_console.roles import (
+    PARENT_ROLES,
     persona_path,
     refuse_project,
     reviewed_satellite,
@@ -22,7 +26,6 @@ from delta_console.roles import (
     session_satellite,
     session_stage_prompt,
 )
-from delta_console.harvest import append_backlog, harvest_retrospective, render_report
 from delta_console.session import load_session
 
 
@@ -31,120 +34,126 @@ def _cmd_next(args: argparse.Namespace) -> int:
     build = args.build or load_session().get("project")
     if not build:
         raise ValueError("no build — pass --build or run `deltactl plan` first")
-    return cmd_next(root, build)
+    return cycle.cmd_next(root, build, copy=args.copy, command_only=args.command_only)
 
 
 def _cmd_session(args: argparse.Namespace) -> int:
-    framework_root = resolve_framework_root(args.framework_root)
-    role = args.role
-    build = args.build
-    satellite = session_satellite(framework_root, role, build=build, project=args.project)
-    refuse_project(role, args.project)
-    cwd = session_cwd(framework_root, role, build=build, satellite=satellite)
-    reviewed = reviewed_satellite(framework_root, role, plan=args.plan, build=build)
+    # Everything that can refuse runs first: a refused session prints no banner.
+    root = resolve_framework_root(args.framework_root)
+    satellite = session_satellite(root, args.role, build=args.build, project=args.project)
+    refuse_project(args.role, args.project)
+    cwd = session_cwd(root, args.role, build=args.build, satellite=satellite)
+    reviewed = reviewed_satellite(root, args.role, plan=args.plan, build=args.build)
+    prompt = session_stage_prompt(
+        root, args.role, plan=args.plan, build=args.build, ad_hoc=args.ad_hoc
+    )
     argv = session_argv(
-        framework_root,
-        role,
+        root,
+        args.role,
         model=args.model,
         satellite=satellite,
-        build=build,
+        build=args.build,
         reviewed=reviewed,
     )
-    stage_prompt = session_stage_prompt(
-        framework_root, role, plan=args.plan, build=build, ad_hoc=args.ad_hoc
-    )
-    if stage_prompt is not None:
-        argv.append(stage_prompt)
+    if prompt is not None:
+        argv.append(prompt)
 
-    # Every check, path and prompt is settled: a refused session printed nothing above.
-    env = session_env(role)
-    for line in session_banner(role, cwd, satellite, flagged=bool(build or args.project)):
+    flagged = bool(args.build or args.project)
+    for line in session_banner(args.role, cwd, satellite, flagged=flagged):
         print(line, file=sys.stderr)
-    persona = persona_path(framework_root, role, satellite=satellite, build=build)
-    guard = "shell guard off" if env.get(SHELL_GUARD_VAR) == "off" else "shell guard on"
-    echo = f"session {role}: persona {persona}; cwd {cwd}; {guard}"
-    if reviewed is not None:
-        echo += f"; added {reviewed} (writes its .ai/reports/)"
-    print(echo, file=sys.stderr)
-    return subprocess.run(argv, cwd=cwd, env=env).returncode
+    persona = persona_path(root, args.role, satellite=satellite, build=args.build)
+    guard = "shell guard off" if args.role in PARENT_ROLES else "shell guard on"
+    reach = f"; added {reviewed} (writes its .ai/reports/)" if reviewed else ""
+    print(
+        f"session {args.role}: persona {persona}; cwd {cwd}; {guard}{reach}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return subprocess.run(argv, cwd=cwd, env=session_env(args.role)).returncode
 
 
 def _cmd_harvest(args: argparse.Namespace) -> int:
     root = resolve_framework_root(args.framework_root)
-    if not args.build and not args.retrospective:
+    if not args.build and args.retrospective is None:
         raise ValueError("harvest needs --build or --retrospective")
-    if args.retrospective:
-        retrospective = Path(args.retrospective).resolve()
-        build = args.build or retrospective.parent.parent.name
+    if args.retrospective is not None:
+        source = Path(args.retrospective)
+        build = args.build or source.resolve().parent.parent.name
     else:
         build = args.build
-        retrospective = root / "data" / build / ".ai" / "RETROSPECTIVE.md"
-    if not retrospective.is_file():
-        raise FileNotFoundError(f"no retrospective at {retrospective}")
+        source = root / "data" / build / ".ai" / "RETROSPECTIVE.md"
+    if not source.is_file():
+        raise FileNotFoundError(f"no retrospective at {source}")
 
-    satellite = satellite_root(root / "data" / build)
-    records = satellite if satellite is not None else root
-    report_path = (
-        Path(args.out) if args.out else records / ".ai" / "reports" / f"DECLARATIONS_{build}.md"
-    )
-    backlog_path = (
-        Path(args.backlog) if args.backlog else records / ".ai" / "DECLARATION_BACKLOG.md"
-    )
+    project = root / "data" / build
+    records = satellite_root(project) or root
+    report = Path(args.out) if args.out else records / ".ai" / "reports" / f"DECLARATIONS_{build}.md"
+    backlog = Path(args.backlog) if args.backlog else records / ".ai" / "DECLARATION_BACKLOG.md"
+    # Both paths are checked before either is written.
+    for path in [report] if args.no_backlog else [report, backlog]:
+        if path.resolve().is_relative_to(project.resolve()):
+            raise ValueError(f"harvest writes nothing into the build: {path} is inside {project}")
 
-    items = harvest_retrospective(retrospective.read_text(encoding="utf-8"), build)
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(render_report(items, build, str(retrospective)), encoding="utf-8")
-    added = None if args.no_backlog else append_backlog(backlog_path, items)
+    source = source.resolve()
+    items = harvest.harvest_retrospective(source.read_text(encoding="utf-8"), build)
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text(harvest.render_report(items, build, source), encoding="utf-8")
+    added = 0 if args.no_backlog else harvest.append_backlog(backlog, items)
 
-    declarations = sum(1 for item in items if item.kind == "declaration")
-    futures = sum(1 for item in items if item.kind == "future")
-    reviews = sum(1 for item in items if item.kind == "review")
-    named = sum(1 for item in items if item.parent_refs)
+    kinds = [item.kind for item in items]
     print(
-        f"harvested {len(items)} item(s) from {retrospective}: {declarations} declaration(s), "
-        f"{futures} future-improvement(s), {reviews} operator-review request(s); "
-        f"{named} name a parent symbol"
+        f"harvested {len(items)} item(s) from {source}: "
+        f"{kinds.count(harvest.KIND_DECLARATION)} declaration(s), "
+        f"{kinds.count(harvest.KIND_FUTURE)} future-improvement(s), "
+        f"{kinds.count(harvest.KIND_REVIEW)} operator-review request(s); "
+        f"{sum(bool(item.parent_refs) for item in items)} name a parent symbol"
     )
-    print(f"report: {report_path}")
-    if added is not None:
-        print(f"backlog: {backlog_path} (+{added} new row(s))")
+    print(f"report: {report}")
+    if not args.no_backlog:
+        print(f"backlog: {backlog} (+{added} new row(s))")
     return 0
 
 
 def register(registry: CommandRegistry) -> None:
-    parser = registry.command("next", help="the cycle of one build ($0)", handler=_cmd_next)
+    parser = registry.command("next", help="show build cycle and next step", handler=_cmd_next)
     add_build_flag(parser, required=False)
-    workflows.NEXT_REPORT = next_report
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument(
+        "--copy", action="store_true", help="also put the next command on the clipboard"
+    )
+    output.add_argument(
+        "--command", dest="command_only", action="store_true", help="print the next command alone"
+    )
+    workflows.NEXT_REPORT = cycle.next_report
 
-    parser = registry.command(
+    session = registry.command(
         "session",
-        help="start a Claude role's interactive session ($0 of its own)",
+        help="start an interactive Claude session for a framework role",
         handler=_cmd_session,
     )
-    parser.add_argument("role", type=str, help="architect, reviewer, integration, coding, or a "
-                        "checkout's own role (with --project)")
-    parser.add_argument(
-        "--project",
-        type=str,
-        default=None,
-        help="a checkout's path: the architect's satellite, or an open role's checkout",
+    session.add_argument(
+        "role", help="architect, reviewer, integration, coding, or a checkout's own role"
     )
-    stage = parser.add_mutually_exclusive_group()
-    stage.add_argument("--plan", type=str, default=None, help="the build whose plan to review")
-    stage.add_argument("--build", type=str, default=None, help="the build the session works on")
-    parser.add_argument("--ad-hoc", action="store_true", help="start with no stage prompt")
-    parser.add_argument("--model", type=str, default=None, help="the Claude model")
+    session.add_argument(
+        "--project", help="a checkout's path, for the architect or a checkout's own role"
+    )
+    stage = session.add_mutually_exclusive_group()
+    stage.add_argument("--plan", help="review the plan of this build (reviewer)")
+    stage.add_argument("--build", help="the build under data/ the session is for")
+    session.add_argument("--ad-hoc", action="store_true", help="start no stage")
+    session.add_argument("--model", help="the model claude runs")
 
-    parser = registry.command(
+    harvesting = registry.command(
         "harvest",
-        help="harvest retrospective declarations into a report and backlog ($0)",
+        help="harvest declarations of a build's retrospective ($0)",
         handler=_cmd_harvest,
     )
-    add_build_flag(parser)
-    parser.add_argument("-p", dest="retired_project", help=argparse.SUPPRESS)
-    parser.add_argument("--retrospective", type=str, default=None, help="a retrospective file")
-    parser.add_argument("--out", type=str, default=None, help="the declaration report's path")
-    parser.add_argument("--backlog", type=str, default=None, help="the backlog file's path")
-    parser.add_argument(
-        "--no-backlog", action="store_true", help="write the report only, no backlog"
+    add_build_flag(harvesting)
+    # `add_build_flag` declares the retired `--project`; `harvest` once took `-p` too.
+    harvesting.add_argument("-p", dest="retired_project", help=argparse.SUPPRESS)
+    harvesting.add_argument("--retrospective", type=str, default=None, help="path to retrospective file")
+    harvesting.add_argument("--out", type=str, default=None, help="path to write declarations report")
+    harvesting.add_argument("--backlog", type=str, default=None, help="path to backlog file")
+    harvesting.add_argument(
+        "--no-backlog", action="store_true", default=False, help="do not update declaration backlog"
     )

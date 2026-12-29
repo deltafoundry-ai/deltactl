@@ -1,444 +1,384 @@
-"""Scoped builds (§4.9): `parse_scope`, `plan_seed`, `apply_seed`, the carried-path checks and
-`init --scope`. Every repository here is one the test makes under `tmp_path`; no test reaches the
-real `claude`, a git remote or a factory's Poetry environment.
+"""§4.9's seed, the carried paths, and their place in `init` and `gate run`.
+
+Each `test_case_NN` is the carried case of that number; the rest of the 26 are in `test_scope`.
 """
 
+import inspect
+import io
 import os
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from delta_console import cli, seed, workflows
-from delta_console.commands import core
+from delta_console import cli, framework, workflows
+from delta_console.gate import cmd_gate_run
+from delta_console.layout import LayoutResult, check_layout
+from delta_console.scope import scope_check
 from delta_console.seed import (
-    CARRIED_LISTING,
     SeedRecord,
     apply_seed,
     carried_changes,
-    carried_paths,
     check_carried,
     parse_scope,
     plan_seed,
     seed_record,
 )
-from tests.gitrepo import commit_file, git, head, init_repo, log, status
+from tests.gitrepo import commit_file, git, head, init_repo, status
+
+
+def refuse(*args, **kwargs):
+    raise AssertionError(f"a real boundary was reached: {args}")
 
 
 @pytest.fixture(autouse=True)
-def _cwd(monkeypatch, tmp_path_factory):
-    monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
+def _sealed(monkeypatch, tmp_path_factory, tmp_path):
+    """No real `docker`, `poetry` or `claude`, no factory script, and a cwd of the test's own."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(framework, "_probe", refuse)
+    monkeypatch.setattr(framework, "_stream", refuse)
+    stubs = tmp_path_factory.mktemp("refusing")
+    reached = stubs / "reached"
+    for name in ("docker", "poetry", "claude"):
+        stub = stubs / name
+        stub.write_text(f'#!/bin/sh\necho "{name} $*" >> "{reached}"\nexit 97\n')
+        stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stubs}{os.pathsep}{os.environ['PATH']}")
+    yield
+    assert not reached.exists(), reached.read_text()
 
 
-def contract(owned=None, title="X"):
-    """A contract: `owned` lines in §8.1, or no §8.1 at all when `owned` is None."""
-    text = f"# {title}\n\n## 4. Items\n\ntext\n"
-    if owned is not None:
-        body = "\n".join(owned)
-        text += f"\n## 8. Layout\n\n### 8.1 Owned\n\n```text\n{body}\n```\n"
+# --- Helpers -------------------------------------------------------------------------------------
+
+
+def contract(*owns: str) -> str:
+    """A contract whose §8.1 lists `owns`; with none given, it has no §8.1."""
+    text = "# Contract\n\n## 8. Interface\n"
+    if owns:
+        text += "\n### 8.1 Owned\n\n```text\n" + "".join(f"{path}\n" for path in owns) + "```\n"
     return text
 
 
-def write(repo: Path, name: str, text: str, *, mode: int | None = None) -> None:
-    target = repo / name
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text)
-    if mode is not None:
-        target.chmod(mode)
+def write(path: Path, text: str = "") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
 
 
-def make_checkout(tmp_path, name="checkout"):
-    """A source: A owns `delta_console/a.py` (executable) and `tests/`; B owns `delta_console/b.py`."""
-    repo = init_repo(tmp_path / name)
-    write(repo, ".ai/_directives/A.contract.md", contract(["delta_console/a.py", "tests/"], "A"))
-    write(repo, ".ai/_directives/B.contract.md", contract(["delta_console/b.py"], "B"))
-    write(repo, "delta_console/a.py", "A = 1\n", mode=0o755)
-    write(repo, "delta_console/b.py", "B = 1\n")
-    write(repo, "tests/test_a.py", "def test_a():\n    pass\n")
-    write(repo, "scaffold/app/keep.txt", "keep\n")
+def commit_all(repo: Path, message: str = "tree") -> str:
     git(repo, "add", "-A")
-    git(repo, "commit", "-m", "contracts and files")
-    return repo
+    git(repo, "commit", "-m", message)
+    return head(repo)
 
 
-def make_build(tmp_path, name="build"):
-    return init_repo(tmp_path / name)
+def directive(repo: Path, stem: str, text: str) -> Path:
+    return write(repo / ".ai" / "_directives" / f"{stem}.contract.md", text)
+
+
+def checkout(path: Path) -> Path:
+    """A owns `delta_console/a.py` and `tests/`, B owns `delta_console/b.py`; one test file runs."""
+    init_repo(path, commit=False)
+    directive(path, "A", contract("delta_console/a.py", "tests/"))
+    directive(path, "B", contract("delta_console/b.py"))
+    write(path / "delta_console" / "a.py", "A = 'committed'\n")
+    write(path / "delta_console" / "b.py", "B = 1\n")
+    write(path / "tests" / "test_a.py", "def test_a():\n    pass\n")
+    write(path / "tests" / "deep" / "run.sh", "#!/bin/sh\n").chmod(0o755)
+    write(path / "scaffold" / "console" / "README.md", "template\n")
+    commit_all(path)
+    return path
+
+
+@pytest.fixture
+def source(tmp_path):
+    return checkout(tmp_path.resolve() / "checkouts" / "source")
 
 
 def blob_of(repo: Path, path: str) -> str:
     return git(repo, "rev-parse", f"HEAD:{path}").stdout.strip()
 
 
-# --- 1: parse_scope --------------------------------------------------------------------------
+def new_build(path: Path) -> Path:
+    """A build as the scaffold leaves it, with a template file the seed replaces."""
+    init_repo(path)
+    commit_file(path, "delta_console/a.py", "A = 'template'\n")
+    return path
 
 
-def test_carried_1_parse_scope_strips_dedupes_and_refuses_nothing_named():
-    assert parse_scope("Release, Cycle,,Release") == ["Release", "Cycle"]
-    assert parse_scope("B") == ["B"]
-    with pytest.raises(ValueError) as err:
-        parse_scope(" , ")
-    assert str(err.value) == "--scope names no directive"
-    with pytest.raises(ValueError, match="--scope names no directive"):
-        parse_scope("")
-
-
-# --- 2, 14: plan_seed ------------------------------------------------------------------------
-
-
-def test_carried_2_plan_seed_carries_the_other_directives_files_at_head(tmp_path):
-    repo = make_checkout(tmp_path)
-    commit_file(repo, "tests/sub/test_x.py", "x = 1\n")
-    plan = plan_seed(repo, ["B"])
-    assert plan.source == repo and plan.head == head(repo) and plan.scope == ["B"]
-    assert plan.carried == [
-        ("delta_console/a.py", "100755", blob_of(repo, "delta_console/a.py")),
-        ("tests/sub/test_x.py", "100644", blob_of(repo, "tests/sub/test_x.py")),
-        ("tests/test_a.py", "100644", blob_of(repo, "tests/test_a.py")),
-    ]
-    assert [path for path, _, _ in plan.carried] == sorted(p for p, _, _ in plan.carried)
-    assert "delta_console/b.py" not in [path for path, _, _ in plan.carried]
-    # an uncommitted edit to a carried file changes nothing in the plan
-    (repo / "delta_console" / "a.py").write_text("A = 2\n")
-    assert plan_seed(repo, ["B"]) == plan
-
-
-def test_carried_2_carries_the_scope_complement_whichever_it_is(tmp_path):
-    repo = make_checkout(tmp_path)
-    plan = plan_seed(repo, ["A"])
-    assert [path for path, _, _ in plan.carried] == ["delta_console/b.py"]
-
-
-def test_carried_14_plan_seed_reads_contracts_at_head_never_the_working_tree(tmp_path):
-    repo = make_checkout(tmp_path)
-    before = plan_seed(repo, ["B"])
-    write(repo, ".ai/_directives/A.contract.md", contract(["delta_console/a.py"], "A"))
-    write(repo, ".ai/_directives/C.contract.md", contract(["delta_console/c.py"], "C"))
-    assert plan_seed(repo, ["B"]) == before
-    assert any(path.startswith("tests/") for path, _, _ in before.carried)
-    with pytest.raises(ValueError) as err:
-        plan_seed(repo, ["C"])
-    assert str(err.value) == (
-        f"--scope names C, which has no contract in {repo}/.ai/_directives at "
-        f"{head(repo)[:12]} (contracts: A, B)"
-    )
-
-
-# --- 3: the refusals -------------------------------------------------------------------------
-
-
-def make_refusing_checkout(tmp_path):
-    repo = make_checkout(tmp_path)
-    write(
-        repo,
-        ".ai/_directives/A.contract.md",
-        contract(["delta_console/a.py", "delta_console/gone.py", "tests/"], "A"),
-    )
-    write(repo, ".ai/_directives/C.contract.md", contract(None, "C"))
-    git(repo, "add", "-A")
-    git(repo, "commit", "-m", "A declares a file that is gone; C declares none")
-    return repo
-
-
-def test_carried_3_unknown_stem_lists_the_contracts(tmp_path):
-    repo = make_refusing_checkout(tmp_path)
-    with pytest.raises(ValueError) as err:
-        plan_seed(repo, ["B", "Zed", "C"])
-    assert str(err.value) == (
-        f"--scope names Zed, which has no contract in {repo}/.ai/_directives at "
-        f"{head(repo)[:12]} (contracts: A, B, C)"
-    )
-
-
-def test_carried_3_no_contracts_at_all_says_none(tmp_path):
-    repo = init_repo(tmp_path / "bare")
-    with pytest.raises(ValueError, match=r"\(contracts: none\)"):
-        plan_seed(repo, ["B"])
-
-
-def test_carried_3_a_stem_with_no_section_8_1_is_refused(tmp_path):
-    repo = make_refusing_checkout(tmp_path)
-    with pytest.raises(ValueError) as err:
-        plan_seed(repo, ["B", "C"])
-    assert str(err.value) == (
-        f"--scope names C, whose contract at {head(repo)[:12]} declares no §8.1 owned files: "
-        f"a scoped build carries only declared files"
-    )
-
-
-def test_carried_3_a_carried_directives_missing_file_is_refused(tmp_path):
-    repo = make_refusing_checkout(tmp_path)
-    with pytest.raises(ValueError) as err:
-        plan_seed(repo, ["B"])
-    assert str(err.value) == (
-        f"{repo} at {head(repo)[:12]} lacks 1 file(s) a carried directive's §8.1 lists: "
-        f"delta_console/gone.py; seed from a tree that holds them"
-    )
-
-
-def test_carried_3_a_directory_with_no_entry_is_lacking(tmp_path):
-    repo = make_checkout(tmp_path)
-    write(repo, ".ai/_directives/A.contract.md", contract(["delta_console/a.py", "docs/"], "A"))
-    git(repo, "add", "-A")
-    git(repo, "commit", "-m", "A declares an empty directory")
-    with pytest.raises(ValueError, match=r"lacks 1 file\(s\).*: docs/;"):
-        plan_seed(repo, ["B"])
-
-
-def test_carried_3_refusals_come_in_order_and_write_nothing(tmp_path):
-    repo = make_refusing_checkout(tmp_path)
-    entries = sorted(os.listdir(tmp_path))
-    for scope, text in ((["B", "Zed", "C"], "has no contract"), (["B", "C"], "declares no §8.1"),
-                        (["B"], "lacks 1 file(s)")):
-        with pytest.raises(ValueError, match=text.replace("(", r"\(").replace(")", r"\)")):
-            plan_seed(repo, scope)
-        assert sorted(os.listdir(tmp_path)) == entries
-        assert status(repo) == ""
-
-
-# --- 4: apply_seed and seed_record -----------------------------------------------------------
-
-
-def test_carried_4_apply_seed_writes_blobs_modes_listing_and_one_commit(tmp_path):
-    repo = make_checkout(tmp_path)
-    build = make_build(tmp_path)
-    plan = plan_seed(repo, ["B"])
-    (repo / "delta_console" / "a.py").write_text("A = 'uncommitted'\n")
-    before = len(log(build).splitlines())
-
-    commit = apply_seed(build, plan)
-
-    assert (build / "delta_console/a.py").read_text() == "A = 1\n"
-    assert (build / "tests/test_a.py").read_text() == "def test_a():\n    pass\n"
-    assert os.access(build / "delta_console/a.py", os.X_OK)
-    assert not os.access(build / "tests/test_a.py", os.X_OK)
-    assert not (build / "delta_console/b.py").exists()
-    assert (build / CARRIED_LISTING).read_text() == (
-        f"{blob_of(repo, 'delta_console/a.py')}  delta_console/a.py\n"
-        f"{blob_of(repo, 'tests/test_a.py')}  tests/test_a.py\n"
-    )
-    assert commit == head(build)
-    assert len(log(build).splitlines()) == before + 1
-    assert git(build, "log", "-1", "--format=%s").stdout.strip() == "seed: carry 2 file(s) for B"
-    trailers = git(build, "log", "-1", "--format=%(trailers:only,unfold)").stdout
-    assert f"Seed-Source: {head(repo)}\n" in trailers and "Seed-Scope: B\n" in trailers
-    assert status(build) == ""
-    assert git(build, "ls-tree", "HEAD", "delta_console/a.py").stdout.startswith("100755")
-    assert seed_record(build) == SeedRecord(commit=commit, source=head(repo), scope=["B"])
-
-
-def test_carried_4_apply_seed_overwrites_what_the_template_placed(tmp_path):
-    repo = make_checkout(tmp_path)
-    build = make_build(tmp_path)
-    commit_file(build, "tests/test_a.py", "template placeholder\n")
-    apply_seed(build, plan_seed(repo, ["B"]))
-    assert (build / "tests/test_a.py").read_text() == "def test_a():\n    pass\n"
-
-
-def test_carried_4_seed_record_is_none_without_a_seed_commit(tmp_path):
-    assert seed_record(make_build(tmp_path)) is None
-
-
-def test_carried_4_a_later_seed_wins_over_the_first(tmp_path):
-    repo = make_checkout(tmp_path)
-    build = make_build(tmp_path)
-    first = apply_seed(build, plan_seed(repo, ["B"]))
-    newer = commit_file(repo, "delta_console/b.py", "B = 2\n")
-    second = apply_seed(build, plan_seed(repo, ["A"]))
-    record = seed_record(build)
-    assert second != first
-    assert record == SeedRecord(commit=second, source=newer, scope=["A"])
-
-
-def test_carried_4_a_failing_git_step_names_the_step(tmp_path):
-    repo = make_checkout(tmp_path)
-    plan = plan_seed(repo, ["B"])
-    not_a_repo = tmp_path / "plain"
-    not_a_repo.mkdir()
-    with pytest.raises(RuntimeError, match="git add failed in"):
-        apply_seed(not_a_repo, plan)
-
-
-# --- 5: carried_changes ----------------------------------------------------------------------
-
-
-def seeded_build(tmp_path):
-    repo = make_checkout(tmp_path)
-    build = make_build(tmp_path)
-    apply_seed(build, plan_seed(repo, ["B"]))
+def seeded_build(tmp_path: Path, source: Path) -> Path:
+    build = new_build(tmp_path / "build")
+    apply_seed(build, plan_seed(source, ["B"]))
     return build
 
 
-def test_carried_5_carried_changes_reports_edits_and_removals_sorted(tmp_path):
-    build = seeded_build(tmp_path)
-    assert carried_changes(build) == []
+# --- Seed parsing and planning -------------------------------------------------------------------
+
+
+def test_case_01_parse_scope():
+    assert parse_scope("Release, Cycle,,Release") == ["Release", "Cycle"]
+    with pytest.raises(ValueError) as error:
+        parse_scope(" , ")
+    assert str(error.value) == "--scope names no directive"
+
+
+def test_case_02_the_plan_carries_the_other_directives_files_at_head(source):
+    write(source / "delta_console" / "a.py", "A = 'uncommitted'\n")
+
+    plan = plan_seed(source, ["B"])
+
+    assert (plan.source, plan.head, plan.scope) == (source, head(source), ["B"])
+    assert plan.carried == [
+        ("delta_console/a.py", "100644", blob_of(source, "delta_console/a.py")),
+        ("tests/deep/run.sh", "100755", blob_of(source, "tests/deep/run.sh")),
+        ("tests/test_a.py", "100644", blob_of(source, "tests/test_a.py")),
+    ]
+    git(source, "checkout", "--", "delta_console/a.py")
+    assert plan_seed(source, ["B"]) == plan
+
+
+def test_case_03_the_refusals_in_their_order(source):
+    directive(source, "A", contract("delta_console/a.py", "tests/", "delta_console/gone.py"))
+    directive(source, "C", contract())
+    commit_all(source, "A owns a missing file, C declares none")
+    at = head(source)[:12]
+    listed = sorted(path.name for path in source.parent.iterdir())
+
+    def refusal(*scope: str) -> str:
+        with pytest.raises(ValueError) as error:
+            plan_seed(source, list(scope))
+        assert sorted(path.name for path in source.parent.iterdir()) == listed
+        assert status(source) == ""
+        return str(error.value)
+
+    assert refusal("B", "Zed", "C") == (
+        f"--scope names Zed, which has no contract in {source}/.ai/_directives at {at} "
+        "(contracts: A, B, C)"
+    )
+    assert refusal("B", "C") == (
+        f"--scope names C, whose contract at {at} declares no §8.1 owned files: a scoped build "
+        "carries only declared files"
+    )
+    assert refusal("B") == (
+        f"{source} at {at} lacks 1 file(s) a carried directive's §8.1 lists: "
+        "delta_console/gone.py; seed from a tree that holds them"
+    )
+
+
+def test_case_04_the_seed_commit_and_its_record(tmp_path, source):
+    build = new_build(tmp_path / "build")
+    assert seed_record(build) is None
+    git(source, "rm", "-q", "tests/test_a.py")  # two files to carry
+    commit_all(source)
+    plan = plan_seed(source, ["B"])
+    write(source / "delta_console" / "a.py", "A = 'uncommitted'\n")
+    before = int(git(build, "rev-list", "--count", "HEAD").stdout)
+
+    sha = apply_seed(build, plan)
+
+    assert (build / "delta_console" / "a.py").read_bytes() == b"A = 'committed'\n"
+    assert os.access(build / "tests" / "deep" / "run.sh", os.X_OK)
+    assert not os.access(build / "delta_console" / "a.py", os.X_OK)
+    assert (build / ".ai" / "carried").read_text() == (
+        f"{blob_of(source, 'delta_console/a.py')}  delta_console/a.py\n"
+        f"{blob_of(source, 'tests/deep/run.sh')}  tests/deep/run.sh\n"
+    )
+    assert sha == head(build) and status(build) == ""
+    assert int(git(build, "rev-list", "--count", "HEAD").stdout) == before + 1
+    assert git(build, "log", "-1", "--format=%B").stdout.rstrip("\n") == (
+        f"seed: carry 2 file(s) for B\n\nSeed-Source: {plan.head}\nSeed-Scope: B"
+    )
+    assert seed_record(build) == SeedRecord(commit=sha, source=plan.head, scope=["B"])
+
+    git(source, "checkout", "--", "delta_console/a.py")
+    later = commit_file(source, "delta_console/b.py", "B = 2\n")
+    commit_file(build, "notes", "a later milestone\n")
+    newer = apply_seed(build, plan_seed(source, ["A"]))
+
+    assert seed_record(build) == SeedRecord(commit=newer, source=later, scope=["A"])
+
+
+# --- Carried paths -------------------------------------------------------------------------------
+
+
+def test_case_05_carried_changes(tmp_path, source, monkeypatch):
+    build = new_build(tmp_path / "build")
+    git(source, "rm", "-q", "tests/deep/run.sh")  # two files to carry
+    commit_all(source)
+    apply_seed(build, plan_seed(source, ["B"]))
+
+    calls = []
+    real = subprocess.run
+
+    def recording(argv, *args, **kwargs):
+        calls.append(argv)
+        return real(argv, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(subprocess, "run", recording)
+        assert carried_changes(build) == []
+    assert calls == [["git", "hash-object", "--stdin-paths"]]
     assert check_carried(build) == (2, [])
-    (build / "delta_console/a.py").write_text("A = 'edited'\n")
-    (build / "tests/test_a.py").unlink()
-    assert carried_changes(build) == ["delta_console/a.py", "tests/test_a.py (missing)"]
-    assert check_carried(build) == (2, ["delta_console/a.py", "tests/test_a.py (missing)"])
 
+    write(build / "delta_console" / "a.py", "A = 'edited'\n")
+    (build / "tests" / "test_a.py").unlink()
 
-def test_carried_5_a_build_with_no_listing_has_no_changes(tmp_path):
-    build = make_build(tmp_path)
-    assert carried_paths(build) == []
+    expected = ["delta_console/a.py", "tests/test_a.py (missing)"]
+    assert carried_changes(build) == expected
+    assert check_carried(build) == (2, expected)
+    (build / ".ai" / "carried").unlink()
     assert carried_changes(build) == []
     assert check_carried(build) == (0, [])
 
 
-def test_carried_5_carried_paths_splits_at_the_first_two_spaces(tmp_path):
-    build = make_build(tmp_path)
-    (build / ".ai").mkdir()
-    (build / CARRIED_LISTING).write_text("abc  dir/with space.txt\n\n def  x.py \n")
-    assert carried_paths(build) == [("abc", "dir/with space.txt"), ("def", "x.py")]
+# --- init ----------------------------------------------------------------------------------------
 
 
-def test_carried_5_one_hash_object_for_all_paths(tmp_path, monkeypatch):
-    build = seeded_build(tmp_path)
-    real = subprocess.run
-    calls = []
+def test_case_06_init_with_a_scope(tmp_path, source, monkeypatch, capsys):
+    root = tmp_path.resolve() / "root"
+    root.mkdir()
+    build = root / "data" / "b1"
+    events = []
 
-    def spy(argv, *args, **kwargs):
-        calls.append(list(argv))
-        return real(argv, *args, **kwargs)
+    def preflight(at, key):
+        events.append("preflight")
 
-    monkeypatch.setattr(seed.subprocess, "run", spy)
-    assert carried_changes(build) == []
-    assert calls == [["git", "hash-object", "--stdin-paths"]]
-
-
-def test_carried_5_every_path_missing_runs_no_hash_object(tmp_path, monkeypatch):
-    build = seeded_build(tmp_path)
-    (build / "delta_console/a.py").unlink()
-    (build / "tests/test_a.py").unlink()
-    real = subprocess.run
-    calls = []
-    monkeypatch.setattr(
-        seed.subprocess, "run", lambda argv, *a, **k: calls.append(argv) or real(argv, *a, **k)
-    )
-    assert carried_changes(build) == ["delta_console/a.py (missing)", "tests/test_a.py (missing)"]
-    assert calls == []
-
-
-# --- 6: init --scope -------------------------------------------------------------------------
-
-
-class Boundary:
-    """`preflight`, `run_script` and the installs replaced; `calls` holds them in order."""
-
-    def __init__(self, monkeypatch):
-        self.calls: list[tuple] = []
-        self.log_at_install: list[str] | None = None
-
-        def preflight(root, key):
-            self.calls.append(("preflight", key))
-
-        async def run_script(root, key, args, on_line):
-            self.calls.append(("run_script", key))
-            target = Path(root) / "data" / args[1]
-            target.mkdir(parents=True)
-            (target / "scaffolded.txt").write_text("scaffold\n")
-            init_repo(target, commit=False)
-            return 0
-
-        async def venv_install(target, on_line):
-            self.calls.append(("venv_install", Path(target)))
-            self.log_at_install = git(target, "log", "--format=%s").stdout.splitlines()
-            return 0
-
-        monkeypatch.setattr(workflows, "preflight", preflight)
-        monkeypatch.setattr(workflows, "run_script", run_script)
-        monkeypatch.setattr(workflows, "venv_install", venv_install)
-
-
-def make_root(tmp_path):
-    root = tmp_path / "root"
-    (root / "data").mkdir(parents=True)
-    return root
-
-
-def run_init(root, **kwargs):
-    import asyncio
-
-    return asyncio.run(workflows.cmd_init("b1", root, **kwargs))
-
-
-def test_carried_6_scope_without_source_is_refused_before_preflight_through_main(
-    tmp_path, monkeypatch, capsys
-):
-    monkeypatch.setattr(
-        cli, "discover_commands", lambda registry, package=None: core.register(registry) or ["core"]
-    )
-    root = make_root(tmp_path)
-    spy = Boundary(monkeypatch)
-    rc = cli.main(["init", "b1", "--scope", "B", "--framework-root", str(root)])
-    assert rc == 2
-    assert (
-        "error: --scope needs --source: a scoped build is seeded from a checkout"
-        in capsys.readouterr().err
-    )
-    assert spy.calls == []
-    assert not (root / "data" / "b1").exists()
-
-
-def test_carried_6_the_init_leaf_passes_scope_through(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        cli, "discover_commands", lambda registry, package=None: core.register(registry) or ["core"]
-    )
-    seen = []
-
-    async def fake_init(*args, **kwargs):
-        seen.append(kwargs)
+    async def run_script(at, key, args, on_line):
+        events.append(key)
+        init_repo(build, commit=False)  # what init.py leaves: a repository with no commit
+        write(build / "delta_console" / "a.py", "A = 'template'\n")
         return 0
 
-    monkeypatch.setattr(core, "cmd_init", fake_init)
-    root = make_root(tmp_path)
-    cli.main(["init", "b1", "--source", "s", "--scope", "B,C", "--framework-root", str(root)])
-    assert seen[0]["scope"] == "B,C"
-
-
-def test_carried_6_an_unknown_stem_runs_no_script_and_makes_no_build(tmp_path, monkeypatch):
-    repo = make_checkout(tmp_path)
-    root = make_root(tmp_path)
-    spy = Boundary(monkeypatch)
-    with pytest.raises(ValueError, match="--scope names Zed, which has no contract"):
-        run_init(root, source=str(repo), scope="B,Zed")
-    assert spy.calls == []
-    assert not (root / "data" / "b1").exists()
-
-
-def test_carried_6_the_seed_follows_the_scaffold_commit_and_precedes_the_install(
-    tmp_path, monkeypatch, capsys
-):
-    repo = make_checkout(tmp_path)
-    root = make_root(tmp_path)
-    spy = Boundary(monkeypatch)
-    assert run_init(root, source=str(repo), scope="B") == 0
-    target = root / "data" / "b1"
-    assert [call[0] for call in spy.calls] == ["preflight", "run_script", "venv_install"]
-    assert spy.log_at_install == ["seed: carry 2 file(s) for B", "chore: initial project scaffold"]
-    out = capsys.readouterr().out
-    line = (
-        f"seeded 2 carried file(s) for B from {repo.resolve()} at {head(repo)[:12]}: "
-        f"{head(target)[:12]}"
-    )
-    assert line in out.splitlines()
-    assert (target / "delta_console/a.py").read_text() == "A = 1\n"
-    assert out.rstrip().endswith("Next: deltactl plan")
-
-
-def test_carried_6_a_build_that_is_no_repository_refuses_the_seed(tmp_path, monkeypatch):
-    repo = make_checkout(tmp_path)
-    root = make_root(tmp_path)
-    Boundary(monkeypatch)
-    plain = []
-
-    async def run_script(root_, key, args, on_line):
-        target = Path(root_) / "data" / args[1]
-        target.mkdir(parents=True)
-        plain.append(target)
+    async def install(target, on_line):
+        events.append(("install", git(target, "log", "--format=%s").stdout.splitlines()))
         return 0
 
+    monkeypatch.setattr(workflows, "preflight", preflight)
     monkeypatch.setattr(workflows, "run_script", run_script)
-    with pytest.raises(RuntimeError, match="is not a git repository: a scoped build needs"):
-        run_init(root, source=str(repo), scope="B")
-    assert not (plain[0] / "delta_console").exists()
+    monkeypatch.setattr(workflows, "venv_install", install)
+    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(root))
+
+    assert cli.main(["init", "b1", "--scope", "B"]) == 2
+    assert "--scope needs --source: a scoped build is seeded from a checkout" in (
+        capsys.readouterr().err
+    )
+    assert events == []
+
+    assert cli.main(["init", "b1", "--source", str(source), "--scope", "Zed"]) == 2
+    assert "--scope names Zed, which has no contract" in capsys.readouterr().err
+    assert events == [] and not build.exists()
+
+    assert cli.main(["init", "b1", "--source", str(source), "--scope", "B"]) == 0
+
+    subjects = ["seed: carry 3 file(s) for B", "chore: initial project scaffold"]
+    assert events == ["preflight", "init", ("install", subjects)]
+    assert (
+        f"seeded 3 carried file(s) for B from {source} at {head(source)[:12]}: {head(build)[:12]}"
+    ) in capsys.readouterr().out.splitlines()
+    assert (build / "delta_console" / "a.py").read_text() == "A = 'committed'\n"
+    assert status(build) == ""
+
+
+# --- The gate ------------------------------------------------------------------------------------
+
+
+def gate_build(tmp_path: Path) -> tuple[Path, Path]:
+    """A framework root and its build `b1`: one gate script and one subject."""
+    root = tmp_path.resolve() / "root"
+    build = root / "data" / "b1"
+    write(build / "scripts" / "verify_sd01_a.py", "open('ran', 'w').close()\n")
+    (build / "data" / "s1").mkdir(parents=True)
+    return root, build
+
+
+def run_gate(root: Path, **kwargs) -> tuple[int, list[str]]:
+    out = io.StringIO()
+    kwargs.setdefault("layout", lambda *_: LayoutResult("S", [], 0, []))
+    code = cmd_gate_run(root, "b1", out=out, running=lambda: [], **kwargs)
+    return code, out.getvalue().splitlines()
+
+
+def test_case_12_the_gate_follows_the_carried_check(tmp_path):
+    root, build = gate_build(tmp_path)
+    index = build / ".ai" / "reports" / "gate_runs" / "RUNS.md"
+    asked = []
+
+    def carried(result):
+        return lambda at: asked.append(at) or result
+
+    code, lines = run_gate(root, carried=carried((2, ["delta_console/a.py"])))
+
+    assert code == 1 and asked == [build]
+    assert "[deltactl gate] carried: delta_console/a.py" in lines
+    assert lines[-1] == (
+        "[deltactl gate] FAILED carried check: 1 path(s) changed; no gate script run"
+    )
+    assert not (build / "ran").exists() and (build / "data" / "s1").is_dir()
+    assert not (build / "data" / ".gate-archive").exists() and not index.exists()
+
+    code, lines = run_gate(root, carried=carried((2, [])))
+
+    assert code == 0 and (build / "ran").exists()
+    assert "[deltactl gate] carried: 2 carried path(s) unchanged since the seed" in lines
+
+    (build / "ran").unlink()
+    code, lines = run_gate(root, carried=carried((0, [])))
+
+    assert code == 0 and (build / "ran").exists()
+    assert "[deltactl gate] carried: not a seeded build; nothing checked" in lines
+
+
+def test_case_14_the_plan_reads_the_contracts_at_head(source):
+    before = plan_seed(source, ["B"])
+    directive(source, "A", contract("delta_console/a.py"))
+    directive(source, "C", contract("delta_console/c.py"))
+
+    assert plan_seed(source, ["B"]) == before
+    assert "tests/test_a.py" in [path for path, _, _ in before.carried]
+    with pytest.raises(ValueError) as error:
+        plan_seed(source, ["C"])
+    assert "has no contract" in str(error.value)
+    assert str(error.value).endswith("(contracts: A, B)")
+
+
+def test_case_16_each_check_hook_defaults_to_its_check():
+    gate = inspect.signature(cmd_gate_run).parameters
+
+    assert gate["layout"].default is check_layout
+    assert gate["carried"].default is check_carried
+    assert inspect.signature(workflows.cmd_plan).parameters["scope"].default is scope_check
+
+
+def test_case_17_the_run_lock_comes_before_both_checks(tmp_path):
+    root, build = gate_build(tmp_path)
+    lock = write(build / ".ai" / "reports" / "gate_runs" / "RUNNING", "424242\n")
+    calls, out = [], io.StringIO()
+
+    def layout(*args):
+        calls.append("layout")
+        return LayoutResult("S", ["X"], 1, ["v: bad"])
+
+    def carried(at):
+        calls.append("carried")
+        return 1, ["delta_console/a.py"]
+
+    with pytest.raises(RuntimeError, match="pid 424242"):
+        cmd_gate_run(
+            root, "b1", out=out, alive=lambda pid: True, layout=layout, carried=carried
+        )
+
+    assert calls == []
+    assert "layout" not in out.getvalue() and "carried" not in out.getvalue()
+    assert lock.read_text() == "424242\n"
+    assert not (build / "ran").exists()
+
+
+def test_a_failing_git_step_of_the_seed_is_named(tmp_path):
+    source = init_repo(tmp_path / "source")
+    write(source / ".ai/_directives/B.contract.md", contract("b.py"))
+    write(source / "b.py", "B = 1\n")
+    commit_all(source)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+
+    with pytest.raises(RuntimeError, match="^git add failed in "):
+        apply_seed(plain, plan_seed(source, ["B"]))

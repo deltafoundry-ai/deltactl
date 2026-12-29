@@ -1,7 +1,7 @@
-"""Prescription carry: do the values a contract's tagged prescriptions require reach the
-synthesized milestones? Pure, deterministic and $0.
+"""Prescription carry: did a directive's tagged values reach its milestone files?
 
-This module imports no `delta_console` module: it reads text and returns values.
+The unit is the literal value a prescription requires (a symbol, a message, a signature), never its
+tag. Pure text analysis, standard library only: this module imports nothing of the console's.
 """
 
 import json
@@ -14,9 +14,8 @@ _MIN_UNIT_LEN = 4
 _MIN_PROSE_UNIT_LEN = 12
 _MAX_SHARING = 1
 _WEAK_CARRY = 0.5
-
-VERDICTS = ("CARRIED", "PARTIAL", "DARK", "SHARED", "PROSE", "UNROUTED")
 CARRY_HEADING = "## Carried from the directive"
+VERDICTS = ("CARRIED", "PARTIAL", "DARK", "SHARED", "PROSE", "UNROUTED")
 
 _ANNOTATION_CUT = re.compile(r"@(?:produces|incident)\b")
 _FSTRING_PREFIX = re.compile(r"\b([frbFRB]{1,2})(?=[\"'])")
@@ -35,102 +34,14 @@ _SECTION_REF = re.compile(r"§\s*([\d.]+)")
 _COVERS = re.compile(r"Covers Contract\s+([^)]*)")
 _SECTION_RANGE = re.compile(r"§\s*(\d[\d.]*)\s*[-–—]\s*§?\s*(\d[\d.]*)")
 
+_SPAN = re.compile(r"`([^`]+)`")
+_HEADING = re.compile(r"#+ (\d[\d.]*)")
+_ANY_HEADING = re.compile(r"\s*#+\s")
+# DeltaConsoleCore §4.9's `mask_code`, by value: the planning engine reads a golden this way.
 _FENCE_LINE = re.compile(r"^\s*`{3,}")
 _INLINE_CODE = re.compile(r"(`+)([^`]*)\1")
-_BACKTICKED = re.compile(r"`([^`]+)`")
-_HEADING = re.compile(r"^#+\s+(\d[\d.]*)")
-_MILESTONE_FILE = re.compile(r"^MILESTONE_(\d+)\.md$")
-_MAX_RANGE = 1000
-
-
-# ---------------------------------------------------------------------------------------------
-# Small helpers
-# ---------------------------------------------------------------------------------------------
-
-
-def _normalize(text: str) -> str:
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def _mask_code(text: str) -> str:
-    """Fenced blocks and inline spans replaced by spaces: length, offsets and newlines kept."""
-    out: list[str] = []
-    in_fence = False
-    for line in re.findall(r"[^\n]*\n|[^\n]+", text):
-        if _FENCE_LINE.match(line):
-            in_fence = not in_fence
-            out.append(re.sub(r"[^\n\r]", " ", line))
-        elif in_fence:
-            out.append(re.sub(r"[^\n\r]", " ", line))
-        else:
-            out.append(_INLINE_CODE.sub(lambda m: " " * len(m.group(0)), line))
-    return "".join(out)
-
-
-def _clean_section(raw: str) -> str:
-    return raw.strip(".")
-
-
-def _expand_range(low: str, high: str) -> list[str]:
-    a, b = low.split("."), high.split(".")
-    if len(a) == len(b) and a[:-1] == b[:-1] and a[-1].isdigit() and b[-1].isdigit():
-        first, last = int(a[-1]), int(b[-1])
-        if first <= last and last - first <= _MAX_RANGE:
-            prefix = ".".join(a[:-1])
-            return [f"{prefix}.{n}" if prefix else str(n) for n in range(first, last + 1)]
-    return [low, high]
-
-
-def _expand_ranges(covers_text: str) -> list[str]:
-    """Every `§` reference in order, a `§A-B` range expanded to the sections it spans."""
-    ranges = {m.start(): m for m in _SECTION_RANGE.finditer(covers_text)}
-    sections: list[str] = []
-    skip_until = -1
-    for match in _SECTION_REF.finditer(covers_text):
-        if match.start() < skip_until:
-            continue
-        span = ranges.get(match.start())
-        if span is not None:
-            sections.extend(
-                _expand_range(_clean_section(span.group(1)), _clean_section(span.group(2)))
-            )
-            skip_until = span.end()
-            continue
-        section = _clean_section(match.group(1))
-        if section:
-            sections.append(section)
-    return sections
-
-
-def _covers(held: str, wanted: str) -> bool:
-    if not held or not wanted:
-        return False
-    return held == wanted or held.startswith(wanted + ".") or wanted.startswith(held + ".")
-
-
-def _title_tokens(title: str) -> list[str]:
-    tokens: list[str] = []
-    for span in _BACKTICKED.findall(title):
-        if len(span) >= _MIN_UNIT_LEN and span not in tokens:
-            tokens.append(span)
-    outside = _BACKTICKED.sub(" ", title)
-    for word in re.findall(r"[A-Za-z0-9_]+", outside):
-        if len(word) >= 5 and word not in tokens:
-            tokens.append(word)
-    return tokens
-
-
-def split_carried(text: str) -> tuple[str, str | None]:
-    """`(synthesized, carried)`: the text split at its first line equal to `CARRY_HEADING`."""
-    head, found, tail = text.partition(f"\n{CARRY_HEADING}\n")
-    if not found:
-        return text, None
-    return head, tail
-
-
-# ---------------------------------------------------------------------------------------------
-# The data
-# ---------------------------------------------------------------------------------------------
+_TITLE_WORD = re.compile(r"[A-Za-z0-9_]+")
+_MILESTONE_FILE = re.compile(r"MILESTONE_(\d+)\.md")
 
 
 @dataclass
@@ -148,25 +59,25 @@ class Prescription:
     lineno: int
     anchors: list[Anchor]
     milestones: list[int]
-    topic_present: bool = False
+    topic_present: bool
 
     @property
     def scoring_anchors(self) -> list[Anchor]:
-        return [a for a in self.anchors if a.distinctive]
+        return [anchor for anchor in self.anchors if anchor.distinctive]
 
     @property
     def carry(self) -> float | None:
         scoring = self.scoring_anchors
         if not scoring:
             return None
-        return sum(1 for a in scoring if a.found) / len(scoring)
+        return sum(anchor.found for anchor in scoring) / len(scoring)
 
     @property
     def delivered(self) -> float | None:
         scoring = self.scoring_anchors
         if not scoring:
             return None
-        return sum(1 for a in scoring if a.found or a.carried) / len(scoring)
+        return sum(anchor.found or anchor.carried for anchor in scoring) / len(scoring)
 
     @property
     def verdict(self) -> str:
@@ -177,10 +88,9 @@ class Prescription:
             return "SHARED"
         if not self.milestones:
             return "UNROUTED"
-        found = sum(1 for a in scoring if a.found)
-        if found == len(scoring):
+        if all(anchor.found for anchor in scoring):
             return "CARRIED"
-        if found or self.topic_present:
+        if any(anchor.found for anchor in scoring) or self.topic_present:
             return "PARTIAL"
         return "DARK"
 
@@ -189,18 +99,17 @@ class Prescription:
 class CoverageMap:
     globals: list[str]
     per_milestone: dict[int, list[str]]
-    offset: int = 0
-    titles: dict[int, str] = field(default_factory=dict)
+    offset: int
+    titles: dict[int, str]
 
     def route(self, section: str) -> list[int]:
-        files = sorted({ordinal - self.offset for ordinal in self.per_milestone})
-        if any(_covers(held, section) for held in self.globals):
-            return files
-        return [
+        """The milestone file numbers a section belongs to: golden ordinal minus the offset."""
+        everywhere = any(_covers(held, section) for held in self.globals)
+        return sorted(
             ordinal - self.offset
-            for ordinal in sorted(self.per_milestone)
-            if any(_covers(held, section) for held in self.per_milestone[ordinal])
-        ]
+            for ordinal, held_sections in self.per_milestone.items()
+            if everywhere or any(_covers(held, section) for held in held_sections)
+        )
 
 
 @dataclass
@@ -219,16 +128,12 @@ class AnchorReport:
     @property
     def mean_carry(self) -> float | None:
         scored = self.scored
-        if not scored:
-            return None
-        return sum(p.carry for p in scored) / len(scored)
+        return sum(p.carry for p in scored) / len(scored) if scored else None
 
     @property
     def mean_delivered(self) -> float | None:
         scored = self.scored
-        if not scored:
-            return None
-        return sum(p.delivered for p in scored) / len(scored)
+        return sum(p.delivered for p in scored) / len(scored) if scored else None
 
     @property
     def weak(self) -> list[Prescription]:
@@ -237,200 +142,244 @@ class AnchorReport:
 
     @property
     def has_findings(self) -> bool:
-        return bool(self.weak or any(p.verdict == "UNROUTED" for p in self.prescriptions))
+        return bool(self.weak) or any(p.verdict == "UNROUTED" for p in self.prescriptions)
 
 
-# ---------------------------------------------------------------------------------------------
-# Harvesting a tagged line's values
-# ---------------------------------------------------------------------------------------------
+# --- Harvesting ----------------------------------------------------------------------------------
 
 
-def _symbols(text: str) -> list[str]:
-    found: list[str] = []
-    for match in _IDENT_CANDIDATE.finditer(text):
-        candidate = match.group(0).strip(".")
-        if len(candidate) >= _MIN_UNIT_LEN and _CODE_SYMBOL.fullmatch(candidate):
-            found.append(candidate)
-    return found
+def _normalize(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _symbols(code: str) -> list[str]:
+    words = (match.group().strip(".") for match in _IDENT_CANDIDATE.finditer(code))
+    return [w for w in words if len(w) >= _MIN_UNIT_LEN and _CODE_SYMBOL.fullmatch(w)]
 
 
 def _span_units(span: str) -> list[str]:
+    """The literals of one backticked span, in the order they appear."""
     span = _FSTRING_PREFIX.sub("", span)
     units: list[str] = []
-    for match in _QUOTED.finditer(span):
-        content = match.group(1) if match.group(1) is not None else match.group(2)
-        for fragment in _INTERPOLATION.split(content):
-            if len(_normalize(fragment)) >= _MIN_PROSE_UNIT_LEN:
-                units.append(_normalize(fragment))
-        for body in _INTERPOLATION.findall(content):
-            units.extend(_symbols(body[1:-1]))
-    units.extend(_symbols(_QUOTED.sub(" ", span)))
+    done = 0
+    for quoted in _QUOTED.finditer(span):
+        units += _symbols(span[done : quoted.start()])
+        done = quoted.end()
+        content = quoted.group(1) if quoted.group(1) is not None else quoted.group(2)
+        position = 0
+        for body in _INTERPOLATION.finditer(content):
+            units += _fragment(content[position : body.start()])
+            units += _symbols(body.group())
+            position = body.end()
+        units += _fragment(content[position:])
+    units += _symbols(span[done:])
     return units
+
+
+def _fragment(static: str) -> list[str]:
+    fragment = _normalize(static)
+    return [fragment] if len(fragment) >= _MIN_PROSE_UNIT_LEN else []
 
 
 def harvest_anchors(line: str) -> list[str]:
-    """The values one line requires: message fragments and code symbols, distinct, in order."""
+    """The distinct literal values a line's backticked spans require, in first-seen order."""
     cut = _ANNOTATION_CUT.search(line)
-    body = line[: cut.start()] if cut else line
-    units: list[str] = []
-    for span in _BACKTICKED.findall(body):
-        for unit in _span_units(span):
-            if unit not in units:
-                units.append(unit)
-    return units
+    if cut:
+        line = line[: cut.start()]
+    units = [unit for span in _SPAN.findall(line) for unit in _span_units(span)]
+    return list(dict.fromkeys(units))
 
 
 def _preceding_block(lines: list[str], index: int) -> list[str]:
-    """The lines above `index` up to a blank line, a heading or a prior tagged line."""
-    block: list[str] = []
-    for j in range(index - 1, -1, -1):
-        line = lines[j]
-        if not line.strip() or line.lstrip().startswith("#") or _TAG_RE.search(line):
+    """The lines directly above `index`, back to a blank line, a heading or a tagged line."""
+    start = index
+    while start > 0:
+        above = lines[start - 1]
+        if not above.strip() or _ANY_HEADING.match(above) or _TAG_RE.search(above):
             break
-        block.append(line)
-    block.reverse()
-    return block
+        start -= 1
+    return lines[start:index]
 
 
 def collect_prescriptions(contract_text: str) -> list[Prescription]:
-    lines = contract_text.split("\n")
+    """One prescription per tag of the contract, unrouted and unscored."""
+    lines = contract_text.splitlines()
     prescriptions: list[Prescription] = []
     section = ""
     for index, line in enumerate(lines):
         heading = _HEADING.match(line)
         if heading:
             section = heading.group(1).rstrip(".")
-        tags = [m.group(1) for m in _TAG_RE.finditer(line)]
+        tags = _TAG_RE.findall(line)
         if not tags:
             continue
         units = harvest_anchors(line)
         if not units:
-            for earlier in _preceding_block(lines, index):
-                for unit in harvest_anchors(earlier):
-                    if unit not in units:
-                        units.append(unit)
+            block = _preceding_block(lines, index)
+            units = list(dict.fromkeys(u for above in block for u in harvest_anchors(above)))
         for tag in tags:
-            prescriptions.append(
-                Prescription(
-                    tag=tag,
-                    section=section,
-                    lineno=index + 1,
-                    anchors=[Anchor(text=unit) for unit in units],
-                    milestones=[],
-                )
-            )
+            anchors = [Anchor(unit) for unit in units]
+            prescriptions.append(Prescription(tag, section, index + 1, anchors, [], False))
     return prescriptions
 
 
-# ---------------------------------------------------------------------------------------------
-# Routing: the golden's coverage map and its offset
-# ---------------------------------------------------------------------------------------------
+# --- The coverage map ----------------------------------------------------------------------------
+
+
+def _blank(text: str) -> str:
+    return " " * len(text)
+
+
+def _mask_code(text: str) -> str:
+    """`text` with its fenced blocks and code spans blanked, every offset and newline kept."""
+    masked: list[str] = []
+    fenced = False
+    for line in text.split("\n"):
+        if _FENCE_LINE.match(line):
+            fenced = not fenced  # any fence line toggles, one with an info string too
+            masked.append(_blank(line))
+        elif fenced:
+            masked.append(_blank(line))
+        else:
+            masked.append(_INLINE_CODE.sub(lambda match: _blank(match.group()), line))
+    return "\n".join(masked)
+
+
+def _covers(held: str, wanted: str) -> bool:
+    """Whether one section holds the other, by whole components."""
+    if not held or not wanted:
+        return False
+    return held == wanted or held.startswith(wanted + ".") or wanted.startswith(held + ".")
+
+
+def _range_sections(first: str, last: str) -> list[str]:
+    """Every section from `first` to `last` under one parent, else the two endpoints."""
+    parent, _, low = first.rpartition(".")
+    far_parent, _, high = last.rpartition(".")
+    if parent != far_parent or int(low) > int(high):
+        return [first, last]
+    prefix = f"{parent}." if parent else ""
+    return [f"{prefix}{number}" for number in range(int(low), int(high) + 1)]
+
+
+def _plain_refs(text: str) -> list[str]:
+    return [ref.strip(".") for ref in _SECTION_REF.findall(text) if ref.strip(".")]
+
+
+def _expand_ranges(covers_text: str) -> list[str]:
+    """Every section a coverage text names, its ranges spelled out."""
+    sections: list[str] = []
+    done = 0
+    for match in _SECTION_RANGE.finditer(covers_text):
+        sections += _plain_refs(covers_text[done : match.start()])
+        sections += _range_sections(match.group(1).rstrip("."), match.group(2).rstrip("."))
+        done = match.end()
+    sections += _plain_refs(covers_text[done:])
+    return list(dict.fromkeys(sections))
 
 
 def parse_coverage_map(golden_text: str) -> CoverageMap:
+    """The golden's global sections and plan entries, at offset 0."""
     masked = _mask_code(golden_text)
-    global_match = _GLOBAL_SECTIONS.search(masked)
-    globals_ = _expand_ranges(global_match.group(1)) if global_match else []
+    found = _GLOBAL_SECTIONS.search(masked)
+    global_sections = _expand_ranges(found.group(1)) if found else []
+
     per_milestone: dict[int, list[str]] = {}
     titles: dict[int, str] = {}
-    for original, masked_line in zip(golden_text.split("\n"), masked.split("\n")):
-        entry = _PLAN_ENTRY.match(masked_line)
-        if entry is None:
+    for line, hidden in zip(golden_text.split("\n"), masked.split("\n")):
+        entry = _PLAN_ENTRY.match(hidden)
+        if not entry:
             continue
         ordinal = int(entry.group(1))
         if ordinal in per_milestone:
             continue
-        rest_start = entry.start(2)
-        rest_masked = masked_line[rest_start:]
-        rest_original = original[rest_start:]
-        covers_at = rest_masked.find("(Covers")
-        title_text = rest_original if covers_at < 0 else rest_original[:covers_at]
-        titles[ordinal] = title_text.strip(" \t-–—:*.")
-        covers = _COVERS.search(rest_masked)
+        covers = _COVERS.search(hidden)
         per_milestone[ordinal] = _expand_ranges(covers.group(1)) if covers else []
+        # The masked line finds the clause; the title is read from the line as written.
+        end = hidden.find("(Covers")
+        title = line[entry.start(2) : end if end >= 0 else len(line)].strip()
+        titles[ordinal] = title.lstrip("-–—:. ").removesuffix("**").strip()
     if not per_milestone:
-        raise ValueError("golden has no plan entry")
-    return CoverageMap(globals=globals_, per_milestone=per_milestone, offset=0, titles=titles)
+        raise ValueError("no plan entries in the golden: expected lines like `1. **M1 - …`")
+    return CoverageMap(global_sections, per_milestone, 0, titles)
+
+
+def _title_tokens(title: str) -> list[str]:
+    spans = [span for span in _SPAN.findall(title) if len(span) >= _MIN_UNIT_LEN]
+    words = [word for word in _TITLE_WORD.findall(_SPAN.sub(" ", title)) if len(word) >= 5]
+    return list(dict.fromkeys(spans + words))
 
 
 def resolve_offset(cmap: CoverageMap, milestones: dict[int, str]) -> int:
-    """The offset (ordinal minus file) at which the golden's titles best match the files."""
+    """The offset (golden ordinal minus file number) the files' content supports best."""
     ordinals = sorted(cmap.per_milestone)
-    if not ordinals:
-        raise ValueError("cannot align golden ordinals: the golden has no plan entry")
-    texts = {n: split_carried(text)[0] for n, text in milestones.items()}
-    token_map = {o: _title_tokens(cmap.titles.get(o, "")) for o in ordinals}
-    candidates = {0} | {ordinals[0] - n for n in texts}
-    best: tuple[int, int, int, int] | None = None
-    for offset in candidates:
-        matched = tokens_present = routable = 0
-        for ordinal in ordinals:
-            text = texts.get(ordinal - offset)
-            if text is None:
-                continue
-            routable += 1
-            present = sum(1 for token in token_map[ordinal] if token in text)
-            if present:
-                matched += 1
-                tokens_present += present
-        score = (matched, tokens_present, routable, offset)
-        if best is None or score > best:
-            best = score
-    assert best is not None
-    matched, _, routable, offset = best
-    if routable == 0:
+    tokens = {ordinal: _title_tokens(cmap.titles.get(ordinal, "")) for ordinal in ordinals}
+    candidates = {0} | {ordinals[0] - number for number in milestones}
+
+    def score(offset: int) -> tuple[int, int, int, int]:
+        routable = [ordinal for ordinal in ordinals if ordinal - offset in milestones]
+        hits = [
+            sum(token in milestones[ordinal - offset] for token in tokens[ordinal])
+            for ordinal in routable
+        ]
+        return sum(hit > 0 for hit in hits), sum(hits), len(routable), offset
+
+    matched, _, routable, offset = max(score(candidate) for candidate in candidates)
+    floor = max(1, routable // 2)
+    if not routable or (any(tokens.values()) and matched < floor):
         raise ValueError(
-            "cannot align golden ordinals to the milestone files: none maps to a file"
-        )
-    if any(token_map.values()) and matched < max(1, routable // 2):
-        raise ValueError(
-            f"cannot align golden ordinals to the milestone files: only {matched} of "
-            f"{routable} routable titles match"
+            f"cannot align golden ordinals with the milestone files: the best offset ({offset}) "
+            f"routes {routable} and matches {matched} titles"
         )
     return offset
 
 
-# ---------------------------------------------------------------------------------------------
-# Scoring
-# ---------------------------------------------------------------------------------------------
+# --- Scoring -------------------------------------------------------------------------------------
+
+
+def split_carried(text: str) -> tuple[str, str | None]:
+    """A milestone as (what the planner synthesized, the carried section or None)."""
+    synthesized, heading, carried = text.partition(f"\n{CARRY_HEADING}\n")
+    return synthesized, carried if heading else None
+
+
+def _topic_present(tag: str, texts: list[str]) -> bool:
+    leaf = tag.rsplit("/", 1)[-1]
+    words = [w.lower() for w in re.split(r"[._-]", leaf) if len(w) >= _MIN_UNIT_LEN]
+    return bool(words) and any(all(word in text.lower() for word in words) for text in texts)
 
 
 def build_report(
     *, stem: str, contract_text: str, golden_text: str, milestones: dict[int, str]
 ) -> AnchorReport:
-    synthesized: dict[int, str] = {}
-    carried: dict[int, str] = {}
-    for number, text in milestones.items():
-        head, tail = split_carried(text)
-        synthesized[number] = _normalize(head)
-        if tail is not None:
-            carried[number] = _normalize(tail)
+    """Grade each prescription of one directive against its milestones' texts."""
+    parts = {number: split_carried(text) for number, text in milestones.items()}
+    synthesized = {number: above for number, (above, _) in parts.items()}
+    carried = {number: below for number, (_, below) in parts.items() if below is not None}
 
     cmap = parse_coverage_map(golden_text)
-    cmap.offset = resolve_offset(cmap, {n: split_carried(t)[0] for n, t in milestones.items()})
-    lowered = {n: text.lower() for n, text in synthesized.items()}
-
+    cmap.offset = resolve_offset(cmap, synthesized)
     prescriptions = collect_prescriptions(contract_text)
-    lines_of: dict[str, set[int]] = {}
-    for p in prescriptions:
-        for anchor in p.anchors:
-            lines_of.setdefault(anchor.text, set()).add(p.lineno)
 
-    for p in prescriptions:
-        p.milestones = [n for n in cmap.route(p.section) if n in synthesized]
-        for anchor in p.anchors:
-            anchor.distinctive = len(lines_of[anchor.text]) <= _MAX_SHARING
-            needle = _normalize(anchor.text)
-            anchor.found = any(needle in synthesized[n] for n in p.milestones)
-            anchor.carried = not anchor.found and any(
-                needle in carried[n] for n in p.milestones if n in carried
-            )
-        leaf = p.tag.rsplit("/", 1)[-1]
-        words = [w.lower() for w in re.split(r"[._\-]", leaf) if len(w) >= _MIN_UNIT_LEN]
-        p.topic_present = bool(words) and any(
-            all(word in lowered[n] for word in words) for n in p.milestones
+    tagged_lines: dict[str, set[int]] = {}
+    for prescription in prescriptions:
+        for anchor in prescription.anchors:
+            tagged_lines.setdefault(anchor.text, set()).add(prescription.lineno)
+
+    normalized = {number: _normalize(text) for number, text in synthesized.items()}
+    normalized_carried = {number: _normalize(text) for number, text in carried.items()}
+    for prescription in prescriptions:
+        routed = [n for n in cmap.route(prescription.section) if n in milestones]
+        prescription.milestones = routed
+        prescription.topic_present = _topic_present(
+            prescription.tag, [synthesized[n] for n in routed]
         )
-
+        for anchor in prescription.anchors:
+            anchor.distinctive = len(tagged_lines[anchor.text]) <= _MAX_SHARING
+            anchor.found = any(anchor.text in normalized[n] for n in routed)
+            anchor.carried = not anchor.found and any(
+                anchor.text in normalized_carried.get(n, "") for n in routed
+            )
     return AnchorReport(
         stem=stem,
         prescriptions=prescriptions,
@@ -443,63 +392,68 @@ def build_report(
 def load_and_report(
     *, directives_dir: str | Path, stem: str, milestones_dir: str | Path
 ) -> AnchorReport:
-    directives = Path(directives_dir)
-    contract = directives / f"{stem}.contract.md"
-    golden = directives / f"{stem}.golden.md"
-    for sidecar in (contract, golden):
-        if not sidecar.is_file():
-            raise FileNotFoundError(f"missing sidecar: {sidecar}")
+    """Read a directive's sidecars and a directory's milestone files, and grade them."""
+    sidecars = []
+    for kind in ("contract", "golden"):
+        path = Path(directives_dir) / f"{stem}.{kind}.md"
+        if not path.is_file():
+            raise FileNotFoundError(f"missing sidecar: {path}")
+        sidecars.append(path.read_text(encoding="utf-8"))
+
     milestones: dict[int, str] = {}
-    directory = Path(milestones_dir)
-    if directory.is_dir():
-        for path in sorted(directory.iterdir()):
-            match = _MILESTONE_FILE.match(path.name)
-            if match and path.is_file():
-                milestones[int(match.group(1))] = path.read_text(encoding="utf-8")
+    for path in Path(milestones_dir).glob("MILESTONE_*.md"):
+        match = _MILESTONE_FILE.fullmatch(path.name)
+        if match:
+            milestones[int(match.group(1))] = path.read_text(encoding="utf-8")
     if not milestones:
-        raise FileNotFoundError(f"no MILESTONE_<n>.md files in {directory}")
+        raise FileNotFoundError(f"no milestone files in {milestones_dir}")
+
+    contract_text, golden_text = sidecars
     return build_report(
         stem=stem,
-        contract_text=contract.read_text(encoding="utf-8"),
-        golden_text=golden.read_text(encoding="utf-8"),
-        milestones=milestones,
+        contract_text=contract_text,
+        golden_text=golden_text,
+        milestones=dict(sorted(milestones.items())),
     )
 
 
-# ---------------------------------------------------------------------------------------------
-# The record
-# ---------------------------------------------------------------------------------------------
+# --- The record ----------------------------------------------------------------------------------
 
 
-def record_path(framework_root: Path, build: str, stem: str) -> Path:
+def record_path(framework_root: str | Path, build: str, stem: str) -> Path:
     return Path(framework_root) / ".ai" / "reports" / "anchors" / build / f"{stem}.json"
 
 
 def write_record(report: AnchorReport, path: Path, build: str) -> None:
-    with_carried = report.carried_files > 0
+    """The audit record the build review reads."""
+    counts = {verdict: 0 for verdict in VERDICTS}
+    for prescription in report.prescriptions:
+        counts[prescription.verdict] += 1
+
     weak = []
-    for p in report.weak:
-        entry: dict = {
-            "tag": p.tag,
-            "carry": p.carry,
-            "milestones": list(p.milestones),
-            "missing": [a.text for a in p.scoring_anchors if not a.found],
+    for prescription in report.weak:
+        entry = {
+            "tag": prescription.tag,
+            "carry": prescription.carry,
+            "milestones": prescription.milestones,
+            "missing": [a.text for a in prescription.scoring_anchors if not a.found],
         }
-        if with_carried:
-            entry["in_carried"] = [a.text for a in p.anchors if a.carried]
+        if report.carried_files:
+            entry["in_carried"] = [a.text for a in prescription.scoring_anchors if a.carried]
         weak.append(entry)
-    record: dict = {
+
+    record = {
         "build": build,
         "directive": report.stem,
         "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "milestone_count": report.milestone_count,
-        "counts": {v: sum(1 for p in report.prescriptions if p.verdict == v) for v in VERDICTS},
+        "counts": counts,
         "mean_carry": report.mean_carry,
         "findings": report.has_findings,
         "weak": weak,
         "unrouted": [p.tag for p in report.prescriptions if p.verdict == "UNROUTED"],
     }
-    if with_carried:
+    if report.carried_files:
         record["carried_files"] = report.carried_files
         record["delivered_carry"] = report.mean_delivered
     path = Path(path)

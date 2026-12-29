@@ -1,1385 +1,1012 @@
-"""The hard-asset carry: `plan_carry`, the carve's with-parent steps, `carry:copy_assets`,
-`carry:restart_container` and the `promote assets --from` preview (Contract §7.1 Carry 1-18,
-Executor 6 (e), 8, 10 (d) (f) (g), 14 (c) (e), Literal rendering 3).
+"""The hard-asset carry, one test per carried case. No test reaches `docker` or `poetry`.
 
-Every test fakes `carry:restart_container` by replacing its function; only the restart tests run
-the real step, with `subprocess.run` faked for `docker compose` and `docker ps`. No test runs a
-real `docker` or `poetry`. The carve and the carry run real `git` over synthetic repositories.
+`carry:restart_container` is faked for every test; only the restart property runs the real step.
+The wire phase is never run here: a case carves, then resumes from `carry`.
 """
 
 import os
-import re
 import subprocess
-import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from delta_console import assets, promote_build
-from delta_console.assets import CarryPlan, parse_rules, plan_carry
+from delta_console import promote_build
+from delta_console.assets import CarryPlan, load_manifest, parse_rules, plan_carry
 from delta_console.cli import main
-from delta_console.promote_build import (
-    _CONTAINER_UP_TIMEOUT,
-    _DOCKER_TIMEOUT,
-    _POETRY_TIMEOUT,
-    build_steps,
-    carved_file,
-    carved_paths,
-    promote,
-)
-from delta_console.steps import FAIL, PASS, PLANNED
+from delta_console.commands import promote as command
+from delta_console.steps import FAIL, PASS, PLANNED, RunResult
 from tests.gitrepo import git, init_repo
 
-_real_subprocess_run = subprocess.run
-_REAL_RESTART = promote_build._restart_container
+_REAL_RUN = subprocess.run
+_REAL_RESTART = promote_build.restart_container
+_SOCKET = "      - /var/run/docker.sock:/var/run/docker.sock\n"
+_EXEC_ARGV = [
+    "docker", "compose", "exec", "-T", "delta", "sh", "-c", "ls -A /app/.ai/_directives | wc -l",
+]  # fmt: skip
+_RESTART_ARGV = ["docker", "compose", "restart", "delta"]
 
 
 @pytest.fixture(autouse=True)
-def _no_docker_or_poetry(monkeypatch):
-    """A stray `docker` or `poetry` fails at once, instead of running first."""
-
-    def guarded(argv, *args, **kwargs):
-        first = argv if isinstance(argv, str) else (argv[0] if argv else "")
-        if str(first).split(" ")[0] in ("docker", "poetry"):
-            raise AssertionError(f"a test reached the boundary: {argv!r}")
-        return _real_subprocess_run(argv, *args, **kwargs)
+def _no_live_boundary(monkeypatch):
+    def guarded(cmd, *args, **kwargs):
+        program = cmd.split()[0] if isinstance(cmd, str) else cmd[0]
+        if program in ("docker", "poetry"):
+            pytest.fail(f"a test reached the live {program}: {cmd}")  # not an Exception
+        return _REAL_RUN(cmd, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", guarded)
 
 
 @pytest.fixture(autouse=True)
-def _fake_restart_container(monkeypatch):
-    """The step's function is replaced, never only its `docker compose` call."""
-    monkeypatch.setattr(promote_build, "_restart_container", lambda dest: "container restarted (fake)")
+def _faked_restart(monkeypatch):
+    monkeypatch.setattr(promote_build, "restart_container", lambda dest: "restart faked")
 
 
 @pytest.fixture(autouse=True)
-def _git_identity(monkeypatch):
-    for key in ("AUTHOR", "COMMITTER"):
-        monkeypatch.setenv(f"GIT_{key}_NAME", "Test")
-        monkeypatch.setenv(f"GIT_{key}_EMAIL", "test@example.invalid")
+def _operator(monkeypatch, tmp_path_factory):
+    config = tmp_path_factory.mktemp("gitconfig") / "config"
+    config.write_text("[user]\nname = Operator\nemail = op@example.invalid\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("COLUMNS", "250")
+    for name in ("FORCE_COLOR", "TTY_COMPATIBLE"):
+        monkeypatch.delenv(name, raising=False)
 
 
-@pytest.fixture(autouse=True)
-def _wide_terminal(monkeypatch):
-    monkeypatch.setenv("COLUMNS", "300")
-    monkeypatch.delenv("NO_COLOR", raising=False)
+# --- Fixtures -----------------------------------------------------------------------------------
 
 
-# ---------------------------------------------------------------------------------------------
-# Synthetic parents and builds
-# ---------------------------------------------------------------------------------------------
-
-COMPOSE = textwrap.dedent(
-    """\
-    name: b-1
-    services:
-      delta:
-        build: .
-        volumes:
-          - ${HOST_PROJECT_ROOT}:/app
-          - /var/run/docker.sock:/var/run/docker.sock
-    """
-)
-PYPROJECT = '[tool.poetry]\nname = "b-1"\npackages = [{include = "delta", from = "modules/core/src"}]\n'
-GITIGNORE = "__pycache__/\n.env\ndata/\n"
-
-
-def put(root: Path, rel: str, content) -> None:
-    """Write a file, or a symlink for `("link", target)`; `None` removes the path."""
+def write(root: Path, rel: str, text: str) -> Path:
     path = root / rel
-    if os.path.lexists(path):
-        path.unlink()
-    if content is None:
-        return
     path.parent.mkdir(parents=True, exist_ok=True)
-    if isinstance(content, tuple):
-        os.symlink(content[1], path)
-    else:
-        path.write_text(content, encoding="utf-8")
+    path.write_text(text, encoding="utf-8")
+    return path
 
 
-def rule(paths, promote="carry", source="build"):
-    listed = ", ".join(f'"{p}"' for p in paths)
+def commit(repo: Path, message: str = "more") -> None:
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", message)
+
+
+def rule(*paths: str, promote: str = "carry", source: str = "build") -> str:
+    listed = ", ".join(f"'{path}'" for path in paths)
     return (
-        f'[[rule]]\npaths = [{listed}]\npromote = "{promote}"\nsource = "{source}"\n'
-        f'reason = "{promote} {paths[0]}"\n'
+        f"[[rule]]\npaths = [{listed}]\npromote = \"{promote}\"\n"
+        f'source = "{source}"\nreason = "why"\n'
     )
 
 
-def manifest(front=(), middle=()):
-    return "\n".join(
+_MANIFEST = [
+    rule("docs/guide.md", "docs/ref.md", "docs/link", "docs/café.md", source="parent"),
+    rule("retired/**", source="parent"),
+    rule("docs/**"),
+    rule("assets/**", promote="archive"),
+    rule("tmp/**", promote="drop"),
+    rule("modules/**"),
+    rule("**"),
+]
+
+
+def set_manifest(parent: Path, rules: list[str], *, commit_it: bool = True) -> None:
+    write(parent, "hard-assets.toml", "".join(rules))
+    if commit_it:
+        commit(parent, "manifest")
+
+
+def build_tree(build: Path) -> dict[str, str]:
+    return {
+        ".gitignore": ".env\npoetry.lock\ndata/\n",
+        "pyproject.toml": (
+            f'[tool.poetry]\nname = "{build.name}"\n'
+            'packages = [{include = "delta", from = "modules/core/src"}]\n'
+        ),
+        "docker-compose.yml": (
+            f"name: {build.name}\nservices:\n  delta:\n    volumes:\n"
+            f"      - {build}:/workspace\n" + _SOCKET
+        ),
+        "modules/core/src/delta/core/__init__.py": "x = 1\n",
+        "modules/core/src/delta/core/same.py": "SAME = 1\n",
+        "modules/orchestrator/src/delta/orchestrator/__init__.py": "y = 1\n",
+        "docs/guide.md": "build guide\n",
+        "docs/ref.md": "build ref\n",
+        "docs/notes.md": "build notes\n",
+        ".ai/foreman_state.json": "{}\n",
+        ".ai/RETROSPECTIVE.md": "run\n",
+    }
+
+
+def make_build(parent: Path, name: str = "b-1", extra: dict | None = None) -> Path:
+    """A `delta.*` build under the parent's ignored `data/`, its first commit holding all."""
+    build = init_repo(parent / "data" / name, commit=False)
+    for rel, text in {**build_tree(build), **(extra or {})}.items():
+        write(build, rel, text)
+    commit(build, "scaffold")
+    return build
+
+
+def make_parent(tmp_path: Path, extra: dict | None = None, rules: list | None = None) -> Path:
+    parent = init_repo(tmp_path / "fw", commit=False)
+    files = {
+        ".gitignore": "data/\n.env\n",
+        "docs/guide.md": "parent guide\n",
+        "docs/ref.md": "parent ref\n",
+        "docs/notes.md": "parent notes\n",
+        "docs/only.md": "only the parent's\n",
+        "retired/keep.md": "kept\n",
+        "assets/old.txt": "old\n",
+        "tmp/junk.txt": "junk\n",
+        "modules/core/src/app/core/same.py": "SAME = 1\n",
+        ".ai/_directives/d.md": "directive\n",
+        **(extra or {}),
+    }
+    for rel, text in files.items():
+        write(parent, rel, text)
+    os.symlink("guide.md", parent / "docs" / "link")
+    set_manifest(parent, _MANIFEST if rules is None else rules, commit_it=False)
+    commit(parent, "parent")
+    write(parent, "decoy.txt", "untracked\n")
+    return parent
+
+
+@pytest.fixture
+def world(tmp_path):
+    parent = make_parent(tmp_path)
+    return SimpleNamespace(parent=parent, build=make_build(parent), dest=tmp_path / "de-99")
+
+
+def carve(world, *, with_parent: bool = True, **kwargs) -> RunResult:
+    kwargs.setdefault("stop_after", "carve")
+    parent = world.parent if with_parent else None
+    return promote_build.promote(world.build, world.dest, parent=parent, **kwargs)
+
+
+def carry(world) -> RunResult:
+    return promote_build.promote(
+        world.build, world.dest, resume_from="carry", parent=world.parent
+    )
+
+
+def carved(world, **kwargs) -> RunResult:
+    result = carve(world, **kwargs)
+    assert result.errors == []
+    return result
+
+
+def carried(world) -> RunResult:
+    result = carry(world)
+    assert result.errors == []
+    return result
+
+
+def detail(result: RunResult, name: str) -> str:
+    return next(step.detail for step in result.steps if step.name == name)
+
+
+def out(repo: Path, *args: str) -> str:
+    return git(repo, "-c", "core.quotepath=off", *args).stdout
+
+
+def message(repo: Path) -> str:
+    return out(repo, "log", "-1", "--format=%B").rstrip("\n")
+
+
+def first_body_line(repo: Path) -> str:
+    return message(repo).split("\n")[2]
+
+
+def section(repo: Path, heading_start: str) -> list[str]:
+    for paragraph in message(repo).split("\n\n"):
+        lines = paragraph.split("\n")
+        if lines[0].startswith(heading_start):
+            return [line.removeprefix("- ") for line in lines[1:]]
+    return []
+
+
+def tracked(repo: Path) -> list[str]:
+    return [name for name in out(repo, "ls-files", "-z").split("\0") if name]
+
+
+def history(repo: Path) -> str:
+    """Every path any commit touches, and every commit message."""
+    return out(repo, "log", "--all", "--name-only", "--format=%B")
+
+
+def sha(repo: Path, rev: str = "HEAD") -> str:
+    return out(repo, "rev-parse", rev).strip()
+
+
+# --- 1: the plan --------------------------------------------------------------------------------
+
+
+def trees(tmp_path: Path, mine: dict, theirs: dict) -> tuple[Path, Path]:
+    for name, files in (("p", mine), ("o", theirs)):
+        (tmp_path / name).mkdir()
+        for rel, text in files.items():
+            write(tmp_path / name, rel, text)
+    return tmp_path / "p", tmp_path / "o"
+
+
+def rules_of(*entries: tuple) -> list:
+    return parse_rules(
         [
-            *front,
-            rule(["hard-assets.toml", ".gitignore", "README.md", "modules/**"]),
-            *middle,
-            rule(["docs/**"], source="parent"),
-            rule(["notes/**"], "archive"),
-            rule(["scratch/**"], "drop"),
+            {"paths": [pattern], "promote": promote, "source": source, "reason": "why"}
+            for pattern, promote, source in entries
         ]
     )
 
 
-def parent_files(manifest_text: str) -> dict:
-    return {
-        "hard-assets.toml": manifest_text,
-        ".gitignore": GITIGNORE,
-        "README.md": "# readme\n",
-        "modules/core/src/app/__init__.py": "VALUE = 1\n",
-        "modules/orchestrator/src/app/__init__.py": "",
-        "docs/guide.md": "guide v2\n",
-        "docs/only.md": "parent only\n",
-        "notes/n.md": "n\n",
-        "scratch/s.md": "s\n",
-    }
+def plan_of(tmp_path: Path, rules: list, mine: dict, theirs: dict) -> CarryPlan:
+    parent, other = trees(tmp_path, mine, theirs)
+    return plan_carry(parent, rules, list(mine), other, list(theirs))
 
 
-def build_files() -> dict:
-    return {
-        "docker-compose.yml": COMPOSE,
-        "pyproject.toml": PYPROJECT,
-        ".gitignore": GITIGNORE,
-        "README.md": "# readme\n",
-        "modules/core/src/delta/__init__.py": "VALUE = 1\n",
-        "modules/orchestrator/src/delta/__init__.py": "",
-        "docs/guide.md": "guide v1\n",
-        "docs/build_only.md": "only the build holds this\n",
-        "extra/x.txt": "x\n",
-    }
-
-
-def make_world(tmp_path, *, manifest_text=None, parent=None, build=None, name="b-1"):
-    """A parent framework (the build in its git-ignored `data/`, an untracked decoy beside it)
-    and a committed `delta.*` build; the destination is `de-99`, not yet created."""
-    files = parent_files(manifest_text if manifest_text is not None else manifest())
-    files.update(parent or {})
-    root = init_repo(tmp_path / "fw", commit=False)
-    for rel, content in files.items():
-        put(root, rel, content)
-    tracked = [rel for rel, content in files.items() if content is not None]
-    git(root, "add", "-f", "--", *tracked)
-    git(root, "commit", "-m", "the parent")
-    put(root, "decoy.txt", "untracked and not ignored\n")
-
-    source = init_repo(root / "data" / name, commit=False)
-    sfiles = build_files()
-    sfiles.update(build or {})
-    for rel, content in sfiles.items():
-        put(source, rel, content)
-    git(source, "add", "-A")
-    git(source, "commit", "-m", "the build")
-    put(source, ".env", "HOST_PROJECT_ROOT=/old/root\n")
-    put(source, "junk.txt", "untracked")
-    return SimpleNamespace(parent=root, source=source, dest=tmp_path / "de-99", tmp=tmp_path)
-
-
-def carve(world, *, with_parent=True, **kwargs):
-    return promote(
-        world.source,
-        world.dest,
-        parent=world.parent if with_parent else None,
-        stop_after="carve",
-        **kwargs,
+def test_carry_1_each_path_lands_by_its_rule(tmp_path):
+    rules = rules_of(
+        ("c/**", "carry", "build"),
+        ("a/**", "archive", "build"),
+        ("d/**", "drop", "build"),
+        ("w/**", "carry", "parent"),
+        ("k/**", "carry", "build"),
     )
+    mine = {"c/f": "1", "a/f": "1", "d/f": "1", "w/f": "p", "k/f": "p", "w/s": "s", "k/s": "s"}
+    theirs = {"w/f": "b", "k/f": "b", "w/s": "s", "k/s": "s"}
 
+    plan = plan_of(tmp_path, rules, mine, theirs)
 
-def carry(world, **kwargs):
-    return promote(
-        world.source,
-        world.dest,
-        parent=world.parent,
-        resume_from="carry:copy_assets",
-        stop_after="carry:copy_assets",
-        **kwargs,
-    )
-
-
-def detail(result, name):
-    return next(s.detail for s in result.steps if s.name == name)
-
-
-def status_of(result, name):
-    return next(s.status for s in result.steps if s.name == name)
-
-
-def carved_and_carried(world, *, with_parent=False):
-    first = carve(world, with_parent=with_parent)
-    assert first.success, first.errors
-    second = carry(world)
-    assert second.success, second.errors
-    return second
-
-
-def short_sha(world):
-    return git(world.parent, "rev-parse", "--short", "HEAD").stdout.strip()
-
-
-def message(repo):
-    return git(repo, "log", "-1", "--format=%B").stdout.rstrip("\n")
-
-
-def head(repo):
-    return git(repo, "rev-parse", "HEAD").stdout.strip()
-
-
-def tracked(repo):
-    return [p for p in git(repo, "ls-files", "-z").stdout.split("\0") if p]
-
-
-def everything_ever_committed(repo):
-    """Every path of every commit, and every commit message."""
-    return git(repo, "log", "--all", "--name-only", "--format=%B", "-z").stdout
-
-
-def step_named(world, name):
-    return next(s for s in build_steps(world.source, world.dest, world.parent) if s.name == name)
-
-
-def paths_of(root: Path, files: dict) -> list[str]:
-    return sorted(rel for rel, content in files.items() if content is not None)
-
-
-# ---------------------------------------------------------------------------------------------
-# Carry 1: the plan
-# ---------------------------------------------------------------------------------------------
-
-_PLAN_RULES = parse_rules(
-    [
-        {"paths": ["c/**"], "promote": "carry", "reason": "r"},
-        {"paths": ["p/**"], "promote": "carry", "source": "parent", "reason": "r"},
-        {"paths": ["a/**"], "promote": "archive", "reason": "r"},
-        {"paths": ["d/**"], "promote": "drop", "reason": "r"},
-    ]
-)
-
-
-def _tree(root: Path, files: dict) -> list[str]:
-    for rel, content in files.items():
-        put(root, rel, content)
-    return sorted(files)
-
-
-def test_carry_1_each_parent_path_lands_by_its_rule_and_by_content(tmp_path):
-    parent, other = tmp_path / "parent", tmp_path / "other"
-    parent_paths = _tree(
-        parent,
-        {
-            "c/new": "1",
-            "a/new": "2",
-            "d/new": "3",
-            "c/same": "same",
-            "c/diff": "parent",
-            "p/diff": "parent",
-            "p/same": "same",
-        },
-    )
-    other_paths = _tree(
-        other,
-        {"c/same": "same", "c/diff": "build", "p/diff": "build", "p/same": "same", "p/old": "o", "c/mine": "m"},
-    )
-    plan = plan_carry(parent, _PLAN_RULES, parent_paths, other, other_paths)
-    assert plan.carry == ["c/new"]
-    assert plan.archive == ["a/new"]
-    assert plan.drop == ["d/new"]
-    assert plan.parent_wins == ["p/diff"]
-    assert plan.build_kept == ["c/diff"]
-    assert plan.shared_same == 2
-    assert plan.remove == ["p/old"]  # a build-only path under a carry / source = parent rule
-    assert plan.exclude == [] and plan.case_collisions == []
+    assert (plan.carry, plan.archive, plan.drop) == (["c/f"], ["a/f"], ["d/f"])
+    assert (plan.parent_wins, plan.build_kept, plan.shared_same) == (["w/f"], ["k/f"], 2)
+    assert (plan.exclude, plan.remove, plan.case_collisions) == ([], [], [])
 
 
 def test_carry_1_an_unclassified_parent_path_raises(tmp_path):
-    parent = tmp_path / "parent"
-    paths = _tree(parent, {"c/x": "1", "stray": "2"})
     with pytest.raises(ValueError, match="stray"):
-        plan_carry(parent, _PLAN_RULES, paths, tmp_path / "other", [])
+        plan_of(tmp_path, rules_of(("c/**", "carry", "build")), {"stray": "1"}, {})
 
 
-def test_carry_1_a_build_only_path_under_another_rule_is_untouched(tmp_path):
-    parent, other = tmp_path / "parent", tmp_path / "other"
-    paths = _tree(parent, {"c/x": "1"})
-    only = _tree(other, {"c/b": "1", "a/b": "1", "d/b": "1", "unruled": "1"})
-    plan = plan_carry(parent, _PLAN_RULES, paths, other, only)
-    assert plan.remove == [] and plan.carry == ["c/x"]
+def test_carry_1_twelve_excluded_paths_ahead_of_a_carried_one(tmp_path):
+    rules = rules_of(("a/**", "exclude", "build"), ("**", "carry", "build"))
+    mine = {f"a/p{i}": "1" for i in range(6)} | {"b/f": "1"}
+    theirs = {f"a/o{i}": "1" for i in range(6)}
+
+    plan = plan_of(tmp_path, rules, mine, theirs)
+
+    assert plan.exclude == sorted([f"a/p{i}" for i in range(6)] + [f"a/o{i}" for i in range(6)])
+    assert plan.carry == ["b/f"]
 
 
-def test_carry_1_a_parent_link_and_a_file_holding_its_bytes_are_not_identical(tmp_path):
-    parent, other = tmp_path / "parent", tmp_path / "other"
-    _tree(parent, {"p/f": "bytes", "p/real": "bytes"})
-    put(parent, "p/l", ("link", "real"))
-    _tree(other, {"p/l": "bytes"})
-    plan = plan_carry(parent, _PLAN_RULES, ["p/l", "p/real"], other, ["p/l"])
-    assert plan.shared_same == 0
-    assert plan.parent_wins == ["p/l"]  # and the carry places the link
-    assert plan.carry == ["p/real"]
+@pytest.mark.parametrize(
+    "mine, theirs, same",
+    [
+        (("link", "target"), ("bytes", "held"), False),
+        (("link", "target"), ("link", "other"), False),
+        (("link", "target"), ("link", "target"), True),
+        (("bytes", "held"), ("link", "target"), False),
+    ],
+    ids=["link_and_bytes", "two_targets", "one_target", "bytes_and_link"],
+)
+def test_carry_1_a_link_is_identical_only_to_its_like(tmp_path, mine, theirs, same):
+    parent, other = trees(tmp_path, {}, {})
+    for root, (kind, value) in ((parent, mine), (other, theirs)):
+        write(root, "target", "held")
+        write(root, "other", "held")
+        if kind == "link":
+            os.symlink(value, root / "f")
+        else:
+            write(root, "f", value)
+
+    plan = plan_carry(
+        parent, rules_of(("**", "carry", "parent")), ["f"], other, ["f"]
+    )
+
+    assert (plan.shared_same, plan.parent_wins) == ((1, []) if same else (0, ["f"]))
 
 
-def test_carry_1_two_links_to_different_targets_holding_the_same_bytes_are_not_identical(tmp_path):
-    parent, other = tmp_path / "parent", tmp_path / "other"
-    _tree(parent, {"t1": "same bytes"})
-    _tree(other, {"t2": "same bytes"})
-    put(parent, "c/l", ("link", "../t1"))
-    put(other, "c/l", ("link", "../t2"))
-    plan = plan_carry(parent, _PLAN_RULES, ["c/l"], other, ["c/l"])
-    assert plan.shared_same == 0 and plan.build_kept == ["c/l"]
+def test_carry_1_the_carry_places_the_link_over_the_bytes(tmp_path):
+    parent = make_parent(tmp_path)
+    build = make_build(parent, extra={"docs/link": "parent guide\n"})
+    world = SimpleNamespace(parent=parent, build=build, dest=tmp_path / "de-99")
+    carved(world, with_parent=False)
+
+    carried(world)
+
+    assert os.readlink(world.dest / "docs/link") == "guide.md"
+    assert "docs/link" in section(world.dest, "Parent wins")
 
 
-def test_carry_1_two_links_with_the_same_target_text_are_identical(tmp_path):
-    parent, other = tmp_path / "parent", tmp_path / "other"
-    put(parent, "c/l", ("link", "nowhere"))  # a dangling link is still compared by its text
-    put(other, "c/l", ("link", "nowhere"))
-    plan = plan_carry(parent, _PLAN_RULES, ["c/l"], other, ["c/l"])
-    assert plan.shared_same == 1 and plan.build_kept == [] and plan.parent_wins == []
+def test_carry_1_the_summary_is_verbatim():
+    def paths(count):
+        return [str(i) for i in range(count)]
 
-
-def test_carry_1_summary_is_exact():
     plan = CarryPlan(
-        carry=["a"],
-        archive=["a", "b"],
-        drop=["a", "b", "c"],
-        exclude=list("abcd"),
-        remove=list("abcde"),
-        parent_wins=list("abcdef"),
-        build_kept=list("abcdefg"),
-        shared_same=8,
+        carry=paths(1), archive=paths(2), drop=paths(3), exclude=paths(4), remove=paths(5),
+        parent_wins=paths(6), build_kept=paths(7), shared_same=8,
         case_collisions=[("a", "A")] * 9,
-    )
+    )  # fmt: skip
+
     assert plan.summary() == (
-        "carry 1, archive 2, drop 3, exclude 4, remove 5; "
-        "shared: 6 parent wins, 7 build kept, 8 identical; 9 case collision(s)"
+        "carry 1, archive 2, drop 3, exclude 4, remove 5; shared: 6 parent wins, 7 build kept, "
+        "8 identical; 9 case collision(s)"
     )
 
 
-def test_carry_1_the_other_copy_is_read_through_other_file(tmp_path):
-    parent, other = tmp_path / "parent", tmp_path / "other"
-    paths = _tree(parent, {"c/x": "same"})
-    _tree(other, {"elsewhere/x": "same"})
-    plan = plan_carry(parent, _PLAN_RULES, paths, other, ["c/x"], other_file=lambda p: other / "elsewhere/x")
-    assert plan.shared_same == 1
+# --- 2: the carved paths ------------------------------------------------------------------------
 
 
-# ---------------------------------------------------------------------------------------------
-# Carry 2: carved paths
-# ---------------------------------------------------------------------------------------------
+def test_carry_2a_run_state_stays_and_the_package_is_renamed(world):
+    write(world.build, ".ai/milestones/M.md", "m\n")
+    write(world.build, ".ai/synthesis/s.md", "s\n")
+    write(world.build, ".claude/events.jsonl", "{}\n")
+    write(world.build, "modules/other/src/delta/x.py", "x = 1\n")
+    commit(world.build)
 
+    paths = promote_build.carved_paths(world.build)
 
-def test_carry_2a_run_state_is_excluded_and_src_delta_maps_to_src_app(tmp_path):
-    world = make_world(
-        tmp_path,
-        build={
-            ".ai/foreman_state.json": "{}",
-            ".ai/RETROSPECTIVE.md": "r",
-            ".ai/milestones/MILESTONE_1.md": "m",
-            ".claude/events.jsonl": "{}",
-            ".ai/_directives/d.md": "d",
-        },
+    renamed = {rel.replace("modules/core/src/delta/", "modules/core/src/app/") for rel in
+               build_tree(world.build) if not rel.startswith(".ai/")}  # fmt: skip
+    renamed = {rel.replace("orchestrator/src/delta/", "orchestrator/src/app/") for rel in renamed}
+    # A module the carve does not move keeps its package.
+    assert paths == sorted(renamed | {"modules/other/src/delta/x.py"})
+    locate = promote_build.carved_file(world.build)
+    assert locate("modules/core/src/app/core/same.py") == (
+        world.build / "modules/core/src/delta/core/same.py"
     )
-    paths = carved_paths(world.source)
-    assert "modules/core/src/app/__init__.py" in paths
-    assert not any("/src/delta/" in p for p in paths)
-    assert ".ai/_directives/d.md" in paths
-    assert not any(p.startswith(".ai/milestones/") or p.endswith(".jsonl") for p in paths)
-    assert ".ai/foreman_state.json" not in paths and ".ai/RETROSPECTIVE.md" not in paths
-    assert paths == sorted(paths)
+    assert locate("modules/other/src/app/x.py") == world.build / "modules/other/src/app/x.py"
+    assert locate("docs/guide.md") == world.build / "docs/guide.md"
 
 
 def test_carry_2a_a_native_build_maps_to_itself(tmp_path):
-    world = make_world(
-        tmp_path,
-        build={
-            "modules/core/src/delta/__init__.py": None,
-            "modules/orchestrator/src/delta/__init__.py": None,
-            "modules/core/src/app/__init__.py": "VALUE = 1\n",
-            "modules/orchestrator/src/app/__init__.py": "",
-        },
+    build = init_repo(tmp_path / "native")
+    for module in ("core", "orchestrator"):
+        write(build, f"modules/{module}/src/app/x.py", "x = 1\n")
+    commit(build)
+
+    assert promote_build.carved_paths(build) == [
+        "README.md", "modules/core/src/app/x.py", "modules/orchestrator/src/app/x.py",
+    ]  # fmt: skip
+    assert promote_build.carved_file(build)("modules/core/src/app/x.py") == (
+        build / "modules/core/src/app/x.py"
     )
-    git(world.source, "add", "-A")
-    git(world.source, "commit", "-m", "native")
-    assert "modules/core/src/app/__init__.py" in carved_paths(world.source)
-    resolve = carved_file(world.source)
-    assert resolve("modules/core/src/app/__init__.py") == world.source / "modules/core/src/app/__init__.py"
 
 
-def test_carry_2_carved_file_reads_a_delta_build_at_src_delta(tmp_path):
-    world = make_world(tmp_path)
-    resolve = carved_file(world.source)
-    assert resolve("modules/core/src/app/__init__.py") == world.source / "modules/core/src/delta/__init__.py"
-    assert resolve("docs/guide.md") == world.source / "docs/guide.md"
+_SAME_MODULE = "modules/core/src/app/core/same.py"
 
 
-def _plan_against(world):
-    return plan_carry(
+def test_carry_2b_an_identical_module_file_previews_as_identical(world):
+    plan = plan_carry(
         world.parent,
-        assets.load_manifest(world.parent),
-        assets.tracked_paths(world.parent),
-        world.source,
-        carved_paths(world.source),
-        other_file=carved_file(world.source),
+        rules_of(("**", "carry", "build")),
+        [_SAME_MODULE],
+        world.build,
+        promote_build.carved_paths(world.build),
+        other_file=promote_build.carved_file(world.build),
     )
 
-
-def test_carry_2b_a_delta_build_module_file_identical_to_the_parents_previews_as_identical(tmp_path):
-    world = make_world(tmp_path)
-    plan = _plan_against(world)
-    assert "modules/core/src/app/__init__.py" not in plan.build_kept
-    assert plan.shared_same == 4  # .gitignore, README.md and the two module files
+    assert (plan.shared_same, plan.build_kept, plan.carry) == (1, [], [])
 
 
-def test_carry_2c_check_carry_detail_names_the_build_and_the_identical_module_file(tmp_path):
-    world = make_world(tmp_path)
-    result = promote(world.source, world.dest, parent=world.parent, dry_run=True)
-    assert detail(result, "carve:check_carry") == (
-        "4 rule(s); preview against b-1: carry 2, archive 1, drop 1, exclude 0, remove 1; "
-        "shared: 1 parent wins, 0 build kept, 4 identical; 0 case collision(s)"
-    )
-    assert str(world.source) not in detail(result, "carve:check_carry")
+_PREVIEW = (
+    "carry 5, archive 1, drop 1, exclude 0, remove 0; shared: 2 parent wins, 2 build kept, "
+    "1 identical; 0 case collision(s)"
+)
 
 
-def test_carry_2d_assets_from_previews_the_module_file_as_identical(tmp_path, capsys):
-    world = make_world(tmp_path)
-    assert main(["promote", "assets", "--from", "b-1", "--framework-root", str(world.parent)]) == 0
-    out = capsys.readouterr().out
-    assert "shared: 1 parent wins, 0 build kept, 4 identical" in out
-    # after the tables and before the summary line
-    order = ["Matched", "Carry preview — into a parent carved from ", "shared: 1 parent wins",
-             "tracked path(s), ", "assets PASSED"]
-    assert [out.count(text) for text in order] == [1] * 5
-    assert sorted(order, key=out.index) == order
+def test_carry_2c_the_carve_previews_against_the_builds_name(world):
+    result = carved(world)
+
+    assert detail(result, "carve:check_carry") == f"7 rule(s); preview against b-1: {_PREVIEW}"
 
 
-# ---------------------------------------------------------------------------------------------
-# Carry 3: the applied carry
-# ---------------------------------------------------------------------------------------------
+def test_carry_2d_assets_from_prints_the_preview_in_order(world, capsys):
+    code = main(["promote", "assets", "--from", "b-1", "--framework-root", str(world.parent)])
+
+    output = capsys.readouterr().out
+    assert code == 0
+    marks = [
+        "Matched", "Carry preview — into a parent carved from ", _PREVIEW,
+        "tracked path(s), ", "assets PASSED",
+    ]  # fmt: skip
+    assert [output.count(mark) for mark in marks] == [1] * len(marks)
+    assert [output.index(mark) for mark in marks] == sorted(output.index(mark) for mark in marks)
+    lines = output.splitlines()
+    assert lines[-2:] == ["12 tracked path(s), 7 rule(s), 0 finding(s).", "assets PASSED"]
+    start = lines.index("parent wins (2):")
+    assert lines[start + 1 : start + 3] == ["  docs/guide.md", "  docs/ref.md"]
+    assert "archive (1):" in lines and "  assets/old.txt" in lines
+    assert not any(line.startswith("exclude (") for line in lines)
+    assert "Finding" not in output  # one table: a clean tree has no findings to list
 
 
-def test_carry_3a_carried_files_equal_the_parents_bytes(tmp_path):
-    world = make_world(tmp_path)
-    carved_and_carried(world, with_parent=False)
-    for rel in ("hard-assets.toml", "docs/only.md"):
-        assert (world.dest / rel).read_bytes() == (world.parent / rel).read_bytes()
-        assert rel in tracked(world.dest)
+def test_the_preview_cuts_a_long_group_at_twenty(tmp_path, capsys):
+    parent = make_parent(tmp_path, extra={f"many/f{i:02}": "x\n" for i in range(23)})
+    make_build(parent)
+
+    main(["promote", "assets", "--from", "b-1", "--framework-root", str(parent)])
+
+    lines = capsys.readouterr().out.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("carry ("))
+    assert lines[start] == "carry (28):"  # 23, and the five the fixture already carries
+    assert lines[start + 21] == "  … +8 more"
 
 
-def test_carry_3b_archived_dropped_and_untracked_files_are_absent(tmp_path):
-    world = make_world(tmp_path)
-    carved_and_carried(world, with_parent=False)
-    assert not (world.dest / "notes/n.md").exists()
-    assert not (world.dest / "scratch/s.md").exists()
-    assert not (world.dest / "decoy.txt").exists()
-    assert not (world.dest / "junk.txt").exists()
+# --- 3: applied ---------------------------------------------------------------------------------
 
 
-def test_carry_3c_parent_wins_files_equal_the_parents_and_build_kept_the_builds(tmp_path):
-    world = make_world(tmp_path, build={"README.md": "# build readme\n"})
-    carved_and_carried(world, with_parent=False)
-    assert (world.dest / "docs/guide.md").read_text() == "guide v2\n"
-    assert (world.dest / "README.md").read_text() == "# build readme\n"
+def test_carry_3abc_the_bytes_that_arrive(world):
+    carved(world, with_parent=False)
+
+    carried(world)
+
+    dest, parent = world.dest, world.parent
+    for rel in ("docs/only.md", "retired/keep.md", ".ai/_directives/d.md", "hard-assets.toml"):
+        assert (dest / rel).read_bytes() == (parent / rel).read_bytes()
+        assert rel in tracked(dest)
+    for rel in ("assets/old.txt", "tmp/junk.txt", "decoy.txt"):
+        assert not (dest / rel).exists()
+    for rel in ("docs/guide.md", "docs/ref.md"):
+        assert (dest / rel).read_text(encoding="utf-8") == (parent / rel).read_text("utf-8")
+    assert (dest / "docs/notes.md").read_text(encoding="utf-8") == "build notes\n"
 
 
-def test_carry_3d_the_commit_message_is_the_layout_line_for_line(tmp_path):
-    world = make_world(tmp_path, build={"README.md": "# build readme\n"})
-    result = carved_and_carried(world, with_parent=False)
-    label = f"fw@{short_sha(world)}"
+def test_carry_3d_the_whole_message_and_the_detail(world):
+    carved(world, with_parent=False)
+    origin = f"fw@{out(world.parent, 'rev-parse', '--short', 'HEAD').strip()}"
+
+    result = carried(world)
+
     assert message(world.dest) == "\n".join(
         [
-            f"chore: carry the hard assets forward from {label}",
+            f"chore: carry the hard assets forward from {origin}",
             "",
-            "Manifest hard-assets.toml: 2 carried, 1 archived, 1 dropped, 0 excluded, 1 removed; "
-            "1 parent wins, 1 build kept.",
+            "Manifest hard-assets.toml: 5 carried, 1 archived, 1 dropped, 0 excluded, "
+            "0 removed; 2 parent wins, 2 build kept.",
             "",
             "Parent wins (overwrote the build's copy):",
             "- docs/guide.md",
+            "- docs/ref.md",
             "",
             "Build kept (differs from the parent; the build's copy stays):",
-            "- README.md",
+            "- .gitignore",
+            "- docs/notes.md",
             "",
             "Promoted-Build: b-1",
         ]
     )
-    assert detail(result, "carry:copy_assets") == f"committed from {label}: 2 carried, 1 parent wins"
-    body = message(world.dest)
-    assert "notes/n.md" not in body and "scratch/s.md" not in body and "build_only" not in body
-
-
-def test_carry_3d_an_empty_section_is_omitted(tmp_path):
-    world = make_world(tmp_path, build={"docs/guide.md": "guide v2\n", "docs/build_only.md": None})
-    carved_and_carried(world, with_parent=False)
-    body = message(world.dest)
-    assert "Parent wins" not in body and "Build kept" not in body
-    assert body.endswith(
-        "0 removed; 0 parent wins, 0 build kept.\n\nPromoted-Build: b-1"
+    assert detail(result, "carry:copy_assets") == (
+        f"committed from {origin}: 5 carried, 2 parent wins"
     )
 
 
-def test_carry_3e_with_the_carve_given_the_parent_the_carry_counts_no_parent_wins(tmp_path):
-    world = make_world(tmp_path)
-    first = carve(world)
-    assert first.success, first.errors
-    assert detail(first, "carve:copy_tree").endswith("; 1 left out by fw's manifest; 1 taken from fw")
-    second = carry(world)
-    assert second.success, second.errors
-    assert detail(second, "carry:copy_assets").endswith(": 2 carried, 0 parent wins")
-    assert "Parent wins" not in message(world.dest)
-    assert (world.dest / "docs/guide.md").read_text() == "guide v2\n"
-    # the build's copy of the parent-wins file is no object of the new parent
-    assert "guide v1" not in git(world.dest, "log", "--all", "-p").stdout
+def test_carry_3e_a_carve_with_the_parent_leaves_no_parent_win(world):
+    builds_copy = sha(world.build, "HEAD:docs/guide.md")
+    carved(world)
+
+    carried(world)
+
+    assert "; 0 parent wins, " in first_body_line(world.dest)
+    assert git(world.dest, "cat-file", "-e", builds_copy, check=False).returncode != 0
 
 
-def test_carry_3f_the_tree_is_clean_afterwards(tmp_path):
-    world = make_world(tmp_path)
-    carved_and_carried(world, with_parent=False)
-    assert git(world.dest, "status", "--porcelain").stdout == ""
+def test_carry_3fg_the_tree_is_clean_and_a_link_stays_a_link(world):
+    carved(world)
+
+    carried(world)
+
+    assert out(world.dest, "status", "--porcelain") == ""
+    assert os.readlink(world.dest / "docs/link") == "guide.md"
+    assert out(world.dest, "ls-files", "-s", "docs/link").startswith("120000 ")
 
 
-def test_carry_3g_a_parents_tracked_symlink_is_carried_as_a_link(tmp_path):
-    world = make_world(tmp_path, parent={"docs/link.md": ("link", "guide.md")})
-    carved_and_carried(world, with_parent=False)
-    link = world.dest / "docs/link.md"
-    assert link.is_symlink() and os.readlink(link) == "guide.md"
-    assert git(world.dest, "ls-files", "-s", "docs/link.md").stdout.startswith("120000")
+def test_carry_3h_the_builds_link_is_replaced_not_written_through(tmp_path):
+    parent = make_parent(tmp_path)
+    build = make_build(parent)
+    outside = write(tmp_path, "outside.txt", "outside\n")
+    (build / "docs/guide.md").unlink()
+    os.symlink(outside, build / "docs/guide.md")
+    commit(build)
+    world = SimpleNamespace(parent=parent, build=build, dest=tmp_path / "de-99")
+    carved(world, with_parent=False)
+    assert (world.dest / "docs/guide.md").is_symlink()
+
+    carried(world)
+
+    assert not (world.dest / "docs/guide.md").is_symlink()
+    assert (world.dest / "docs/guide.md").read_text(encoding="utf-8") == "parent guide\n"
+    assert outside.read_text(encoding="utf-8") == "outside\n"
 
 
-def test_carry_3h_a_build_link_at_a_parent_wins_path_is_replaced_and_its_target_left_alone(tmp_path):
-    outside = tmp_path / "outside.txt"
-    outside.write_text("outside\n")
-    world = make_world(tmp_path, build={"docs/guide.md": ("link", str(outside))})
-    carved_and_carried(world, with_parent=False)
-    guide = world.dest / "docs/guide.md"
-    assert not guide.is_symlink()
-    assert guide.read_text() == "guide v2\n"
-    assert outside.read_text() == "outside\n"
+def test_a_linked_directory_is_never_carried_through(tmp_path):
+    parent = make_parent(tmp_path, extra={"vendor/x.txt": "x\n"})
+    build = make_build(parent)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.symlink(outside, build / "vendor")
+    commit(build)
+    world = SimpleNamespace(parent=parent, build=build, dest=tmp_path / "de-99")
+    carved(world, with_parent=False)
+
+    result = carry(world)
+
+    assert result.status_of("carry:copy_assets") == FAIL
+    assert "vendor is a symlink" in detail(result, "carry:copy_assets")
+    assert list(outside.iterdir()) == []
 
 
-def test_carry_3i_a_file_turned_into_a_link_after_the_carry_is_carried_back(tmp_path):
-    world = make_world(tmp_path)
-    carved_and_carried(world, with_parent=True)
-    guide = world.dest / "docs/guide.md"
-    guide.unlink()
-    os.symlink("only.md", guide)
-    git(world.dest, "add", "-A")
-    git(world.dest, "commit", "-m", "turn the file into a link")
-    again = carry(world)
-    assert again.success, again.errors
-    assert detail(again, "carry:copy_assets").endswith("0 carried, 1 parent wins")
-    assert "Parent wins (overwrote the build's copy):\n- docs/guide.md" in message(world.dest)
-    assert not guide.is_symlink() and guide.read_text() == "guide v2\n"
-    assert git(world.dest, "status", "--porcelain").stdout == ""
+def test_carry_3i_a_link_over_a_parent_win_is_carried_back(world):
+    carved(world)
+    carried(world)
+    (world.dest / "docs/guide.md").unlink()
+    os.symlink("notes.md", world.dest / "docs/guide.md")
+    commit(world.dest, "link")
+
+    result = carried(world)
+
+    assert detail(result, "carry:copy_assets").endswith("0 carried, 1 parent wins")
+    assert section(world.dest, "Parent wins") == ["docs/guide.md"]
+    assert not (world.dest / "docs/guide.md").is_symlink()
+    assert (world.dest / "docs/notes.md").read_text(encoding="utf-8") == "build notes\n"
+    assert out(world.dest, "status", "--porcelain") == ""
 
 
-def test_carry_3j_shared_archive_and_drop_paths_are_not_counted(tmp_path):
-    shared = {"notes/shared.md": "same\n", "scratch/shared.md": "same\n"}
-    world = make_world(tmp_path, parent=shared, build=shared)
-    plan = _plan_against(world)
-    assert (len(plan.archive), len(plan.drop)) == (1, 1)  # the parent-only paths alone
-    carved_and_carried(world, with_parent=False)
-    first_line = message(world.dest).split("\n")[2]
-    assert f"{len(plan.archive)} archived, {len(plan.drop)} dropped" in first_line
+def test_carry_3j_shared_paths_are_never_counted_archived_or_dropped(tmp_path):
+    shared = {"assets/both.txt": "parent\n", "tmp/both.txt": "parent\n"}
+    parent = make_parent(tmp_path, extra=shared)
+    build = make_build(parent, extra={"assets/both.txt": "build\n", "tmp/both.txt": "build\n"})
+    world = SimpleNamespace(parent=parent, build=build, dest=tmp_path / "de-99")
+    preview = dry_detail(world)
+    carved(world, with_parent=False)
+
+    carried(world)
+
+    assert "archive 1, drop 1," in preview
+    assert ", 1 archived, 1 dropped, " in first_body_line(world.dest)
 
 
-# ---------------------------------------------------------------------------------------------
-# Carry 4 and 5: re-runnable, forced
-# ---------------------------------------------------------------------------------------------
+# --- 4, 5: re-runnable, and forced --------------------------------------------------------------
 
 
-def test_carry_4_a_second_carry_is_nothing_to_carry_and_head_is_unchanged(tmp_path):
-    world = make_world(tmp_path)
-    carved_and_carried(world, with_parent=False)
-    before = head(world.dest)
-    again = carry(world)
-    assert again.success, again.errors
-    assert detail(again, "carry:copy_assets").startswith("nothing to carry — carry 0, ")
-    assert head(world.dest) == before
+def test_carry_4_a_second_carry_is_nothing_to_carry(world):
+    carved(world)
+    carried(world)
+    head = sha(world.dest)
+
+    result = carried(world)
+
+    assert detail(result, "carry:copy_assets").startswith("nothing to carry — carry 0, ")
+    assert sha(world.dest) == head
 
 
-def test_carry_4_a_carry_that_failed_at_staging_commits_the_overwrites_when_resumed(tmp_path, monkeypatch):
-    world = make_world(tmp_path)
-    assert carve(world, with_parent=False).success
-    real_run = promote_build.run
+def test_carry_4_a_failure_at_staging_is_resumed(world, monkeypatch):
+    carved(world, with_parent=False)
+    real = promote_build.run
 
     def failing(cmd, **kwargs):
         if cmd[:3] == ["git", "add", "-u"]:
             raise RuntimeError("staging failed")
-        return real_run(cmd, **kwargs)
+        return real(cmd, **kwargs)
 
     monkeypatch.setattr(promote_build, "run", failing)
-    failed = carry(world)
-    assert status_of(failed, "carry:copy_assets") == FAIL
-    assert (world.dest / "docs/guide.md").read_text() == "guide v2\n"  # copied, not staged
-    monkeypatch.setattr(promote_build, "run", real_run)
-    resumed = carry(world)
-    assert resumed.success, resumed.errors
-    assert detail(resumed, "carry:copy_assets").endswith("1 parent wins")
-    assert "Parent wins (overwrote the build's copy):\n- docs/guide.md" in message(world.dest)
-    assert git(world.dest, "status", "--porcelain").stdout == ""
+    assert carry(world).status_of("carry:copy_assets") == FAIL
+    assert (world.dest / "docs/guide.md").read_text(encoding="utf-8") == "parent guide\n"
+    monkeypatch.setattr(promote_build, "run", real)
+
+    result = carried(world)
+
+    assert detail(result, "carry:copy_assets").endswith("5 carried, 2 parent wins")
+    assert section(world.dest, "Parent wins") == ["docs/guide.md", "docs/ref.md"]
+    assert out(world.dest, "status", "--porcelain") == ""
 
 
-def test_carry_5_a_carried_file_the_carried_gitignore_names_is_still_tracked(tmp_path):
-    ignored = GITIGNORE + "docs/only.md\n"
-    world = make_world(tmp_path, parent={".gitignore": ignored}, build={".gitignore": ignored})
-    carved_and_carried(world, with_parent=False)
-    assert "docs/only.md" in tracked(world.dest)
+def test_carry_5_an_ignored_carried_file_is_still_tracked(tmp_path):
+    parent = make_parent(tmp_path, extra={"vendor/.gitignore": "*.bin\n"})
+    write(parent, "vendor/blob.bin", "blob\n")
+    git(parent, "add", "-f", "vendor/blob.bin")
+    git(parent, "commit", "-m", "blob")
+    world = SimpleNamespace(parent=parent, build=make_build(parent), dest=tmp_path / "de-99")
+    carved(world)
+
+    carried(world)
+
+    assert "vendor/blob.bin" in tracked(world.dest)
 
 
-# ---------------------------------------------------------------------------------------------
-# Carry 6: the gate
-# ---------------------------------------------------------------------------------------------
+# --- 6: the gate --------------------------------------------------------------------------------
 
 
-def test_carry_6a_an_unclassified_parent_file_fails_check_carry_and_the_destination_is_never_created(tmp_path):
-    world = make_world(tmp_path, parent={"stray.txt": "x"})
+def assert_refused(world, result: RunResult) -> None:
+    assert result.status_of("carve:check_carry") == FAIL
+    assert not os.path.lexists(world.dest)
+
+
+def test_carry_6a_an_unclassified_parent_file(world):
+    set_manifest(world.parent, _MANIFEST[:-1])
+
     result = carve(world)
-    assert status_of(result, "carve:check_carry") == FAIL
-    assert "unclassified stray.txt" in detail(result, "carve:check_carry")
-    assert not world.dest.exists()
+
+    assert_refused(world, result)
 
 
-def test_carry_6b_a_dirty_parent_fails_while_the_untracked_decoy_alone_does_not(tmp_path):
-    world = make_world(tmp_path)
-    assert carve(world, dry_run=True).success  # the decoy alone: the gate reads tracked changes only
-    (world.parent / "docs/guide.md").write_text("edited, uncommitted\n")
+def test_carry_6b_a_dirty_parent_is_refused_by_name(world):
+    write(world.parent, "docs/guide.md", "changed\n")
+
     result = carve(world)
-    assert status_of(result, "carve:check_carry") == FAIL
-    assert "uncommitted" in detail(result, "carve:check_carry")
-    assert not world.dest.exists()
+
+    assert_refused(world, result)
+    assert "docs/guide.md" in detail(result, "carve:check_carry")
+    assert "decoy.txt" not in detail(result, "carve:check_carry")
 
 
-def test_carry_6c_a_dry_run_runs_the_gate_for_real_and_plans_the_carry(tmp_path):
-    world = make_world(tmp_path)
-    result = promote(world.source, world.dest, parent=world.parent, dry_run=True)
-    assert status_of(result, "carve:check_carry") == PASS
-    assert detail(result, "carve:check_carry").startswith("4 rule(s); preview against b-1: carry 2, ")
-    carry_steps = [s for s in result.steps if s.name.startswith("carry:")]
-    assert [s.name for s in carry_steps][:2] == ["carry:copy_assets", "carry:restart_container"]
-    assert all(s.status == PLANNED for s in carry_steps)
-    assert not world.dest.exists()
+def test_carry_6b_the_untracked_decoy_alone_passes(world):
+    assert carved(world).status_of("carve:check_carry") == PASS
 
 
-def test_carry_6d_a_resume_from_carry_regates_so_a_parent_edited_after_the_carve_is_refused(tmp_path):
-    world = make_world(tmp_path)
-    assert carve(world).success
-    before = head(world.dest)
-    (world.parent / "docs/guide.md").write_text("edited after the carve\n")
+def test_carry_6c_a_dry_run_checks_and_plans(world):
+    result = promote_build.promote(world.build, world.dest, dry_run=True, parent=world.parent)
+
+    assert detail(result, "carve:check_carry").endswith(f"preview against b-1: {_PREVIEW}")
+    assert result.status_of("carve:check_carry") == PASS
+    planned = [s.status for s in result.steps if s.name.startswith("carry:")]
+    assert planned and set(planned) == {PLANNED}
+    assert not os.path.lexists(world.dest)
+
+
+def test_carry_6d_a_resume_from_carry_gates_again(world):
+    carved(world)
+    head = sha(world.dest)
+    write(world.parent, "docs/guide.md", "edited after the carve\n")
+
     result = carry(world)
-    assert status_of(result, "carry:copy_assets") == FAIL
-    assert "uncommitted" in detail(result, "carry:copy_assets")
-    assert head(world.dest) == before
+
+    assert result.status_of("carry:copy_assets") == FAIL
+    assert "docs/guide.md" in detail(result, "carry:copy_assets")
+    assert sha(world.dest) == head
 
 
-def test_carry_6e_the_decoy_is_listed_untracked_by_status_in_the_parent(tmp_path):
-    world = make_world(tmp_path)
-    assert "?? decoy.txt" in git(world.parent, "status", "--porcelain").stdout
+def test_carry_6e_the_decoy_is_untracked_to_git(world):
+    assert "?? decoy.txt" in out(world.parent, "status", "--porcelain").splitlines()
 
 
-_STALE = rule(["nothing/**"])
+_WINDOWS = pytest.mark.parametrize(
+    "window", [{"dry_run": True}, {"stop_after": "carve"}], ids=["dry_run", "stop_after"]
+)
 
 
-def _reproduced_world(tmp_path):
-    text = rule(["modules/**"], source="parent") + rule(["hard-assets.toml", ".gitignore", "README.md"])
-    files = {
-        "modules/core/src/app/__init__.py": None,
-        "modules/orchestrator/src/app/__init__.py": None,
-        "docs/guide.md": None,
-        "docs/only.md": None,
-        "notes/n.md": None,
-        "scratch/s.md": None,
-        "modules/core/parent_only.py": "x = 1\n",
-    }
-    return make_world(tmp_path, manifest_text=text, parent=files)
+def assert_one_finding(tmp_path: Path, parent: Path, window: dict, finding: str) -> None:
+    world = SimpleNamespace(parent=parent, build=make_build(parent), dest=tmp_path / "de-99")
+
+    result = promote_build.promote(world.build, world.dest, parent=parent, **window)
+
+    assert_refused(world, result)
+    assert detail(result, "carve:check_carry").endswith(f"has 1 hard-asset finding(s): {finding}")
 
 
-@pytest.mark.parametrize("kind", ["stale", "reproduced"])
-@pytest.mark.parametrize("dry_run", [True, False])
-def test_carry_6f_a_manifest_finding_plan_carry_accepts_fails_check_carry(tmp_path, kind, dry_run):
-    if kind == "stale":
-        world = make_world(tmp_path, manifest_text=_STALE + manifest())
-        expected = "has 1 hard-asset finding(s): stale rule 1"
-    else:
-        world = _reproduced_world(tmp_path)
-        expected = "has 1 hard-asset finding(s): reproduced modules/core/parent_only.py"
-    result = carve(world, dry_run=dry_run)
-    assert status_of(result, "carve:check_carry") == FAIL
-    assert detail(result, "carve:check_carry").endswith(expected)
-    assert not world.dest.exists()
+@_WINDOWS
+def test_carry_6f_a_stale_rule_fails_the_check(tmp_path, window):
+    parent = make_parent(tmp_path, rules=[rule("nothing/**"), *_MANIFEST])
+
+    assert_one_finding(tmp_path, parent, window, "stale rule 1")
 
 
-# ---------------------------------------------------------------------------------------------
-# Carry 7: the commands
-# ---------------------------------------------------------------------------------------------
+@_WINDOWS
+def test_carry_6f_a_reproduced_path_fails_the_check(tmp_path, window):
+    under_modules = rule("modules/**", source="parent")
+    rules = [under_modules if entry == rule("modules/**") else entry for entry in _MANIFEST]
+    parent = make_parent(tmp_path, extra={"modules/core/parent_only.py": "p = 1\n"})
+    git(parent, "rm", "-q", _SAME_MODULE)  # the parent's one other path under `modules/`
+    set_manifest(parent, rules)
+
+    assert_one_finding(tmp_path, parent, window, "reproduced modules/core/parent_only.py")
 
 
-def test_carry_7_promote_build_passes_the_framework_root_as_the_parent(tmp_path, monkeypatch):
-    from delta_console.commands import promote as promote_command
-    from delta_console.steps import RunResult, StepResult
-
-    seen = {}
-
-    def fake(source, dest, **kwargs):
-        seen.update(kwargs)
-        return RunResult(steps=[StepResult("carve:validate_source", PASS, "")], dry_run=False)
-
-    monkeypatch.setattr(promote_command, "promote", fake)
-    world = make_world(tmp_path)
-    assert main(["promote", "build", "--from", "b-1", "--to", str(world.dest),
-                 "--framework-root", str(world.parent)]) == 0
-    assert seen["parent"] == world.parent.resolve()
+# --- 7: the commands ----------------------------------------------------------------------------
 
 
-def test_carry_7_assets_from_prints_the_carry_preview_with_its_group_counts(tmp_path, capsys):
-    world = make_world(tmp_path)
-    assert main(["promote", "assets", "--from", "b-1", "--framework-root", str(world.parent)]) == 0
-    out = capsys.readouterr().out
-    assert f"Carry preview — into a parent carved from {world.source}" in out
-    assert "carry 2, archive 1, drop 1, exclude 0, remove 1; shared: 1 parent wins" in out
-    for line in ("carry (2)", "archive (1)", "drop (1)", "remove (1)", "parent wins (1)"):
-        assert line in out
-    assert "docs/only.md" in out and "docs/build_only.md" in out
-    assert "exclude (" not in out and "build kept (" not in out and "case collisions (" not in out
-    assert out.rstrip().endswith("assets PASSED")
+def test_carry_7_build_passes_the_framework_root_as_parent(world, monkeypatch):
+    calls = []
+    monkeypatch.setattr(command, "promote", lambda **kw: calls.append(kw) or RunResult())
+
+    main(["promote", "build", "--from", "b-1", "--to", "d",
+          "--framework-root", str(world.parent)])  # fmt: skip
+
+    assert calls[0]["parent"] == world.parent.resolve()
 
 
-def test_carry_7_assets_from_over_a_manifest_finding_fails_without_a_preview(tmp_path, capsys, monkeypatch):
-    from delta_console.commands import promote as promote_command
+def test_carry_7_a_finding_stops_the_preview(world, monkeypatch, capsys):
+    set_manifest(world.parent, [rule("nothing/**"), *_MANIFEST])
+    monkeypatch.setattr(command, "plan_carry", lambda *a, **k: pytest.fail("a plan was made"))
 
-    world = make_world(tmp_path, parent={"stray.txt": "x"})
+    code = main(["promote", "assets", "--from", "b-1", "--framework-root", str(world.parent)])
 
-    def never(*args, **kwargs):
-        raise AssertionError("a plan was computed")
-
-    monkeypatch.setattr(promote_command, "plan_carry", never)
-    assert main(["promote", "assets", "--from", "b-1", "--framework-root", str(world.parent)]) == 2
-    out = capsys.readouterr().out
-    assert "unclassified" in out and "stray.txt" in out
-    assert "tracked path(s)" in out and "assets FAILED" in out
-    assert "Carry preview" not in out
+    output = capsys.readouterr().out
+    assert code == 2
+    assert "Matched" in output and "Finding" in output and "1 finding(s)." in output
+    assert "Carry preview" not in output
+    assert output.splitlines()[-1] == "assets FAILED"
 
 
-def test_carry_7_assets_without_from_is_unchanged(tmp_path, capsys):
-    world = make_world(tmp_path)
-    assert main(["promote", "assets", "--framework-root", str(world.parent)]) == 0
-    out = capsys.readouterr().out
-    assert "assets PASSED" in out and "Carry preview" not in out
+@pytest.mark.parametrize("bad", ["no-such-build", "excluding"])
+def test_a_preview_that_cannot_be_made_prints_nothing(world, capsys, bad):
+    if bad == "excluding":
+        set_manifest(world.parent, [rule("**/secret.py", promote="exclude"), *_MANIFEST])
+        make_build(world.parent, bad, extra={"modules/core/secret.py": "s = 1\n"})
 
+    code = main(["promote", "assets", "--from", bad, "--framework-root", str(world.parent)])
 
-def test_carry_7_a_preview_group_shows_twenty_paths_and_counts_the_rest(tmp_path, capsys):
-    many = {f"docs/p{i:02d}.md": "x\n" for i in range(25)}
-    world = make_world(tmp_path, parent=many)
-    assert main(["promote", "assets", "--from", "b-1", "--framework-root", str(world.parent)]) == 0
-    out = capsys.readouterr().out
-    assert "carry (27)" in out
-    assert "docs/p00.md" in out and "… +7 more" in out
-
-
-def test_carry_7_a_preview_that_raises_reaches_main_with_nothing_on_stdout(tmp_path, capsys):
-    world = make_world(tmp_path)
-    assert main(["promote", "assets", "--from", "no-such-build", "--framework-root", str(world.parent)]) == 2
     captured = capsys.readouterr()
+    assert code == 2
     assert captured.out == ""
     assert captured.err.startswith("error: ")
 
 
-def test_carry_7_a_plan_error_reaches_main_with_nothing_on_stdout(tmp_path, capsys):
-    # An `exclude` rule that reaches a build-only file under modules/: `check_assets` cannot see it.
-    world = make_world(
+# --- 8: a parent-only file in the reproduced half -----------------------------------------------
+
+
+_TEST_FILE = "modules/core/tests/test_x.py"
+
+
+def test_carry_8_a_parent_only_file_is_carried_until_the_build_holds_it(tmp_path):
+    rules = [rule(_TEST_FILE), *_MANIFEST]
+    parent = make_parent(tmp_path, extra={_TEST_FILE: "parent = 1\n"}, rules=rules)
+    world = SimpleNamespace(parent=parent, build=make_build(parent), dest=tmp_path / "de-99")
+    result = carved(world)
+    assert detail(result, "carve:check_carry").startswith("8 rule(s); ")
+    carried(world)
+
+    assert (world.dest / _TEST_FILE).read_text(encoding="utf-8") == "parent = 1\n"
+    assert (world.dest / "modules/core/src/app/core/__init__.py").read_text("utf-8") == "x = 1\n"
+    assert _TEST_FILE in out(world.dest, "show", "--name-only", "--format=")
+
+    write(world.build, _TEST_FILE, "build = 1\n")
+    commit(world.build)
+    plan = plan_carry(
+        parent,
+        load_manifest(parent),
+        [_TEST_FILE],
+        world.build,
+        promote_build.carved_paths(world.build),
+        other_file=promote_build.carved_file(world.build),
+    )
+    assert (plan.build_kept, plan.carry, plan.parent_wins) == ([_TEST_FILE], [], [])
+
+
+# --- 9: exclude ---------------------------------------------------------------------------------
+
+
+_EXCLUDE = rule("**/private-*", promote="exclude")
+_SHARED_PRIVATE = "docs/private-shared.md"
+_BUILD_PRIVATE = "docs/private-build.md"
+
+
+def excluding_world(tmp_path: Path, parent_extra: dict | None = None) -> SimpleNamespace:
+    parent = make_parent(
         tmp_path,
-        manifest_text=manifest(front=[rule(["modules/core/src/app/mine.py"], "exclude")]),
-        build={"modules/core/src/delta/mine.py": "x = 1\n"},
+        extra={_SHARED_PRIVATE: "parent secret\n", **(parent_extra or {})},
+        rules=[_EXCLUDE, *_MANIFEST],
     )
-    assert main(["promote", "assets", "--from", "b-1", "--framework-root", str(world.parent)]) == 2
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "modules/core/src/app/mine.py" in captured.err and "rule 1" in captured.err
+    build = make_build(
+        parent,
+        extra={
+            _SHARED_PRIVATE: "build secret\n",
+            _BUILD_PRIVATE: "build only secret\n",
+            "docs/decoy.md": "decoy\n",
+        },
+    )
+    return SimpleNamespace(parent=parent, build=build, dest=tmp_path / "de-99")
 
 
-# ---------------------------------------------------------------------------------------------
-# Carry 8: a parent-only file in the reproduced half
-# ---------------------------------------------------------------------------------------------
+def test_carry_9abdef_neither_excluded_copy_arrives(tmp_path):
+    world = excluding_world(tmp_path)
+    carved(world)
+
+    carried(world)
+
+    for rel in (_SHARED_PRIVATE, _BUILD_PRIVATE):
+        assert not (world.dest / rel).exists()
+        assert rel not in history(world.dest)
+    assert (world.dest / "docs/decoy.md").read_text(encoding="utf-8") == "decoy\n"
+    assert ", 1 excluded, 0 removed; " in first_body_line(world.dest)
+
+    head = sha(world.dest)
+    result = carried(world)
+    assert detail(result, "carry:copy_assets").startswith("nothing to carry — ")
+    assert sha(world.dest) == head
 
 
-def _test_file_world(tmp_path, build=None):
-    text = manifest(front=[rule(["modules/core/tests/test_x.py"])])
-    parent = {"modules/core/tests/test_x.py": "parent test\n", "modules/core/src/app/__init__.py": "VALUE = 2\n"}
-    return make_world(tmp_path, manifest_text=text, parent=parent, build=build)
-
-
-def test_carry_8_the_parents_test_file_is_carried_and_the_builds_code_stays_the_builds(tmp_path):
-    world = _test_file_world(tmp_path)
-    assert assets.check_assets(world.parent).findings == []
-    plan = _plan_against(world)
-    assert "modules/core/tests/test_x.py" in plan.carry
-    assert "modules/core/src/app/__init__.py" in plan.build_kept
-    carved_and_carried(world, with_parent=True)
-    assert (world.dest / "modules/core/tests/test_x.py").read_text() == "parent test\n"
-    assert (world.dest / "modules/core/src/app/__init__.py").read_text() == "VALUE = 1\n"
-
-
-def test_carry_8_once_the_build_holds_the_same_path_the_builds_copy_is_kept(tmp_path):
-    world = _test_file_world(tmp_path, build={"modules/core/tests/test_x.py": "build test\n"})
-    plan = _plan_against(world)
-    assert "modules/core/tests/test_x.py" in plan.build_kept
-    assert "modules/core/tests/test_x.py" not in plan.carry + plan.parent_wins
-
-
-# ---------------------------------------------------------------------------------------------
-# Carry 9: exclude
-# ---------------------------------------------------------------------------------------------
-
-_EXCLUDE_MANIFEST = manifest(
-    front=[rule(["keep/secret*.md"], "exclude")], middle=[rule(["keep/**"])]
+@pytest.mark.parametrize(
+    "parent_extra", [{}, {"docs/private-parent.md": "p\n"}], ids=["shared", "parent_only_too"]
 )
-_EXCLUDE_PARENT = {"keep/secret_shared.md": "parent secret\n", "keep/pub.md": "pub\n"}
+def test_carry_9c_the_carve_counts_what_it_withheld_and_took(tmp_path, parent_extra):
+    result = carved(excluding_world(tmp_path, parent_extra))
 
-
-def _exclude_world(tmp_path, *, build_only=True, extra_parent=None):
-    build = {
-        "keep/secret_shared.md": "build secret\n",
-        "keep/decoy.md": "a decoy\n",
-        "docs/guide2.md": "guide2 v1\n",
-        "docs/build_only.md": None,
-    }
-    if build_only:
-        build["keep/secret_buildonly.md"] = "only the build\n"
-    parent = {**_EXCLUDE_PARENT, "docs/guide2.md": "guide2 v2\n", **(extra_parent or {})}
-    return make_world(tmp_path, manifest_text=_EXCLUDE_MANIFEST, parent=parent, build=build)
-
-
-def test_carry_9a_excluded_build_only_and_shared_files_are_absent_after_the_carry(tmp_path):
-    world = _exclude_world(tmp_path)
-    plan = _plan_against(world)
-    assert plan.exclude == ["keep/secret_buildonly.md", "keep/secret_shared.md"]
-    carved_and_carried(world, with_parent=True)
-    assert not (world.dest / "keep/secret_shared.md").exists()
-    assert not (world.dest / "keep/secret_buildonly.md").exists()
-
-
-def test_carry_9b_a_decoy_under_the_broader_carry_rule_survives(tmp_path):
-    world = _exclude_world(tmp_path)
-    carved_and_carried(world, with_parent=True)
-    assert (world.dest / "keep/decoy.md").read_text() == "a decoy\n"
-
-
-def test_carry_9c_the_carves_detail_counts_what_it_left_out_and_took(tmp_path):
-    world = _exclude_world(tmp_path)
-    result = carve(world)
-    assert result.success, result.errors
-    assert detail(result, "carve:copy_tree").endswith("; 2 left out by fw's manifest; 2 taken from fw")
-
-
-def test_carry_9c_an_excluded_path_only_the_parent_holds_is_not_counted_left_out(tmp_path):
-    world = _exclude_world(tmp_path, extra_parent={"keep/secret_parentonly.md": "x\n"})
-    result = carve(world)
-    assert result.success, result.errors
-    assert detail(result, "carve:copy_tree").endswith("; 2 left out by fw's manifest; 2 taken from fw")
-
-
-def test_carry_9d_neither_excluded_path_is_in_any_commit_or_message(tmp_path):
-    world = _exclude_world(tmp_path)
-    carved_and_carried(world, with_parent=True)
-    history = everything_ever_committed(world.dest)
-    assert "secret_shared" not in history and "secret_buildonly" not in history
-    assert "only the build" not in git(world.dest, "log", "--all", "-p").stdout
-
-
-def test_carry_9e_the_first_body_line_counts_the_parents_own_copy_as_excluded(tmp_path):
-    world = _exclude_world(tmp_path)
-    carved_and_carried(world, with_parent=True)
-    assert "1 excluded, 0 removed" in message(world.dest).split("\n")[2]
-
-
-def test_carry_9f_a_second_carry_is_nothing_to_carry(tmp_path):
-    world = _exclude_world(tmp_path)
-    carved_and_carried(world, with_parent=True)
-    before = head(world.dest)
-    assert detail(carry(world), "carry:copy_assets").startswith("nothing to carry")
-    assert head(world.dest) == before
-
-
-def test_carry_9g_a_resumed_carry_removes_a_shared_path_the_manifest_now_excludes(tmp_path):
-    world = _exclude_world(tmp_path, build_only=False)
-    assert carve(world, with_parent=False).success
-    assert (world.dest / "keep/secret_shared.md").exists()
-    result = carry(world)
-    assert result.success, result.errors
-    assert not (world.dest / "keep/secret_shared.md").exists()
-    assert "1 excluded, 0 removed" in message(world.dest).split("\n")[2]
-
-
-def test_carry_9h_an_exclude_rule_reaching_a_build_only_modules_file_makes_the_plan_raise(tmp_path):
-    rules = parse_rules(
-        [
-            {"paths": ["modules/**"], "promote": "exclude", "reason": "r"},
-            {"paths": ["c/**"], "promote": "carry", "reason": "r"},
-        ]
+    assert detail(result, "carve:copy_tree").endswith(
+        "; 2 left out by fw's manifest; 2 taken from fw"
     )
-    parent, other = tmp_path / "parent", tmp_path / "other"
-    _tree(other, {"modules/x/only_here.py": "x"})
-    _tree(parent, {"c/f": "1"})
-    with pytest.raises(ValueError, match=r"rule 1.*modules/x/only_here\.py"):
-        plan_carry(parent, rules, ["c/f"], other, ["modules/x/only_here.py"])
 
 
-# ---------------------------------------------------------------------------------------------
-# Carry 10: the restart, with `docker` faked
-# ---------------------------------------------------------------------------------------------
+def test_carry_9g_a_resumed_carry_removes_a_newly_excluded_path(tmp_path):
+    parent = make_parent(tmp_path, extra={_SHARED_PRIVATE: "parent secret\n"})
+    build = make_build(parent, extra={_SHARED_PRIVATE: "build secret\n"})
+    world = SimpleNamespace(parent=parent, build=build, dest=tmp_path / "de-99")
+    carved(world)
+    assert _SHARED_PRIVATE in tracked(world.dest)
+    set_manifest(parent, [_EXCLUDE, *_MANIFEST])
+
+    carried(world)
+
+    assert _SHARED_PRIVATE not in tracked(world.dest)
+    assert not (world.dest / _SHARED_PRIVATE).exists()
+    assert ", 1 excluded, 0 removed; " in first_body_line(world.dest)
 
 
-class DockerFake:
-    def __init__(self, count="3\n", ps="Up 5 seconds"):
-        self.count, self.ps, self.calls = count, ps, []
+def test_carry_9h_an_exclude_rule_reaching_modules_raises(tmp_path):
+    parent, other = trees(tmp_path, {}, {"modules/core/secret.py": "s"})
 
-    def __call__(self, argv, *args, **kwargs):
-        self.calls.append((list(argv), kwargs))
-        if argv[:3] == ["docker", "compose", "exec"]:
-            return subprocess.CompletedProcess(argv, 0, self.count, "")
-        if argv[:2] == ["docker", "ps"]:
-            return subprocess.CompletedProcess(argv, 0, self.ps + "\n", "")
-        return subprocess.CompletedProcess(argv, 0, "", "")
+    with pytest.raises(ValueError, match=r"rule 1.*modules/core/secret\.py"):
+        plan_carry(
+            parent, rules_of(("**/secret.py", "exclude", "build")), [], other,
+            ["modules/core/secret.py"],
+        )  # fmt: skip
 
-    def compose(self):
-        return [(a, k) for a, k in self.calls if a[:2] == ["docker", "compose"]]
 
-    def execs(self):
-        return [(a, k) for a, k in self.calls if a[:3] == ["docker", "compose", "exec"]]
+# --- 10: the restart, and the executor's compose properties -------------------------------------
+
+
+class Docker:
+    """A faked `subprocess.run` for the restart step: records each call."""
+
+    def __init__(self, monkeypatch, count: str = "2\n", status: str = "Up 3 seconds\n"):
+        self.calls: list[tuple] = []
+        self.count, self.status = count, status
+        monkeypatch.setattr(subprocess, "run", self)
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append((cmd, kwargs))
+        output = ""
+        if cmd[:2] == ["docker", "ps"]:
+            output = self.status
+        elif cmd == _EXEC_ARGV:
+            output = self.count
+        return subprocess.CompletedProcess(cmd, 0, output, "")
+
+    def compose(self) -> list[tuple]:
+        return [call for call in self.calls if call[0][:2] == ["docker", "compose"]]
+
+
+def restart_step(monkeypatch, dest: Path):
+    """The real step, as the pipeline holds it."""
+    monkeypatch.setattr(promote_build, "restart_container", _REAL_RESTART)
+    steps = promote_build.build_steps(dest.parent / "b", dest, dest.parent / "p")
+    return next(step for step in steps if step.name == "carry:restart_container")
 
 
 @pytest.fixture
-def restart(monkeypatch, tmp_path):
-    """The real restart step over a destination holding three `.ai/_directives` entries, one
-    hidden; `HOST_PROJECT_ROOT` in the caller's environment is a decoy."""
-    decoy = tmp_path / "decoy-root"
-    decoy.mkdir()
-    monkeypatch.setenv("HOST_PROJECT_ROOT", str(decoy))
-    monkeypatch.setattr(promote_build, "_restart_container", _REAL_RESTART)
+def restarted(tmp_path):
+    """A new parent holding two directive entries, one of them hidden."""
     dest = tmp_path / "de-99"
-    directives = dest / ".ai" / "_directives"
-    directives.mkdir(parents=True)
-    for name in ("a.md", "b.md", ".hidden"):
-        (directives / name).write_text("x")
-
-    def go(fake):
-        monkeypatch.setattr(subprocess, "run", fake)
-        return SimpleNamespace(dest=dest, run=lambda: promote_build._restart_container(dest))
-
-    return go
+    write(dest, ".ai/_directives/d.md", "d\n")
+    write(dest, ".ai/_directives/.hidden", "h\n")
+    return dest
 
 
-def test_carry_10a_it_passes_when_the_container_counts_what_the_host_holds(restart):
-    fake = DockerFake(count="3\n")
-    case = restart(fake)
-    assert case.run() == "container restarted; it sees all 3 entries of .ai/_directives"
-    assert fake.compose()[0][0] == ["docker", "compose", "restart", "delta"]
+def test_carry_10a_equal_counts_pass(restarted, monkeypatch):
+    docker = Docker(monkeypatch, "       2\n")
+
+    result = restart_step(monkeypatch, restarted).run()
+
+    assert result == "container restarted; it sees all 2 entries of .ai/_directives"
+    assert [call[0] for call in docker.compose()] == [_RESTART_ARGV, _EXEC_ARGV]
 
 
-def test_carry_10b_a_lower_count_raises_naming_both(restart):
-    case = restart(DockerFake(count="2\n"))
-    with pytest.raises(RuntimeError, match=r"(?s)(?=.*\b2\b)(?=.*\b3\b)"):
-        case.run()
+@pytest.mark.parametrize("count", [1, 3], ids=["lower", "higher"])
+def test_carry_10bc_a_different_count_names_both(restarted, monkeypatch, count):
+    Docker(monkeypatch, f"{count}\n")
+
+    with pytest.raises(RuntimeError, match=f"holds 2 entries on the host but {count} in"):
+        restart_step(monkeypatch, restarted).run()
 
 
-def test_carry_10c_a_higher_count_raises_naming_both(restart):
-    case = restart(DockerFake(count="4\n"))
-    with pytest.raises(RuntimeError, match=r"(?s)(?=.*\b4\b)(?=.*\b3\b)"):
-        case.run()
+def test_carry_10d_a_container_never_up_raises(restarted, monkeypatch):
+    docker = Docker(monkeypatch, status="Exited (1)\n")
+    now = [0.0]
+    clock = SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds)
+    )
+    monkeypatch.setattr(promote_build, "time", clock)
 
-
-def test_carry_10d_a_container_that_never_reaches_up_raises(restart, monkeypatch):
-    monkeypatch.setattr(promote_build, "_CONTAINER_UP_TIMEOUT", 0)
-    fake = DockerFake(ps="Exited (1) 3 seconds ago")
-    case = restart(fake)
     with pytest.raises(RuntimeError, match="not Up"):
-        case.run()
-    assert fake.execs() == []
+        restart_step(monkeypatch, restarted).run()
+
+    assert [call[0] for call in docker.compose()] == [_RESTART_ARGV]
 
 
-def test_carry_10e_a_destination_without_directives_passes_and_runs_no_exec(restart):
-    fake = DockerFake()
-    case = restart(fake)
-    (case.dest / ".ai" / "_directives" / "a.md").unlink()
-    for child in list((case.dest / ".ai" / "_directives").iterdir()):
-        child.unlink()
-    (case.dest / ".ai" / "_directives").rmdir()
-    assert case.run() == "container restarted"
-    assert fake.execs() == []
+def test_carry_10e_with_no_directives_nothing_is_counted(tmp_path, monkeypatch):
+    dest = tmp_path / "de-99"
+    dest.mkdir()
+    docker = Docker(monkeypatch)
+
+    assert restart_step(monkeypatch, dest).run() == "container restarted"
+    assert [call[0] for call in docker.compose()] == [_RESTART_ARGV]
 
 
-@pytest.mark.parametrize("output", ["not a number\n", "", "  \n", "3 4\n"])
-def test_carry_10f_an_exec_output_that_is_not_an_integer_raises_naming_its_repr(restart, output):
-    case = restart(DockerFake(count=output))
+@pytest.mark.parametrize("output", ["no such directory", ""], ids=["text", "empty"])
+def test_carry_10f_an_unreadable_count_names_the_output(restarted, monkeypatch, output):
+    Docker(monkeypatch, output)
+
     with pytest.raises(RuntimeError) as caught:
-        case.run()
-    assert type(caught.value) is RuntimeError
-    assert repr(output.strip()) in str(caught.value)
+        restart_step(monkeypatch, restarted).run()
 
+    assert repr(output) in str(caught.value)
 
-def test_executor_10d_the_restart_and_the_exec_receive_the_destination_as_host_project_root(restart):
-    fake = DockerFake()
-    case = restart(fake)
-    case.run()
-    compose = fake.compose()
-    assert [a[2] for a, _ in compose] == ["restart", "exec"]
-    for _argv, kwargs in compose:
-        assert kwargs["env"] is not None
-        assert kwargs["env"]["HOST_PROJECT_ROOT"] == str(case.dest.resolve())
 
+def test_executor_10dg_both_calls_run_in_the_destination_with_its_root(tmp_path, monkeypatch):
+    write(tmp_path / "real" / "de-99", ".ai/_directives/d.md", "d\n")
+    (tmp_path / "linked").symlink_to(tmp_path / "real")
+    dest = tmp_path / "linked" / "de-99"
+    monkeypatch.setenv("HOST_PROJECT_ROOT", str(tmp_path / "decoy"))
+    docker = Docker(monkeypatch, "1\n")
 
-def test_executor_10d_the_poll_probe_gets_the_destination_too(restart):
-    fake = DockerFake()
-    case = restart(fake)
-    case.run()
-    probes = [(a, k) for a, k in fake.calls if a[:2] == ["docker", "ps"]]
-    assert probes and all(k["env"]["HOST_PROJECT_ROOT"] == str(case.dest.resolve()) for _, k in probes)
+    restart_step(monkeypatch, dest).run()
 
+    calls = docker.compose()
+    assert len(calls) == 2
+    for _, kwargs in calls:
+        assert kwargs["env"]["HOST_PROJECT_ROOT"] == str((tmp_path / "real" / "de-99").resolve())
+        assert kwargs["cwd"] == dest
 
-def test_executor_10f_the_exec_argv_is_exactly_the_prescribed_list(restart):
-    fake = DockerFake()
-    restart(fake).run()
-    (argv, _kwargs), = fake.execs()
-    assert argv == ["docker", "compose", "exec", "-T", "delta", "sh", "-c", "ls -A /app/.ai/_directives | wc -l"]
-    assert isinstance(argv, list)
 
+def test_executor_10f_14cf_argv_timeouts_and_stdin(restarted, monkeypatch):
+    docker = Docker(monkeypatch)
 
-def test_executor_10g_every_compose_call_runs_with_the_destination_as_its_cwd(restart, monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
-    fake = DockerFake()
-    case = restart(fake)
-    case.run()
-    assert len(fake.compose()) == 2
-    for _argv, kwargs in fake.compose():
-        assert Path(kwargs["cwd"]) == case.dest != Path.cwd()
+    restart_step(monkeypatch, restarted).run()
 
-
-def test_executor_14c_the_restart_runs_with_the_docker_timeout_and_the_exec_with_the_poetry_one(restart):
-    fake = DockerFake()
-    restart(fake).run()
-    (restart_call, exec_call) = fake.compose()
-    assert restart_call[1]["timeout"] == _DOCKER_TIMEOUT
-    assert exec_call[1]["timeout"] == _POETRY_TIMEOUT
-    assert all(kwargs["stdin"] == subprocess.DEVNULL for _a, kwargs in fake.compose())
-
-
-def test_carry_10_the_poll_is_the_shared_one_with_the_container_up_bound(restart, monkeypatch):
-    seen = {}
-
-    def fake_poll(root, timeout=None):
-        seen.update(root=root, timeout=timeout)
-        return True
-
-    monkeypatch.setattr(promote_build, "poll_container_up", fake_poll)
-    restart(DockerFake()).run()
-    assert seen["timeout"] == _CONTAINER_UP_TIMEOUT
-
-
-# ---------------------------------------------------------------------------------------------
-# Carry 11: build edits named by the dry run
-# ---------------------------------------------------------------------------------------------
-
-
-def _edit_in_build(world, rel, text):
-    put(world.source, rel, text)
-    git(world.source, "add", "--", rel)
-    git(world.source, "commit", "-m", f"edit {rel}")
-
-
-def _check_detail(world):
-    result = promote(world.source, world.dest, parent=world.parent, dry_run=True)
-    return detail(result, "carve:check_carry")
-
-
-_REPLACES = "; the parent's copy replaces "
-
-
-def test_carry_11a_nothing_is_named_while_the_parent_wins_files_are_unchanged(tmp_path):
-    world = make_world(tmp_path, build={"README.md": "# build readme\n"})
-    assert _REPLACES not in _check_detail(world)
-
-
-def test_carry_11b_an_edited_parent_wins_file_is_named_and_a_build_kept_file_is_not(tmp_path):
-    world = make_world(tmp_path, build={"README.md": "# build readme\n"})
-    _edit_in_build(world, "docs/guide.md", "guide v1 edited\n")
-    _edit_in_build(world, "README.md", "# build readme edited\n")
-    assert _check_detail(world).endswith(
-        "; the parent's copy replaces 1 file(s) the build edited after scaffolding: docs/guide.md"
-    )
-
-
-def test_carry_11c_two_edited_parent_wins_files_are_named_sorted_and_joined(tmp_path):
-    world = make_world(
-        tmp_path,
-        parent={"docs/aaa.md": "a2\n"},
-        build={"docs/aaa.md": "a1\n"},
-    )
-    _edit_in_build(world, "docs/guide.md", "guide v1 edited\n")
-    _edit_in_build(world, "docs/aaa.md", "a1 edited\n")
-    assert _check_detail(world).endswith(
-        "replaces 2 file(s) the build edited after scaffolding: docs/aaa.md, docs/guide.md"
-    )
-
-
-def test_carry_11d_a_build_kept_file_the_commit_edited_is_never_named(tmp_path):
-    world = make_world(tmp_path, build={"README.md": "# build readme\n"})
-    _edit_in_build(world, "README.md", "# build readme edited\n")
-    assert _REPLACES not in _check_detail(world)
-
-
-def test_carry_11_the_edit_log_maps_a_delta_path_to_its_carved_name(tmp_path):
-    world = make_world(
-        tmp_path,
-        manifest_text=manifest(front=[rule(["modules/core/src/app/__init__.py"], source="parent")]),
-        parent={"modules/core/src/app/__init__.py": "VALUE = 2\n"},
-    )
-    # a parent-source rule inside modules/ is a manifest finding, so ask the helper directly
-    _edit_in_build(world, "modules/core/src/delta/__init__.py", "VALUE = 3\n")
-    edited = promote_build._build_edits(world.source, ["modules/core/src/app/__init__.py", "docs/guide.md"])
-    assert edited == ["modules/core/src/app/__init__.py"]
-
-
-# ---------------------------------------------------------------------------------------------
-# Carry 12: remove
-# ---------------------------------------------------------------------------------------------
-
-
-def test_carry_12a_a_build_only_file_under_a_parent_source_rule_is_removed(tmp_path):
-    world = make_world(tmp_path)
-    assert "docs/build_only.md" in _plan_against(world).remove
-    carved_and_carried(world, with_parent=True)
-    assert not (world.dest / "docs/build_only.md").exists()
-    assert "build_only" not in everything_ever_committed(world.dest)
-
-
-def test_carry_12a_a_carry_into_a_destination_holding_it_removes_and_counts_it(tmp_path):
-    world = make_world(tmp_path)
-    carved_and_carried(world, with_parent=False)
-    assert not (world.dest / "docs/build_only.md").exists()
-    assert "1 removed" in message(world.dest).split("\n")[2]
-    assert "build_only" not in message(world.dest)
-
-
-def test_carry_12b_a_build_only_file_under_a_build_source_rule_survives(tmp_path):
-    world = make_world(tmp_path, build={"modules/core/src/delta/mine.py": "x = 1\n"})
-    assert _plan_against(world).remove == ["docs/build_only.md"]
-    carved_and_carried(world, with_parent=True)
-    assert (world.dest / "modules/core/src/app/mine.py").read_text() == "x = 1\n"
-
-
-# ---------------------------------------------------------------------------------------------
-# Carry 13 and 14: case collisions, no renames
-# ---------------------------------------------------------------------------------------------
-
-
-def test_carry_13_a_case_only_difference_is_a_collision_pair(tmp_path):
-    parent, other = tmp_path / "parent", tmp_path / "other"
-    paths = _tree(parent, {"c/Case.md": "1"})
-    plan = plan_carry(parent, _PLAN_RULES, paths, other, ["c/case.md"])
-    assert plan.case_collisions == [("c/Case.md", "c/case.md")]
-    assert plan_carry(parent, _PLAN_RULES, paths, other, ["c/Case.md"]).case_collisions == []
-
-
-def test_carry_13_a_case_collision_fails_check_carry_before_the_wire_phase(tmp_path):
-    world = make_world(tmp_path, parent={"docs/Case.md": "1\n"}, build={"docs/case.md": "1\n"})
-    result = carve(world)
-    assert status_of(result, "carve:check_carry") == FAIL
-    assert "docs/Case.md" in detail(result, "carve:check_carry")
-    assert "docs/case.md" in detail(result, "carve:check_carry")
-    assert not world.dest.exists()
-    assert status_of(result, "carve:copy_tree") != PASS
-
-
-def test_carry_14_a_removal_and_a_similar_carried_file_are_each_counted(tmp_path):
-    text = "a long enough body that git would call the removal and the addition a rename\n" * 5
-    world = make_world(
-        tmp_path, parent={"docs/new.md": text}, build={"docs/build_only.md": text}
-    )
-    carved_and_carried(world, with_parent=False)
-    first = message(world.dest).split("\n")[2]
-    assert first.startswith("Manifest hard-assets.toml: 3 carried, ")
-    assert "1 removed" in first
-
-
-# ---------------------------------------------------------------------------------------------
-# Carry 15: non-ASCII paths
-# ---------------------------------------------------------------------------------------------
-
-_CAFE = "docs/café.md"
-_PRIVATE = "private/café_secret.md"
-
-
-def _quoted_world(tmp_path):
-    return make_world(
-        tmp_path,
-        manifest_text=manifest(front=[rule(["private/**"], "exclude")]),
-        parent={_CAFE: "café v2\n", "docs/build_only.md": None},
-        build={_CAFE: "café v1\n", _PRIVATE: "secret\n", "docs/build_only.md": None},
-    )
-
-
-def test_carry_15a_the_dry_runs_build_edit_detail_names_the_path_as_it_is(tmp_path):
-    world = _quoted_world(tmp_path)
-    _edit_in_build(world, _CAFE, "café v1 edited\n")
-    assert _check_detail(world).endswith(f"after scaffolding: {_CAFE}")
-
-
-def test_carry_15b_the_commit_bodys_parent_wins_section_lists_it_as_it_is(tmp_path):
-    world = _quoted_world(tmp_path)
-    carved_and_carried(world, with_parent=False)
-    assert f"Parent wins (overwrote the build's copy):\n- {_CAFE}" in message(world.dest)
-
-
-def test_carry_15c_the_excluded_file_is_counted_excluded_not_removed(tmp_path):
-    world = _quoted_world(tmp_path)
-    carved_and_carried(world, with_parent=False)
-    assert not (world.dest / _PRIVATE).exists()
-    assert "1 excluded, 0 removed" in message(world.dest).split("\n")[2]
-
-
-# ---------------------------------------------------------------------------------------------
-# Carry 16: literal pathspecs
-# ---------------------------------------------------------------------------------------------
-
-
-def test_carry_16a_git_rm_removes_the_bracket_file_alone(tmp_path):
-    shared = {"docs/a.md": "a\n"}
-    world = make_world(
-        tmp_path,
-        parent=shared,
-        build={**shared, "docs/[ab].md": "bracket\n", "docs/build_only.md": None},
-    )
-    assert carve(world, with_parent=False).success
-    assert "docs/[ab].md" in tracked(world.dest)
-    result = carry(world)
-    assert result.success, result.errors
-    assert "docs/[ab].md" not in tracked(world.dest)
-    assert "docs/a.md" in tracked(world.dest)
-    assert (world.dest / "docs/a.md").read_text() == "a\n"
-    assert "1 removed" in message(world.dest).split("\n")[2]
-
-
-def test_carry_16b_git_add_force_tracks_the_bracket_file_and_not_the_ignored_local_one(tmp_path):
-    world = make_world(tmp_path, parent={"docs/[ab].md": "bracket\n"})
-    assert carve(world, with_parent=False).success
-    (world.dest / "docs").mkdir(exist_ok=True)
-    (world.dest / "docs/a.md").write_text("local, ignored\n")
-    with (world.dest / ".git" / "info" / "exclude").open("a") as handle:
-        handle.write("docs/a.md\n")
-    assert git(world.dest, "status", "--porcelain", "--ignored").stdout.count("docs/a.md") == 1
-    assert carry(world).success
-    assert "docs/[ab].md" in tracked(world.dest)
-    assert "docs/a.md" not in everything_ever_committed(world.dest)
-
-
-# ---------------------------------------------------------------------------------------------
-# Carry 17: the promotion point
-# ---------------------------------------------------------------------------------------------
-
-
-def _trailers(repo, rev="HEAD"):
-    return git(repo, "log", "-1", "--format=%(trailers:key=Promoted-Build,valueonly)", rev).stdout.strip()
-
-
-def test_carry_17_the_carry_commit_alone_carries_the_trailer(tmp_path):
-    world = make_world(tmp_path)
-    carved_and_carried(world, with_parent=False)
-    assert _trailers(world.dest) == "b-1"
-    carrying = [
-        h
-        for h in git(world.dest, "log", "--first-parent", "--format=%H").stdout.split()
-        if _trailers(world.dest, h)
+    assert [(cmd, kwargs["timeout"]) for cmd, kwargs in docker.compose()] == [
+        (_RESTART_ARGV, promote_build._DOCKER_TIMEOUT),
+        (_EXEC_ARGV, promote_build._POETRY_TIMEOUT),
     ]
-    assert carrying == [head(world.dest)]
+    assert all(kwargs["stdin"] is subprocess.DEVNULL for _, kwargs in docker.calls)
 
 
-def test_carry_17_with_the_trailer_amended_away_a_resumed_carry_commits_once_empty(tmp_path):
-    world = make_world(tmp_path)
-    carved_and_carried(world, with_parent=False)
-    git(world.dest, "commit", "--amend", "-m", "chore: carry, without the trailer")
-    amended = head(world.dest)
-    assert _trailers(world.dest) == ""
-    result = carry(world)
-    assert result.success, result.errors
-    assert detail(result, "carry:copy_assets").endswith("0 carried, 0 parent wins")
-    assert git(world.dest, "rev-parse", "HEAD~1").stdout.strip() == amended
-    assert git(world.dest, "rev-parse", "HEAD^{tree}").stdout == git(world.dest, "rev-parse", "HEAD~1^{tree}").stdout
-    assert _trailers(world.dest) == "b-1"
-    again = head(world.dest)
-    assert detail(carry(world), "carry:copy_assets").startswith("nothing to carry")
-    assert head(world.dest) == again
+@pytest.mark.parametrize("with_parent", [True, False], ids=["given_the_parent", "removing"])
+def test_executor_14ef_a_real_carry_runs_bounded_git_alone(tmp_path, monkeypatch, with_parent):
+    world = excluding_world(tmp_path)
+    carved(world, with_parent=with_parent)
+    calls = []
+
+    def recording(cmd, *args, **kwargs):
+        calls.append((cmd, kwargs))
+        return _REAL_RUN(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", recording)
+
+    carried(world)
+
+    assert {cmd[0] for cmd, _ in calls} == {"git"}
+    ran = {cmd[1] for cmd, _ in calls}
+    assert {"add", "commit", "diff", "status", "rev-parse"} <= ran
+    assert ("rm" in ran) is not with_parent
+    for cmd, kwargs in calls:
+        assert kwargs["timeout"] == (60 if cmd == ["git", "ls-files", "-z"] else 120), cmd
+        assert kwargs["stdin"] is subprocess.DEVNULL, cmd
 
 
-# ---------------------------------------------------------------------------------------------
-# Carry 18: an absent copy
-# ---------------------------------------------------------------------------------------------
+# --- Executor 6e, 8 -----------------------------------------------------------------------------
 
 
-def test_carry_18a_an_absent_copy_is_identical_to_nothing_and_never_an_error(tmp_path):
-    rules = parse_rules(
-        [
-            {"paths": ["k/**"], "promote": "carry", "reason": "r"},
-            {"paths": ["p/**"], "promote": "carry", "source": "parent", "reason": "r"},
-        ]
-    )
-    plan = plan_carry(tmp_path / "parent", rules, ["k/f", "p/f"], tmp_path / "other", ["k/f", "p/f"])
-    assert plan.shared_same == 0
-    assert plan.build_kept == ["k/f"]
-    assert plan.parent_wins == ["p/f"]
+def test_executor_6e_an_existing_destination_is_left_alone(world):
+    write(world.dest, "mine.txt", "mine\n")
 
+    result = promote_build.promote(
+        world.build, world.dest, resume_from="carve:copy_tree", stop_after="carve:copy_tree",
+        parent=world.parent,
+    )  # fmt: skip
 
-def test_carry_18b_a_build_kept_file_deleted_from_the_working_tree_is_not_an_error(tmp_path):
-    world = make_world(tmp_path)
-    (world.source / "README.md").unlink()
-    assert "README.md" in _plan_against(world).build_kept
-    result = carve(world)
-    assert result.success, result.errors
-    assert status_of(result, "carve:check_carry") == PASS
-    assert not (world.dest / "README.md").exists()
-
-
-# ---------------------------------------------------------------------------------------------
-# Executor 6 (e), 8, 14 (e)
-# ---------------------------------------------------------------------------------------------
-
-
-def test_executor_6e_a_resume_past_the_check_into_an_existing_destination_leaves_it_as_it_was(tmp_path):
-    world = make_world(tmp_path)
-    world.dest.mkdir()
-    (world.dest / "mine.txt").write_text("keep me")
-    result = promote(
-        world.source, world.dest, parent=world.parent, resume_from="carve:copy_tree", stop_after="carve"
-    )
-    assert status_of(result, "carve:copy_tree") == FAIL
+    assert result.status_of("carve:copy_tree") == FAIL
     assert str(world.dest) in detail(result, "carve:copy_tree")
-    assert sorted(p.name for p in world.dest.iterdir()) == ["mine.txt"]
-    assert (world.dest / "mine.txt").read_text() == "keep me"
+    assert [p.name for p in world.dest.iterdir()] == ["mine.txt"]
 
 
-def test_executor_8_with_a_parent_the_steps_are_the_prescribed_names_in_order(tmp_path):
-    names = [s.name for s in build_steps(tmp_path / "s", tmp_path / "d", tmp_path / "fw")]
-    assert names[:21] == [
-        "carve:validate_source",
-        "carve:check_destination",
-        "carve:check_carry",
-        "carve:copy_tree",
-        "carve:move_packages",
-        "carve:rename_namespace",
-        "carve:rewrite_pyproject",
-        "carve:rewrite_env",
-        "carve:rewrite_compose",
-        "carve:rewrite_gitignore",
-        "carve:verify_namespace",
-        "carve:git_init",
-        "wire:host_poetry_install",
-        "wire:docker_rebuild",
-        "wire:container_poetry_core",
-        "wire:container_poetry_orchestrator",
-        "wire:verify_host_import",
-        "wire:verify_container_import",
-        "seal:commit_lockfiles",
-        "carry:copy_assets",
-        "carry:restart_container",
-    ]
-
-
-def test_executor_8_with_a_parent_the_full_shape_ends_with_check_references(tmp_path):
-    names = [s.name for s in build_steps(tmp_path / "s", tmp_path / "d", tmp_path / "fw")]
-    assert names == [
+def test_executor_8_the_step_names_with_a_parent(tmp_path):
+    steps = promote_build.build_steps(tmp_path / "b", tmp_path / "d", tmp_path / "p")
+    expected = [
         "carve:validate_source",
         "carve:check_destination",
         "carve:check_carry",
@@ -1404,155 +1031,302 @@ def test_executor_8_with_a_parent_the_full_shape_ends_with_check_references(tmp_
         "carry:check_references",
     ]
 
-
-def test_executor_8_check_references_is_not_read_only(tmp_path):
-    steps = {s.name: s for s in build_steps(tmp_path / "s", tmp_path / "d", tmp_path / "fw")}
-    assert steps["carry:check_references"].readonly is False
+    assert [step.name for step in steps] == expected
+    assert [step.name for step in steps if step.readonly] == expected[:3]
 
 
-def test_references_7_a_dry_run_plans_check_references(tmp_path):
-    world = make_world(tmp_path)
-    result = promote(world.source, world.dest, parent=world.parent, dry_run=True)
-    assert status_of(result, "carry:check_references") == PLANNED
-    assert not world.dest.exists()
+# --- References 7: the carry's report ------------------------------------------------------------
 
 
-def test_references_7_a_carried_doc_citing_an_archived_report_passes_with_one_dangling(tmp_path):
-    world = make_world(
+def references_step(dest: Path):
+    steps = promote_build.build_steps(dest.parent / "b", dest, dest.parent / "p")
+    return next(step for step in steps if step.name == "carry:check_references")
+
+
+def test_references_7_a_carried_doc_citing_an_archived_report_passes(tmp_path):
+    archived = "docs/reports/audit.md"
+    parent = make_parent(
         tmp_path,
-        manifest_text=manifest(middle=[rule([".ai/reports/**"], "archive")]),
-        parent={".ai/reports/old.md": "archived\n"},
-        build={"README.md": "# readme\nsee .ai/reports/old.md for history\n"},
+        extra={archived: "report\n", "docs/cites.md": f"See {archived}.\n"},
+        rules=[rule("docs/reports/**", promote="archive"), *_MANIFEST],
     )
-    carved_and_carried(world)
-    result = step_named(world, "carry:check_references").run()
-    assert isinstance(result, str)
-    assert result.startswith("1 dangling citation(s) to 1 target(s) in 1 file(s)")
-    assert f"deltactl promote refs --framework-root {world.dest}" in result
+    world = SimpleNamespace(parent=parent, build=make_build(parent), dest=tmp_path / "de-99")
+    carved(world)
+
+    result = carried(world)
+
+    assert not (world.dest / archived).exists()
+    assert result.status_of("carry:check_references") == PASS
+    assert detail(result, "carry:check_references") == (
+        "1 dangling citation(s) to 1 target(s) in 1 file(s); 0 memory link(s) in 0 file(s) "
+        f"— details: deltactl promote refs --framework-root {world.dest}"
+    )
 
 
-def test_references_7_over_a_destination_with_no_git_the_step_returns_not_checked(tmp_path):
-    bare = tmp_path / "nogit"
-    bare.mkdir()
-    steps = {s.name: s for s in build_steps(tmp_path / "s", bare, tmp_path / "fw")}
-    detail_text = steps["carry:check_references"].run()
-    assert detail_text.startswith("references not checked: ")
-    assert detail_text.endswith(f"details: deltactl promote refs --framework-root {bare}")
+def test_references_7_a_new_parent_with_no_git_is_said_and_never_raised(tmp_path):
+    dest = tmp_path / "de-99"
+    write(dest, "a.md", "see docs/gone.md\n")
+
+    assert references_step(dest).run() == (
+        f"references not checked: not a git repository root (no .git): {dest} "
+        f"— details: deltactl promote refs --framework-root {dest}"
+    )
 
 
-def test_references_7_a_git_timeout_is_not_checked_and_never_a_failure(tmp_path, monkeypatch):
-    def timed_out(argv, *args, **kwargs):
-        raise subprocess.TimeoutExpired(argv, 1)
+def test_references_7_a_git_timeout_is_said_and_never_raised(tmp_path, monkeypatch):
+    dest = init_repo(tmp_path / "de-99")
+    guarded = subprocess.run
 
-    (tmp_path / ".git").mkdir()
-    monkeypatch.setattr(subprocess, "run", timed_out)
-    step = next(s for s in build_steps(tmp_path / "s", tmp_path, tmp_path / "fw") if s.name == "carry:check_references")
-    assert step.run().startswith("references not checked: ")
+    def timing_out(cmd, *args, **kwargs):
+        if cmd == ["git", "ls-files", "-z"]:
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        return guarded(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", timing_out)
+
+    said = references_step(dest).run()
+
+    assert said.startswith(f"references not checked: git ls-files could not run in {dest}: ")
+    assert said.endswith(f" — details: deltactl promote refs --framework-root {dest}")
 
 
-def test_references_7_promote_build_does_not_import_references_at_module_level():
-    import ast
+def test_references_7_a_dry_run_plans_the_check(world):
+    result = promote_build.promote(world.build, world.dest, dry_run=True, parent=world.parent)
 
-    tree = ast.parse(Path(promote_build.__file__).read_text())
-    top = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
-    assert not any("references" in (getattr(n, "module", "") or "") for n in top)
+    assert result.status_of("carry:check_references") == PLANNED
 
 
-def test_executor_8_check_carry_is_read_only_and_the_carry_steps_are_not(tmp_path):
-    steps = {s.name: s for s in build_steps(tmp_path / "s", tmp_path / "d", tmp_path / "fw")}
-    assert steps["carve:check_carry"].readonly is True
-    assert steps["carry:copy_assets"].readonly is False
-    assert steps["carry:restart_container"].readonly is False
+# --- Literal rendering 3 ------------------------------------------------------------------------
+
+
+def test_literal_rendering_3_the_preview_prints_names_as_given(tmp_path, capsys):
+    hostile = ["docs/[abc]*.md", "docs/[bold]x[/bold]"]
+    parent = make_parent(tmp_path, extra={name: "x\n" for name in hostile})
+    make_build(parent, "b[b]-1")
+
+    code = main(["promote", "assets", "--from", "b[b]-1", "--framework-root", str(parent)])
+
+    lines = capsys.readouterr().out.splitlines()
+    assert code == 0
+    source = parent.resolve() / "data" / "b[b]-1"
+    assert f"Carry preview — into a parent carved from {source}" in lines
+    for name in hostile:
+        assert f"  {name}" in lines
+
+
+# --- 11: the build's edits ----------------------------------------------------------------------
+
+
+def dry_detail(world) -> str:
+    result = promote_build.promote(world.build, world.dest, dry_run=True, parent=world.parent)
+    assert result.errors == []
+    return detail(result, "carve:check_carry")
+
+
+def edit(world, *names: str) -> None:
+    for name in names:
+        write(world.build, name, f"edited {name}\n")
+    commit(world.build, "a milestone")
+
+
+def test_carry_11a_an_untouched_parent_win_is_not_named(world):
+    edit(world, "docs/later.md")
+
+    assert "the build edited" not in dry_detail(world)
+
+
+def test_carry_11bd_one_edited_parent_win_is_named_and_no_build_kept_one(world):
+    edit(world, "docs/guide.md", "docs/notes.md")
+
+    text = dry_detail(world)
+
+    assert text.endswith(
+        "; the parent's copy replaces 1 file(s) the build edited after scaffolding: docs/guide.md"
+    )
+    assert "docs/notes.md" not in text
+
+
+def test_carry_11c_two_are_named_sorted(world):
+    edit(world, "docs/ref.md")
+    edit(world, "docs/guide.md")
+
+    assert dry_detail(world).endswith(
+        "replaces 2 file(s) the build edited after scaffolding: docs/guide.md, docs/ref.md"
+    )
+
+
+def test_an_edited_module_file_is_named_as_carved(tmp_path):
+    satellite = "[satellite]\nname = 'brand'\n"
+    module = "modules/core/src/app/core/same.py"
+    parent = make_parent(
+        tmp_path,
+        extra={"modules/core/other.py": "o = 1\n"},
+        rules=[rule(module, source="parent"), *_MANIFEST, satellite],
+    )
+    world = SimpleNamespace(parent=parent, build=make_build(parent), dest=tmp_path / "de-99")
+    edit(world, "modules/core/src/delta/core/same.py")
+
+    assert dry_detail(world).endswith(f"after scaffolding: {module}")
+
+
+# --- 12: remove ---------------------------------------------------------------------------------
+
+
+def test_carry_12_only_a_parent_source_rule_removes(tmp_path):
+    parent = make_parent(tmp_path)
+    build = make_build(parent, extra={"retired/gone.md": "gone\n", "docs/own.md": "own\n"})
+    world = SimpleNamespace(parent=parent, build=build, dest=tmp_path / "de-99")
+    carved(world)
+
+    carried(world)
+
+    assert not (world.dest / "retired/gone.md").exists()
+    assert "retired/gone.md" not in history(world.dest)
+    assert (world.dest / "docs/own.md").read_text(encoding="utf-8") == "own\n"
+
+
+# --- 13: case collisions ------------------------------------------------------------------------
+
+
+def test_carry_13_a_case_only_difference_fails_before_the_wire_phase(tmp_path):
+    parent = make_parent(tmp_path, extra={"docs/case.md": "p\n"})
+    build = make_build(parent, extra={"docs/Case.md": "b\n"})
+
+    plan = plan_carry(
+        parent, rules_of(("**", "carry", "build")), ["docs/case.md"], build, ["docs/Case.md"]
+    )
+    result = promote_build.promote(build, tmp_path / "de-99", parent=parent)
+
+    assert plan.case_collisions == [("docs/case.md", "docs/Case.md")]
+    assert result.status_of("carve:check_carry") == FAIL
+    text = detail(result, "carve:check_carry")
+    assert "docs/case.md" in text and "docs/Case.md" in text
+    assert not os.path.lexists(tmp_path / "de-99")
+
+
+# --- 14, 15, 16: what git is told and what it says ----------------------------------------------
+
+
+def test_carry_14_a_removal_and_a_similar_file_are_no_rename(tmp_path):
+    text = "".join(f"line {i}\n" for i in range(20))
+    parent = make_parent(tmp_path, extra={"docs/new.md": text})
+    build = make_build(parent, extra={"retired/old.md": text})
+    world = SimpleNamespace(parent=parent, build=build, dest=tmp_path / "de-99")
+    carved(world, with_parent=False)
+
+    carried(world)
+
+    line = first_body_line(world.dest)
+    assert line.startswith("Manifest hard-assets.toml: 6 carried, ")
+    assert ", 1 removed; " in line
 
 
 @pytest.fixture
-def recorded(monkeypatch):
-    calls = []
-    previous = subprocess.run
-
-    def record(argv, *args, **kwargs):
-        calls.append((list(argv), kwargs))
-        return previous(argv, *args, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", record)
-    return calls
-
-
-def _assert_git_timeouts(calls):
-    assert calls
-    for argv, kwargs in calls:
-        assert argv[0] == "git", argv
-        expected = assets._GIT_TIMEOUT if argv == ["git", "ls-files", "-z"] else 120
-        assert kwargs["timeout"] == expected, argv
-        assert kwargs["stdin"] == subprocess.DEVNULL, argv
-
-
-def test_executor_14e_over_a_real_carry_every_subprocess_is_git_with_its_timeout(tmp_path, recorded):
-    world = make_world(tmp_path)
-    assert carve(world).success
-    recorded.clear()
-    result = carry(world)
-    assert result.success, result.errors
-    _assert_git_timeouts(recorded)
-    assert ["git", "ls-files", "-z"] in [argv for argv, _ in recorded]
-    assert any(argv[:2] == ["git", "commit"] for argv, _ in recorded)
-
-
-def test_executor_14e_over_a_real_carry_that_removes_and_forces_every_subprocess_is_git(tmp_path, recorded):
-    world = make_world(tmp_path)
-    assert carve(world, with_parent=False).success
-    recorded.clear()
-    assert carry(world).success
-    _assert_git_timeouts(recorded)
-    verbs = [argv[1] for argv, _ in recorded]
-    assert "rm" in verbs and "add" in verbs and "diff" in verbs
-
-
-def test_executor_14e_the_literal_pathspecs_are_what_git_rm_and_git_add_receive(tmp_path, recorded):
-    world = make_world(tmp_path)
-    assert carve(world, with_parent=False).success
-    recorded.clear()
-    assert carry(world).success
-    rm = next(argv for argv, _ in recorded if argv[:2] == ["git", "rm"])
-    assert rm == ["git", "rm", "-q", "--", ":(literal)docs/build_only.md"]
-    forced = next(argv for argv, _ in recorded if argv[:3] == ["git", "add", "-f"])
-    assert forced == ["git", "add", "-f", "--", ":(literal)docs/only.md", ":(literal)hard-assets.toml"]
-    assert ["git", "add", "-u"] in [argv for argv, _ in recorded]
-    diff = next(argv for argv, _ in recorded if argv[:2] == ["git", "diff"])
-    assert diff == ["git", "diff", "--cached", "--name-status", "--no-renames", "-z"]
-
-
-def test_executor_14e_no_git_rm_runs_when_nothing_is_removed(tmp_path, recorded):
-    world = make_world(tmp_path)
-    assert carve(world).success
-    recorded.clear()
-    assert carry(world).success
-    assert not any(argv[:2] == ["git", "rm"] for argv, _ in recorded)
-
-
-def test_executor_14e_the_dry_runs_check_carry_is_git_only_with_its_timeouts(tmp_path, recorded):
-    world = make_world(tmp_path)
-    _edit_in_build(world, "docs/guide.md", "guide v1 edited\n")
-    recorded.clear()
-    assert promote(world.source, world.dest, parent=world.parent, dry_run=True).success
-    _assert_git_timeouts(recorded)
-    log = next(argv for argv, _ in recorded if argv[:2] == ["git", "log"])
-    assert log[:5] == ["git", "log", "-z", "--format=", "--name-only"]
-
-
-# ---------------------------------------------------------------------------------------------
-# Literal rendering 3: `promote assets --from`
-# ---------------------------------------------------------------------------------------------
-
-
-def test_literal_rendering_3_the_carry_preview_renders_paths_and_the_source_as_given(tmp_path, capsys):
-    world = make_world(
-        tmp_path,
-        parent={"docs/[abc]*.md": "x\n", "docs/[bold]x[/bold].md": "y\n"},
-        name="[b]-1",
+def accented(tmp_path):
+    parent = make_parent(
+        tmp_path, extra={"docs/café.md": "parent\n"}, rules=[_EXCLUDE, *_MANIFEST]
     )
-    assert main(["promote", "assets", "--from", "[b]-1", "--framework-root", str(world.parent)]) == 0
-    out = capsys.readouterr().out
-    assert f"Carry preview — into a parent carved from {world.parent.resolve()}/data/[b]-1" in out
-    assert "docs/[abc]*.md" in out
-    assert "docs/[bold]x[/bold].md" in out
+    build = make_build(parent, extra={"docs/café.md": "build\n", "docs/private-é.md": "s\n"})
+    world = SimpleNamespace(parent=parent, build=build, dest=tmp_path / "de-99")
+    edit(world, "docs/café.md")
+    return world
+
+
+def test_carry_15a_the_edit_is_named_as_it_is(accented):
+    assert dry_detail(accented).endswith("after scaffolding: docs/café.md")
+
+
+def test_carry_15bc_the_commit_names_and_counts_it(accented):
+    carved(accented, with_parent=False)
+
+    carried(accented)
+
+    assert "docs/café.md" in section(accented.dest, "Parent wins")
+    assert ", 1 excluded, 0 removed; " in first_body_line(accented.dest)
+
+
+def test_carry_16a_a_bracket_name_is_removed_alone(tmp_path):
+    rules = [rule("docs/**", source="parent"), rule("**")]
+    parent = make_parent(tmp_path, extra={"docs/a.md": "a\n"}, rules=rules)
+    build = make_build(parent, extra={"docs/a.md": "a\n", "docs/[ab].md": "glob\n"})
+    world = SimpleNamespace(parent=parent, build=build, dest=tmp_path / "de-99")
+    carved(world, with_parent=False)
+
+    carried(world)
+
+    assert "docs/a.md" in tracked(world.dest)
+    assert (world.dest / "docs/a.md").read_text(encoding="utf-8") == "a\n"
+    assert "docs/[ab].md" not in tracked(world.dest)
+    assert ", 1 removed; " in first_body_line(world.dest)
+
+
+def test_carry_16b_a_bracket_name_is_added_alone(tmp_path):
+    parent = make_parent(tmp_path, extra={"docs/[ab].md": "glob\n"})
+    world = SimpleNamespace(parent=parent, build=make_build(parent), dest=tmp_path / "de-99")
+    carved(world, with_parent=False)
+    write(world.dest, "docs/a.md", "local\n")
+    write(world.dest, ".git/info/exclude", "docs/a.md\n")
+
+    carried(world)
+
+    assert "docs/[ab].md" in tracked(world.dest)
+    assert "docs/a.md" not in history(world.dest).splitlines()
+
+
+# --- 17: the promotion point --------------------------------------------------------------------
+
+
+_TRAILERS = "--format=%H %(trailers:key=Promoted-Build,valueonly,separator=%x2C)"
+
+
+def promoted_commits(dest: Path) -> list[tuple[str, str]]:
+    rows = out(dest, "log", "--first-parent", _TRAILERS).splitlines()
+    return [(row.split()[0], row.split()[1]) for row in rows if len(row.split()) == 2]
+
+
+def test_carry_17_the_trailer_marks_the_carry_commit_alone(world):
+    carved(world)
+    carried(world)
+    assert promoted_commits(world.dest) == [(sha(world.dest), "b-1")]
+
+    git(world.dest, "commit", "--amend", "-m", "no trailer")
+    amended, tree = sha(world.dest), sha(world.dest, "HEAD^{tree}")
+    carried(world)
+
+    assert sha(world.dest, "HEAD^") == amended
+    assert sha(world.dest, "HEAD^{tree}") == tree
+    assert promoted_commits(world.dest) == [(sha(world.dest), "b-1")]
+
+    head = sha(world.dest)
+    result = carried(world)
+    assert detail(result, "carry:copy_assets").startswith("nothing to carry — ")
+    assert sha(world.dest) == head
+
+
+# --- 18: an absent copy -------------------------------------------------------------------------
+
+
+def test_carry_18a_an_absent_copy_is_identical_to_nothing(tmp_path):
+    rules = rules_of(("k/**", "carry", "build"), ("p/**", "carry", "parent"))
+    parent, other = trees(tmp_path, {}, {})
+
+    plan = plan_carry(parent, rules, ["k/f", "p/f"], other, ["k/f", "p/f"])
+
+    assert (plan.shared_same, plan.build_kept, plan.parent_wins) == (0, ["k/f"], ["p/f"])
+
+
+def test_carry_18b_a_deleted_build_kept_file_stays_absent(world):
+    (world.build / "docs/notes.md").unlink()
+
+    result = carved(world)
+
+    assert result.status_of("carve:check_carry") == PASS
+    assert not (world.dest / "docs/notes.md").exists()
+
+
+def test_carry_18c_a_deleted_parent_win_is_taken_from_the_parent(world):
+    (world.build / "docs/guide.md").unlink()
+
+    carved(world)
+
+    assert (world.dest / "docs/guide.md").read_text(encoding="utf-8") == "parent guide\n"

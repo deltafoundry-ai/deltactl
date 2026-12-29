@@ -126,6 +126,9 @@ declares items other sections prescribe, and is mapped to no milestone.)
    instead, and `run` never calls `compose_up` for it. `workflows.NEXT_REPORT` (None) and `print_next(root, project)`: `plan` prints the reporter's lines
    in place of the fixed next command when it is set, and `run` after a foreman exit 0 or 2, NOT 1;
    a None reporter prints nothing (DeltaConsoleCycle sets it): NEVER import `cycle` from Core.
+   *Settled:* how an indented, commented or exported form of the root line in the factory's `.env` is
+   read, and whether spaces around the captured thread are stripped, are the builder's: the factory
+   writes neither form. Any reading is accepted without a declaration.
    Tests (one test per case, every fixture by value; this milestone HAS a Tests section, its ACs are not one):
    *Carry:* §7.1 [Workflows] 1–8, 10–14; §4.3 1–7
    `@produces: DeltaConsole/commands.core_init` `@produces: DeltaConsole/commands.core_plan` `@produces: DeltaConsole/commands.core_run` `@produces: DeltaConsole/workflows.next_report` `@produces: DeltaConsole/plan.thread_capture` `@produces: DeltaConsole/workflows.seed_env` `@produces: DeltaConsole/workflows.run_compose_up` `@produces: DeltaConsole/run.phase1_routing_passthrough`
@@ -149,6 +152,10 @@ declares items other sections prescribe, and is mapped to no milestone.)
    `KeyboardInterrupt` AND `asyncio.CancelledError`, the form `asyncio.run` delivers SIGINT in).
    Command `follow <build> [--thread --once --from-start --poll --framework-root]` (`--framework-root` from M1's registry, NEVER a second `_add_framework_root` call) → `project_dir =
    root/data/<build>` → the handler returns `asyncio.run(follow(...))`'s value, NEVER `sys.exit` (§5.2: a handler returns its code), exit 0 on every rendered path (a missing source is `FileNotFoundError`, exit 2 through `main`), never prompts. `args.build` (the positional `build`) is already the build's name (M1's `main` resolved it): do NOT call `_resolve_build_arg` here.
+   *Settled:* how the feed reads records no factory writer produces (a second START with no END
+   between, a timestamp with no zone or that does not parse) and how it orders equal timestamps or
+   shows an event outside every window are the builder's: only this milestone's own render reads
+   them. Any reading that keeps the cases below is accepted without a declaration.
    Tests (one test per case, every fixture by value):
    *Carry:* §7.1 [Follow] 1–15
    `@produces: DeltaConsole/follow.event_sources` `@produces: DeltaConsole/follow.merge` `@produces: DeltaConsole/follow.rollup` `@produces: DeltaConsole/commands.core_follow`
@@ -228,13 +235,13 @@ declares items other sections prescribe, and is mapped to no milestone.)
    root for a satellite build's scripts (below);
    tee each line (read as bytes, decoded with `errors="replace"`) to the terminal and to `.ai/reports/gate_runs/<script stem>_<stamp>.log`; append ONE
    row per run to `.ai/reports/gate_runs/RUNS.md` with its attempt number (rows already recorded for
-   that script + 1), outcome (`exit <rc>` or `interrupted`), its archive (`—` when `--no-archive` or nothing moved: NEVER a label naming no archive), the script's sha256 and the mode (`operator` when `DELTA_GATE_OPERATOR` is `1`, else `—`; an older index gains the header, NEVER its rows). `operator_run_ended(build_dir, stem) -> datetime | None` is the END (start plus duration) of the newest `operator` run of `verify_<snake_case(stem)>.py`, whatever its outcome; an unparsable row is passed over, NEVER raised. `cmd_gate_run`'s `clock` defaults to a zero-argument callable returning the UTC now (`lambda: datetime.now(timezone.utc)`), NEVER a naive `datetime.now`: the stamp ends `Z` and the column reads `started (UTC)`. An interruption is recorded and stops
+   that script + 1), outcome (`exit <rc>` or `interrupted`), its archive (`—` when `--no-archive` or nothing moved: NEVER a label naming no archive), the script's sha256 and the mode (`operator` when `DELTA_GATE_OPERATOR` is `1`, else `—`; an older index gains the header, NEVER its rows). `operator_run_ended(build_dir, stem) -> datetime | None` is the END (start plus duration) of the newest `operator` run of `verify_<snake_case(stem)>.py`, whatever its outcome; an unparsable row is passed over, NEVER raised. `cmd_gate_run`'s `clock` defaults to a zero-argument callable returning the UTC now (`lambda: datetime.now(timezone.utc)`), NEVER a naive `datetime.now`: the stamp ends `Z` and the column reads `started (UTC)`. An interruption, a second Ctrl-C while the child is waited for included (then `kill()`, NEVER `terminate()`), is recorded and stops
    the sequence (return 130), and the summary prints `<script file name>: not run` for each script after it; a script
    that exits non-zero does NOT stop it, and the next script runs; otherwise 0 iff every script
    exited 0, else 1. M6's `cmd_gate_run` takes NO `layout` or `carried` keyword: M8 adds
    `layout=check_layout` and M9 `carried=check_carried`, each defaulting to the real check, NEVER
    `None`. `gate status` prints, per
-   script, the runs recorded, the last outcome (`never run` with no row) and whether `GATE_<SD_ID>_OPERATOR_PASS.md` exists.
+   script, `<sd_id> <file>: runs: <n>, last: <started> attempt <attempt> <outcome>, report: <yes or MISSING>` (`last: never run` with no row), the report being `GATE_<SD_ID>_OPERATOR_PASS.md`: NEVER the outcome without its start and attempt.
    Do NOT delete a subject, overwrite a log, or rewrite a `RUNS.md` row. ONE gate run of a build at
    a time: before the layout check, any archive or any script, take the lock
    `.ai/reports/gate_runs/RUNNING` exclusively, holding the run's pid; a lock whose pid is alive
@@ -253,7 +260,7 @@ declares items other sections prescribe, and is mapped to no milestone.)
    subjects` and `stubs` remedy is `deltactl gate cleanup --build <build>`. Measure network
    headroom by creating up to `needed` bridge networks (`delta-preflight-<pid>-<i>` by default) and
    removing every one created in a `finally`; a removal refused or timed out is a STOP naming them
-   (remedy `docker network rm <names>`), NEVER a PASS; a create that times out is a STOP naming that network, NEVER a traceback. Return 0 iff every check passes, else 1. Do NOT change the host: preflight names a
+   (remedy `docker network rm <names>`), NEVER a PASS; a create that times out is a STOP naming that network, and an `OSError` from either command is a STOP too, NEVER a traceback. Return 0 iff every check passes, else 1. Do NOT change the host: preflight names a
    remedy and never applies one, and leaves no probe network. Do NOT print a `.env` value. Do NOT
    classify a subject by its container name or compose labels. Without `docker` on PATH, run no
    `docker` command. The `docker` STOP replaces `runtime`, `own subjects`, `foreign subjects` and
@@ -351,6 +358,9 @@ declares items other sections prescribe, and is mapped to no milestone.)
    nothing archived and no `RUNS.md` row. Do NOT edit any other part of `cmd_gate_run` or
    `run_gate_script`. Do NOT read the directives from the build's own tree. There is NO flag that
    skips the check.
+   *Settled:* an import that reaches a file no directive owns is no boundary violation, since the
+   coverage check reports that file. How M6's earlier gate tests are kept from the real layout check
+   (a fixture, a wrapper, an argument) is the builder's. Neither needs a declaration.
    REQUIRED tests (one test per case, every fixture by value, on git repositories the test makes;
    names are not prescribed):
    *Carry:* §4.8 1–17
@@ -369,9 +379,9 @@ declares items other sections prescribe, and is mapped to no milestone.)
    `scope.py`: `plan_base` (the newest `Plan-Source` reachable from the seed's source),
    `routed_text` (the factory's slicer replayed: global sections, then each bullet's `(Covers
    Contract …)` markers on ANY of its lines and each section at the head of a `;`-separated
-   `*Carry:*` reference, stripped, on an indented `*Carry:*` line too, ranges expanded, spans and
+   `*Carry:*` reference, stripped, on an indented `*Carry:*` line too, ranges expanded, EVERY id a part written in prose holds (`§4.1 and §4.2` is both), spans and
    ancestor intros merged),
-   `section_span`, `consumed_tags` (§8.2's comment: producer, bare tag, `None` for `untagged`),
+   `section_span`, `consumed_tags` (§8.2's comment: producer, bare tag, `None` for `untagged`; a §8.2 with no fenced block RAISES, NEVER `[]`),
    `tag_section` (the tag's declaration line, NEVER the bare backticked tag), `ScopeResult`, `scope_check` (the changed set, the consumers, the minimal scope,
    `gates_rerun` always a sorted list of stems; its two refusals by value) and `write_scope`
    (`.ai/SCOPE.json`, the seven keys in order). Then three handlers gain one keyword each, and
@@ -383,7 +393,9 @@ declares items other sections prescribe, and is mapped to no milestone.)
    nothing archived and no `RUNS.md` row). Do NOT check a build with no seed commit. Do NOT write
    into the source. The template's root `conftest.py` is a repository asset: do NOT author or test
    it.
+   *Settled:* a §8.2 comment holding a producer and no second word may be read as untagged or
+   refused: no contract holds one. Either is accepted without a declaration.
    REQUIRED tests (one test per case, every fixture by value, on git repositories the test makes;
    names are not prescribed):
-   *Carry:* §4.9 1–25
+   *Carry:* §4.9 1–26
    `@produces: DeltaConsole/seed.seed` `@produces: DeltaConsole/seed.carried` `@produces: DeltaConsole/scope.check`

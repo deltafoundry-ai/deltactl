@@ -1,49 +1,55 @@
-"""`promote framework`: a closed factory build promoted IN PLACE into the framework repository.
+"""The in-place promotion of a closed framework build into the framework root, which is its own
+repository: Release's carry seam over Promote's carve, then Promote's wire, then one commit.
 
-`rich`-free: git, subprocess and file work only. The carve, the three text rewrites, the namespace
-rename and the wire are Promote's (`delta_console.promote_build`), imported and never copied; the
-carry plan, the plan source and the message are `delta_console.satellite`'s seam.
-
-Every refusal of `plan_framework_promotion` comes before any write. Nothing is committed before
-`seal:commit`, which stages ONLY paths a build-owned rule classifies and makes one commit.
+A promotion is planned whole, every refusal and every carried byte, before anything is written.
+Nothing is committed before `seal:commit`, which stages build-owned paths alone. The root's `.env`
+is never read, written, planned or staged.
 """
 
 import json
 import os
 import re
-import subprocess
-from pathlib import Path
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from delta_console.assets import classify
-from delta_console.build_records import accepted_fail, gate_result, satellite_root
+from delta_console.promote_build import is_app_native, is_rename_target, apply_namespace_rename
+from delta_console.promote_build import verify_namespace
 from delta_console.promote_build import (
-    MODULES,
     PYPROJECT_PATHS,
-    apply_namespace_rename,
-    carved_file,
-    carved_paths,
-    container_poetry_install,
-    docker_rebuild,
-    host_poetry_install,
-    is_app_native,
-    is_rename_target,
+    rewrite_pyproject_text,
     rewrite_compose_text,
     rewrite_gitignore_text,
-    rewrite_pyproject_text,
     validate_source,
-    verify_container_import,
+)
+from delta_console.promote_build import carved_paths, carved_file
+from delta_console.promote_build import MODULES
+from delta_console.promote_build import (
+    host_poetry_install,
+    docker_rebuild,
+    container_poetry_install,
     verify_host_import,
-    verify_namespace,
+    verify_container_import,
 )
 from delta_console.satellite import (
+    _MAX_FINDINGS_SHOWN,
+    _STAGE_ARGS,
     CarryFile,
     SatelliteManifest,
     SatellitePromotion,
     _close_packet,
+    _file_at,
+    _gate_reports,
+    _git,
+    _git_text,
+    _head,
+    _literal,
     _plan_commits,
     _planned_from,
-    _source_of,
+    _respelled,
+    _run_git,
     build_dir_of,
     build_owned,
     load_satellite_manifest,
@@ -60,351 +66,291 @@ _PROJECT_HEADER_RE = re.compile(r"^\[project\][ \t]*$", re.M)
 _TABLE_HEADER_RE = re.compile(r"^\[", re.M)
 _LICENSE_LINE_RE = re.compile(r"^license[ \t]*=.*$", re.M)
 
-_GIT_TIMEOUT = 120
-_LISTED_FINDINGS = 8
 _ENV = ".env"
-_REGULAR = 0o100644
-_EXECUTABLE = 0o100755
-_SYMLINK = 0o120000
+_ROOT_PYPROJECT = "pyproject.toml"
+_COMPOSE_FILE = "docker-compose.yml"
+_GITIGNORE = ".gitignore"
+_LINK_MODE = 0o120000
 
 
-# ---------------------------------------------------------------------------------------------
-# The licence
-# ---------------------------------------------------------------------------------------------
+# --- The carved bytes ----------------------------------------------------------------------------
 
 
-def write_license(text: str, license: str) -> str:
-    """Set `license = "<license>"` in the `[project]` table alone; every other line is untouched."""
+def write_license(text: str, license_str: str) -> str:
+    """`text` with `license_str` as the `license` of its `[project]` table, and of no other."""
     header = _PROJECT_HEADER_RE.search(text)
     if header is None:
         raise ValueError(
-            "[satellite] license is set, but the build's pyproject.toml has no [project] table "
-            "to write it in"
+            "[satellite] license is set, but the build's pyproject.toml has no [project] table to "
+            "write it in"
         )
     following = _TABLE_HEADER_RE.search(text, header.end())
-    table_end = following.start() if following is not None else len(text)
-    line = f"license = {json.dumps(license)}"
-    existing = _LICENSE_LINE_RE.search(text, header.end(), table_end)
-    if existing is not None:
-        return text[: existing.start()] + line + text[existing.end() :]
-    newline = text.find("\n", header.end())
-    if newline == -1:
-        return text + "\n" + line + "\n"
-    return text[: newline + 1] + line + "\n" + text[newline + 1 :]
+    end = len(text) if following is None else following.start()
+    line = f"license = {json.dumps(license_str, ensure_ascii=False)}"
+    table, found = _LICENSE_LINE_RE.subn(lambda _: line, text[header.end() : end], count=1)
+    if not found:
+        table = f"\n{line}{table}"
+    return text[: header.end()] + table + text[end:]
 
 
-# ---------------------------------------------------------------------------------------------
-# git
-# ---------------------------------------------------------------------------------------------
+def _universal(text: str) -> str:
+    """The newlines Promote's carve reads a `pyproject.toml` and a compose file with."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _git(
-    repo: Path, args: list[str], *, data: bytes | None = None, check: bool = True
-) -> subprocess.CompletedProcess:
-    done = subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        input=data,
-        stdin=None if data is not None else subprocess.DEVNULL,
-        capture_output=True,
-        timeout=_GIT_TIMEOUT,
-    )
-    if check and done.returncode != 0:
-        stderr = done.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"git {' '.join(args[:2])} failed in {repo}: {stderr}")
-    return done
-
-
-def _git_text(repo: Path, *args: str) -> str:
-    return _git(repo, list(args)).stdout.decode("utf-8", errors="replace").strip()
-
-
-def _nul_list(raw: bytes) -> list[str]:
-    return [p.decode("utf-8", errors="surrogateescape") for p in raw.split(b"\0") if p]
-
-
-# ---------------------------------------------------------------------------------------------
-# The plan
-# ---------------------------------------------------------------------------------------------
-
-
-def _root_name(framework_root: Path, manifest: SatelliteManifest) -> str:
-    return manifest.name if manifest.name else Path(framework_root).name
-
-
-def _transform(
-    path: str,
-    data: bytes,
-    *,
-    rename: bool,
-    build: str,
-    build_dir: Path,
-    framework_root: Path,
-    manifest: SatelliteManifest,
-    root_name: str,
-) -> bytes:
-    """The carve's three text rewrites, the rename and the licence, for a path that needs one."""
-    wanted = (
-        (rename and is_rename_target(path))
-        or path in PYPROJECT_PATHS
-        or path in ("docker-compose.yml", ".gitignore")
-    )
-    if not wanted:
-        return data
-    text = data.decode("utf-8", errors="surrogateescape")
-    if rename and is_rename_target(path):
-        text = apply_namespace_rename(text)
-    if path in PYPROJECT_PATHS:
-        text = rewrite_pyproject_text(text, build, root_name)
-        if path == "pyproject.toml" and manifest.license:
-            text = write_license(text, manifest.license)
-    if path == "docker-compose.yml":
-        text = rewrite_compose_text(text, build_dir, framework_root, root_name)[0]
-    if path == ".gitignore":
-        text = rewrite_gitignore_text(text)
-    return text.encode("utf-8", errors="surrogateescape")
-
-
-def _reader(build: str, build_dir: Path, framework_root: Path, manifest: SatelliteManifest):
+def _carved_reader(
+    framework_root: Path, build: str, build_dir: Path, manifest: SatelliteManifest
+) -> Callable[[str], CarryFile]:
+    """The bytes Promote's carve would leave at a carved path of the build, rewritten for the root."""
     locate = carved_file(build_dir)
-    rename = not is_app_native(build_dir)
-    root_name = _root_name(framework_root, manifest)
+    native = is_app_native(build_dir)
+    root_name = manifest.name or framework_root.name
+
+    def rewrite(path: str, text: str) -> str:
+        if not native and is_rename_target(path):
+            text = apply_namespace_rename(text)
+        if path in PYPROJECT_PATHS:
+            text = rewrite_pyproject_text(_universal(text), build, root_name)
+            if path == _ROOT_PYPROJECT and manifest.license:
+                text = write_license(text, manifest.license)
+        elif path == _COMPOSE_FILE:
+            text = rewrite_compose_text(_universal(text), build_dir, framework_root, root_name)[0]
+        elif path == _GITIGNORE:
+            text = rewrite_gitignore_text(text)
+        return text
+
+    def rewritten(path: str) -> bool:
+        return (
+            (not native and is_rename_target(path))
+            or path in PYPROJECT_PATHS
+            or path in (_COMPOSE_FILE, _GITIGNORE)
+        )
 
     def read(path: str) -> CarryFile:
         source = locate(path)
-        if source.is_symlink():
-            return CarryFile(path, os.readlink(source), _SYMLINK)
-        mode = _EXECUTABLE if source.stat().st_mode & 0o100 else _REGULAR
-        data = _transform(
-            path,
-            source.read_bytes(),
-            rename=rename,
-            build=build,
-            build_dir=build_dir,
-            framework_root=framework_root,
-            manifest=manifest,
-            root_name=root_name,
-        )
-        return CarryFile(path, data, mode)
+        file = _file_at(source.parent, source.name)
+        if file is None:
+            raise ValueError(f"the build's {path} is not a file or a link")
+        data = file.data
+        if file.mode != _LINK_MODE and rewritten(path):
+            # As the carve reads and writes it: a byte that is no UTF-8 is kept.
+            text = data.decode("utf-8", "surrogateescape")
+            data = rewrite(path, text).encode("utf-8", "surrogateescape")
+        return replace(file, path=path, data=data)
 
     return read
 
 
 def _build_gates(build_dir: Path) -> list[tuple[str, str]]:
-    """`GATE_<id>_OPERATOR_PASS.md` of the BUILD's own `.ai/reports/`, by file name."""
-    reports = Path(build_dir) / ".ai" / "reports"
-    gates: list[tuple[str, str]] = []
-    if not reports.is_dir():
-        return gates
-    for report in sorted(reports.glob("GATE_*_OPERATOR_PASS.md"), key=lambda p: p.name):
-        if not report.is_file():
-            continue
-        text = report.read_text(encoding="utf-8", errors="replace")
-        result = gate_result(text)
-        if result == "FAIL":
-            reason = accepted_fail(text)
-            if reason is not None:
-                result = f"FAIL (accepted by the Operator: {reason})"
-        gates.append((report.name, result))
-    return gates
+    # Release's reader globs `GATE_?*_<suffix>.md`: a build's own reports end `_OPERATOR_PASS`.
+    return _gate_reports(build_dir, "OPERATOR_PASS")
+
+
+# --- The plan ------------------------------------------------------------------------------------
 
 
 def plan_framework_promotion(framework_root: Path, build: str) -> SatellitePromotion:
-    framework_root = Path(framework_root)
-    build_dir = build_dir_of(framework_root, build)  # refusal 1
-    recorded = satellite_root(build_dir)
-    if recorded is not None:  # refusal 2
-        raise ValueError(
-            f"{build} is a satellite build (source {recorded}): promote it with promote satellite"
-        )
-    if not (framework_root / ".git").exists():  # refusal 3
-        raise ValueError(f"{framework_root} is not a git repository")
-    validate_source(build_dir)  # refusal 4
-    manifest = load_satellite_manifest(framework_root)  # refusal 5
-    reader = _reader(build, build_dir, framework_root, manifest)
+    """The whole promotion, or the first of its refusals. Nothing is written."""
+    root = Path(framework_root).resolve()
+    build_dir = build_dir_of(root, build)
+    if (build_dir / ".ai" / "source_root").exists():
+        raise ValueError(f"{build} is a satellite build: promote it with promote satellite")
+    if not (root / ".git").exists():
+        raise ValueError(f"{root} is not a git repository of its own (it has no .git)")
+    validate_source(build_dir)
+    manifest = load_satellite_manifest(root)
+
     build_paths = [path for path in carved_paths(build_dir) if path != _ENV]
-    plan = plan_carry_into(build, framework_root, build_dir, manifest, build_paths, reader)  # 6
-    source, why = read_plan_source(framework_root, build_dir)  # 7
-    plan.plan_source = source
-    plan.plan_source_why = why
-    plan.gates = _build_gates(build_dir)
+    read = _carved_reader(root, build, build_dir, manifest)
+    plan = plan_carry_into(build, root, build_dir, manifest, build_paths, read)
+    # A `.env` the root tracks is absent from `build_paths`, which the seam reads as a deletion.
     plan.deleted = [path for path in plan.deleted if path != _ENV]
-    plan.unchanged = [path for path in plan.unchanged if path != _ENV]
-    plan.untracked = [path for path in plan.untracked if path != _ENV]
+
+    plan.plan_source, plan.plan_source_why = read_plan_source(root, build_dir)
+    plan.gates = _build_gates(build_dir)
     return plan
 
 
-# ---------------------------------------------------------------------------------------------
-# The steps
-# ---------------------------------------------------------------------------------------------
+# --- The steps -----------------------------------------------------------------------------------
 
 
-def _carve_write(repo: Path, plan: SatellitePromotion | None) -> str:
+def _listing(repo: Path, *args: str) -> list[str]:
+    """The fields of a `git -z` command."""
+    return [field for field in _git_text(repo, *args).split("\0") if field]
+
+
+def _write(plan: SatellitePromotion | None) -> str:
     if plan is None:
         raise ValueError(
-            "carve:write needs the plan: --resume-from carries no plan, so a window that reaches "
-            "carve:write cannot write the carry; run again without --resume-from"
+            "carve:write needs the plan: a resumed run has none; restore the root and run again "
+            "without --resume-from"
         )
-    touched = write_carry(plan)
-    return f"{len(touched)} path(s) written"
+    return f"{len(write_carry(plan))} path(s) written or deleted"
 
 
-def _verify_namespace_step(repo: Path) -> str:
-    raw = _git(repo, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).stdout
-    paths = _nul_list(raw)
+def _verify_tree(repo: Path) -> str:
+    listed = _listing(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    paths = [
+        path for path in listed if not (repo / path).is_symlink() and (repo / path).is_file()
+    ]
     findings = verify_namespace(repo, paths)
     if findings:
-        shown = "; ".join(findings[:_LISTED_FINDINGS])
-        if len(findings) > _LISTED_FINDINGS:
-            shown += f"; … {len(findings) - _LISTED_FINDINGS} more"
-        raise ValueError(f"{len(findings)} surviving `delta` reference(s): {shown}")
-    return "no surviving delta reference"
+        shown = "; ".join(findings[:_MAX_FINDINGS_SHOWN])
+        raise ValueError(f"{len(findings)} namespace finding(s): {shown}")
+    return "no namespace findings"
 
 
-def _head_paths(repo: Path) -> list[str]:
-    return _nul_list(_git(repo, ["ls-tree", "-r", "-z", "--name-only", "HEAD"]).stdout)
+def _beyond_link(repo: Path, path: str) -> bool:
+    return any((repo / parent).is_symlink() for parent in list(PurePosixPath(path).parents)[:-1])
 
 
-def _ignored(repo: Path, paths: list[str]) -> set[str]:
-    if not paths:
-        return set()
-    done = _git(
-        repo,
-        ["check-ignore", "-z", "--stdin"],
-        data=("\0".join(paths) + "\0").encode("utf-8", errors="surrogateescape"),
-        check=False,
-    )
-    return set(_nul_list(done.stdout))
-
-
-def _literal(path: str) -> str:
-    return f":(literal){path}"
-
-
-def _metadata(repo: Path, build: str, plan: SatellitePromotion | None) -> dict[str, Any]:
-    """What the message and the staged set need: the plan's, or re-read from the root and build."""
-    if plan is not None and plan.manifest is not None:
-        carried = [item.path for item in [*plan.added, *plan.replaced]] + list(plan.unchanged)
-        return {
-            "manifest": plan.manifest,
-            "close_packet": plan.close_packet,
-            "build_head": plan.build_head,
-            "planned_from": plan.planned_from,
-            "gates": plan.gates,
-            "source": plan.plan_source,
-            "carved": carried,
-        }
-    manifest = load_satellite_manifest(repo)
-    build_dir = build_dir_of(repo, build)
-    synthesis, edits = _plan_commits(build_dir)
-    source, _why = _source_of(repo, synthesis, edits)  # refusal 8 is the plan's, never a resume's
-    return {
-        "manifest": manifest,
-        "close_packet": _close_packet(repo, build, manifest.branch),
-        "build_head": _git_text(build_dir, "rev-parse", "HEAD"),
-        "planned_from": _planned_from(synthesis),
-        "gates": _build_gates(build_dir),
-        "source": source,
-        "carved": [path for path in carved_paths(build_dir) if path != _ENV],
+def _owned_paths(
+    repo: Path, build_dir: Path, manifest: SatelliteManifest, index: set[str]
+) -> set[str]:
+    """The paths of HEAD, the carved build and the lockfiles that a build-owned rule classifies."""
+    held = set(_listing(repo, "ls-tree", "-r", "-z", "--name-only", "--full-tree", "HEAD"))
+    carved = set(carved_paths(build_dir))
+    candidates = sorted((held | carved | set(LOCKFILES)) - {_ENV})
+    owned = {path for path, rule in classify(candidates, manifest.rules).items() if build_owned(rule)}
+    ignored = {
+        path
+        for path in LOCKFILES
+        if path not in held | carved | index
+        and _run_git(repo, ["check-ignore", "-q", "--", path]).returncode == 0
     }
+    return owned - ignored
 
 
-def _seal_commit(repo: Path, build: str, plan: SatellitePromotion | None) -> str:
-    meta = _metadata(repo, build, plan)
-    manifest: SatelliteManifest = meta["manifest"]
-    carved = set(meta["carved"])
-    # A carved path is staged even where the root ignores it: the plan listed it. A lockfile the
-    # root ignores and does not track is the wire's, never the carry's.
-    ignored_locks = _ignored(repo, [path for path in LOCKFILES if path not in carved])
-    candidates = sorted({*_head_paths(repo), *carved, *LOCKFILES} - {_ENV} - ignored_locks)
-    classified = classify(candidates, manifest.rules)
-    owned = [path for path in candidates if build_owned(classified[path])]
-    # A deletion already staged is in neither the index nor the tree: `git add` would match nothing.
-    in_index = set(_nul_list(_git(repo, ["ls-files", "-z"]).stdout))
-    stage = [path for path in owned if path in in_index or os.path.lexists(repo / path)]
+def _stage_owned(repo: Path, owned: set[str], index: set[str]) -> None:
+    # A file that is now a directory, lies beyond a link, or is now spelled in another case is
+    # dropped from the index by name: `add -f` would take the directory's ignored files, refuses a
+    # path beyond a link, and on a case-blind disk keeps the old spelling.
+    blocked = {
+        path
+        for path in owned & index
+        if _beyond_link(repo, path)
+        or ((repo / path).is_dir() and not (repo / path).is_symlink())
+        or _respelled(repo, path)
+    }
+    if blocked:
+        names = "".join(f"{path}\0" for path in sorted(blocked))
+        _git(repo, "update-index", "--force-remove", "-z", "--stdin", data=os.fsencode(names))
 
-    if stage:
-        _git(
-            repo,
-            ["add", "-A", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
-            data="\0".join(_literal(path) for path in stage).encode("utf-8", errors="surrogateescape"),
+    def on_disk(path: str) -> bool:
+        full = repo / path
+        if _beyond_link(repo, path) or _respelled(repo, path):
+            return False
+        return full.is_symlink() or full.is_file()
+
+    paths = sorted(path for path in owned - blocked if path in index or on_disk(path))
+    if paths:  # with none, git is not run: an empty list stages the whole tree
+        data = os.fsencode("\0".join(_literal(paths)))
+        _git(repo, *_STAGE_ARGS, "-f", data=data)
+
+
+def _facts(
+    repo: Path,
+    build: str,
+    build_dir: Path,
+    manifest: SatelliteManifest,
+    plan: SatellitePromotion | None,
+) -> tuple:
+    """What the commit message says besides its counts, in `promotion_message`'s order."""
+    if plan is not None:
+        return (
+            plan.build_head,
+            plan.planned_from,
+            plan.gates,
+            plan.close_packet,
+            plan.threshold,
+            plan.plan_source,
         )
-    staged = _nul_list(_git(repo, ["diff", "--cached", "--name-only", "--no-renames", "-z"]).stdout)
-    foreign = sorted(set(staged) - set(owned))
-    if foreign:
-        raise ValueError(
-            "staged path(s) that no build-owned rule stages, committing nothing: "
-            + ", ".join(foreign)
-        )
-
-    tokens = _nul_list(
-        _git(repo, ["diff", "--cached", "--name-status", "--no-renames", "-z"]).stdout
-    )
-    added = replaced = deleted = 0
-    for status, _path in zip(tokens[0::2], tokens[1::2]):
-        letter = status[:1]
-        if letter == "A":
-            added += 1
-        elif letter in ("M", "T"):
-            replaced += 1
-        elif letter == "D":
-            deleted += 1
-    remaining = sum(1 for path in stage if os.path.lexists(repo / path))
-    unchanged = max(remaining - added - replaced, 0)
-    summary = f"{added} added, {replaced} replaced, {deleted} deleted, {unchanged} unchanged"
-
-    message = promotion_message(
-        build,
-        meta["build_head"],
-        meta["planned_from"],
-        meta["gates"],
-        meta["close_packet"],
+    # A resumed run reads the facts again and none of the refusals.
+    try:
+        source = read_plan_source(repo, build_dir)[0]
+    except ValueError:  # a recorded commit the root does not hold: no source to name
+        source = None
+    return (
+        _head(build_dir),
+        _planned_from(_plan_commits(build_dir)),
+        _build_gates(build_dir),
+        _close_packet(repo, manifest.branch, build),
         manifest.threshold,
-        summary,
-        meta["source"],
+        source,
     )
-    _git(repo, ["commit", "--allow-empty", "-F", "-"], data=message.encode("utf-8"))
-    return _git_text(repo, "rev-parse", "HEAD")
+
+
+def _seal(repo: Path, build: str, plan: SatellitePromotion | None) -> str:
+    build_dir = build_dir_of(repo, build)
+    manifest = load_satellite_manifest(repo)
+    index = set(_listing(repo, "ls-files", "-z", "--cached"))
+    owned = _owned_paths(repo, build_dir, manifest, index)
+    head, planned_from, gates, close_packet, threshold, source = _facts(
+        repo, build, build_dir, manifest, plan
+    )
+
+    # Stage, then check the index: a refused seal leaves the build's own changes staged, deletions
+    # included (the directive's case 23(a)), though the milestone lists the check first.
+    _stage_owned(repo, owned, index)
+    staged = _listing(repo, "diff", "--cached", "--name-only", "--no-renames", "-z")
+    outside = sorted(set(staged) - owned)
+    if outside:
+        raise ValueError(
+            f"staged outside the build-owned paths, nothing committed: {', '.join(outside)}"
+        )
+
+    statuses = _listing(repo, "diff", "--cached", "--name-status", "--no-renames", "-z")[::2]
+    added = statuses.count("A")
+    replaced = statuses.count("M") + statuses.count("T")
+    remaining = owned & set(_listing(repo, "ls-files", "-z", "--cached"))
+    summary = (
+        f"{added} added, {replaced} replaced, {statuses.count('D')} deleted, "
+        f"{len(remaining) - added - replaced} unchanged"
+    )
+    message = promotion_message(
+        build, head, planned_from, gates, close_packet, threshold, summary, source
+    )
+    _git(repo, "commit", "--allow-empty", "-F", "-", data=os.fsencode(message))
+    return f"committed {_head(repo)}: {summary}"
 
 
 def framework_steps(repo: Path, build: str, plan: SatellitePromotion | None) -> list[Step]:
-    repo = Path(repo)
-    steps = [
-        Step("carve:write", lambda: _carve_write(repo, plan)),
-        Step("carve:verify_namespace", lambda: _verify_namespace_step(repo)),
+    """The steps that carry `plan` into `repo`, wire it and seal it; no `plan` on a resumed run."""
+    repo = Path(repo).resolve()
+    return [
+        Step("carve:write", lambda: _write(plan)),
+        Step("carve:verify_namespace", lambda: _verify_tree(repo)),
         Step("wire:host_poetry_install", lambda: host_poetry_install(repo)),
         Step("wire:docker_rebuild", lambda: docker_rebuild(repo)),
-    ]
-    for module in MODULES:
-        steps.append(
+        *(
             Step(
                 f"wire:container_poetry_{module}",
                 lambda module=module: container_poetry_install(repo, module),
             )
-        )
-    steps += [
+            for module in MODULES
+        ),
         Step("wire:verify_host_import", lambda: verify_host_import(repo)),
         Step("wire:verify_container_import", lambda: verify_container_import(repo)),
-        Step("seal:commit", lambda: _seal_commit(repo, build, plan)),
+        Step("seal:commit", lambda: _seal(repo, build, plan)),
     ]
-    return steps
 
 
 def promote_framework(
     framework_root: Path,
     build: str,
-    plan: SatellitePromotion | None = None,
+    plan: SatellitePromotion | None,
     *,
     dry_run: bool = False,
     stop_after: str | None = None,
     resume_from: str | None = None,
-    on_step: Any | None = None,
+    on_step: Any = None,
 ) -> RunResult:
+    """Run the promotion of `build`, planning it first unless given a plan or resumed."""
+    root = Path(framework_root).resolve()
     if plan is None and resume_from is None:
-        plan = plan_framework_promotion(framework_root, build)
-    steps = framework_steps(framework_root, build, plan)
+        plan = plan_framework_promotion(root, build)
     return run_steps(
-        steps,
+        framework_steps(root, build, plan),
         dry_run=dry_run,
         stop_after=stop_after,
         resume_from=resume_from,

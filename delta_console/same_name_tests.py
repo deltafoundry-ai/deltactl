@@ -1,26 +1,22 @@
-"""The same-named test report: tests the parent and a build both hold under one name, in one test
-file, whose bodies differ.
+"""Tests the parent and a build both name, in the same file, whose bodies differ: a report, never
+a gate.
 
-Pure and `rich`-free; report-only, never a gate. A test file is read as text and parsed with
-`ast.parse`, never imported.
+Test files are parsed, never imported.
 """
 
 import ast
-import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 
-TEST_GLOB = "modules/*/tests/**/test_*.py"
+TEST_GLOB = "modules/*/tests/**/test_*.py"  # relative to each tree's root
 _TEST_PREFIX = "test"
-
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
-_DOCSTRING_OWNERS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
 
 @dataclass(frozen=True)
 class SameNameTest:
-    path: str
-    name: str
+    path: str  # tree-relative, the same in both trees
+    name: str  # `test_x`, or `Class::test_x`
     parent_line: int
     build_line: int
 
@@ -36,8 +32,8 @@ class SameNameReport:
 
     def summary(self) -> str:
         text = (
-            f"{len(self.differing)} same-named test(s) with a different body, "
-            f"of {self.compared} compared in {self.shared_files} shared test file(s)"
+            f"{len(self.differing)} same-named test(s) with a different body, of "
+            f"{self.compared} compared in {self.shared_files} shared test file(s)"
         )
         if self.unparsed:
             text += f"; {len(self.unparsed)} file(s) not parsed"
@@ -45,8 +41,8 @@ class SameNameReport:
 
 
 def tree_test_files(root: Path) -> dict[str, Path]:
-    """Tree-relative POSIX path -> absolute path, for every file under `root` matching TEST_GLOB."""
-    root = Path(root)
+    """Every file under `root` that `TEST_GLOB` matches, by its tree-relative POSIX path."""
+    root = Path(root).absolute()
     return {
         path.relative_to(root).as_posix(): path
         for path in root.glob(TEST_GLOB)
@@ -54,7 +50,7 @@ def tree_test_files(root: Path) -> dict[str, Path]:
     }
 
 
-def _is_docstring(statement: ast.stmt) -> bool:
+def _is_docstring(statement: ast.AST) -> bool:
     return (
         isinstance(statement, ast.Expr)
         and isinstance(statement.value, ast.Constant)
@@ -63,63 +59,54 @@ def _is_docstring(statement: ast.stmt) -> bool:
 
 
 def normalized(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
-    """`ast.dump` of a copy of `fn` with every docstring removed; an emptied body is `pass`."""
-    node = copy.deepcopy(fn)
-    for owner in ast.walk(node):
-        if not isinstance(owner, _DOCSTRING_OWNERS):
-            continue
-        if owner.body and _is_docstring(owner.body[0]):
-            owner.body = owner.body[1:] or [ast.Pass()]
-    return ast.dump(node, include_attributes=False)
+    """The dump of a test with every docstring removed, its own and any nested one.
+
+    The node is changed in place.
+    """
+    for node in ast.walk(fn):
+        if isinstance(node, (*_FUNCTIONS, ast.ClassDef)) and _is_docstring(node.body[0]):
+            node.body = node.body[1:] or [ast.Pass()]
+    return ast.dump(fn, include_attributes=False)
 
 
 def named_tests(source: str) -> dict[str, tuple[int, str]]:
-    """Qualified test name -> (the `def` line, normalized dump); the last definition of a name wins."""
-    tree = ast.parse(source)
-    found: dict[str, tuple[int, str]] = {}
-    for node in tree.body:
-        if isinstance(node, _FUNCTIONS) and node.name.startswith(_TEST_PREFIX):
-            found[node.name] = (node.lineno, normalized(node))
-        elif isinstance(node, ast.ClassDef):
-            for member in node.body:
-                if isinstance(member, _FUNCTIONS) and member.name.startswith(_TEST_PREFIX):
-                    found[f"{node.name}::{member.name}"] = (member.lineno, normalized(member))
+    """Each test of a module's source: its qualified name, `def` line and normalized dump."""
+    found = {}
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.ClassDef):
+            members = [(f"{node.name}::", member) for member in node.body]
+        else:
+            members = [("", node)]
+        for prefix, member in members:
+            if isinstance(member, _FUNCTIONS) and member.name.startswith(_TEST_PREFIX):
+                found[prefix + member.name] = (member.lineno, normalized(member))
     return found
 
 
-def _tests_of(path: Path) -> dict[str, tuple[int, str]] | None:
-    """The file's named tests, or None when it cannot be read or parsed."""
-    try:
-        source = path.read_text(encoding="utf-8", errors="replace")
-        return named_tests(source)
-    except (SyntaxError, ValueError, RecursionError, MemoryError, OSError):
-        return None
+def _read_tests(path: Path) -> dict[str, tuple[int, str]]:
+    return named_tests(path.read_text(encoding="utf-8", errors="replace"))
 
 
 def find_same_name_tests(parent_root: Path, build_root: Path) -> SameNameReport:
-    parent_root, build_root = Path(parent_root), Path(build_root)
-    if not build_root.is_dir():
-        raise FileNotFoundError(f"no build at {build_root}")
-    report = SameNameReport(parent_root=parent_root, build_root=build_root)
+    """Compare the tests of the files both trees hold; a file that cannot be parsed is listed."""
+    if not Path(build_root).is_dir():
+        raise FileNotFoundError(f"build not found: {build_root}")
+    report = SameNameReport(Path(parent_root), Path(build_root))
     parent_files = tree_test_files(parent_root)
     build_files = tree_test_files(build_root)
-    shared = sorted(set(parent_files) & set(build_files))
-    report.shared_files = len(shared)
-
-    for rel in shared:
-        parent_tests = _tests_of(parent_files[rel])
-        build_tests = _tests_of(build_files[rel])
-        if parent_tests is None or build_tests is None:
-            report.unparsed.append(rel)
+    for path in sorted(parent_files.keys() & build_files.keys()):
+        report.shared_files += 1
+        try:
+            parent_tests = _read_tests(parent_files[path])
+            build_tests = _read_tests(build_files[path])
+        except (SyntaxError, ValueError, RecursionError, MemoryError, OSError):
+            report.unparsed.append(path)
             continue
-        rows = []
-        for name, (parent_line, parent_dump) in parent_tests.items():
+        for name, (line, body) in sorted(parent_tests.items(), key=lambda item: item[1][0]):
             if name not in build_tests:
                 continue
+            build_line, build_body = build_tests[name]
             report.compared += 1
-            build_line, build_dump = build_tests[name]
-            if parent_dump != build_dump:
-                rows.append(SameNameTest(rel, name, parent_line, build_line))
-        rows.sort(key=lambda row: row.parent_line)
-        report.differing.extend(rows)
+            if body != build_body:
+                report.differing.append(SameNameTest(path, name, line, build_line))
     return report

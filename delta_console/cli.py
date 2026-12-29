@@ -1,8 +1,6 @@
-"""`deltactl`: the operator console for Directive Loop.
+"""The `deltactl` command line: the parser, the command registry and the one error boundary.
 
-This module is the shell only: the argument parser, the command registry, the build and framework
-root resolution, and `main`, the sole error boundary. Commands live in `delta_console.commands.*`
-and register themselves through `discover_commands`.
+The commands themselves live in `delta_console.commands`, one `register(registry)` per module.
 """
 
 import argparse
@@ -15,70 +13,143 @@ import types
 from collections.abc import Callable
 from pathlib import Path
 
-from delta_console.framework import SHELL_GUARD_VAR, FrameworkUnavailable  # noqa: F401
+from delta_console.framework import SHELL_GUARD_VAR, FrameworkUnavailable
 from delta_console.session import load_session
 
-_FRAMEWORK_ROOT_HELP = "the Directive Loop root (default: $DELTA_FRAMEWORK_ROOT)"
-
-Handler = Callable[[argparse.Namespace], int]
-
-
-# ---------------------------------------------------------------------------------------------
-# Resolution: the framework root and the build
-# ---------------------------------------------------------------------------------------------
+_ROOT_VAR = "DELTA_FRAMEWORK_ROOT"
+_ROOT_HELP = "the Directive Loop root (default: $DELTA_FRAMEWORK_ROOT)"
 
 
 def _add_framework_root(parser: argparse.ArgumentParser) -> None:
-    """Give a subcommand leaf `--framework-root` without overriding the top-level value."""
-    parser.add_argument(
-        "--framework-root",
-        default=argparse.SUPPRESS,
-        help=_FRAMEWORK_ROOT_HELP,
-    )
+    # SUPPRESS: a leaf that was not given the flag must not overwrite the top-level value.
+    parser.add_argument("--framework-root", default=argparse.SUPPRESS, help=_ROOT_HELP)
+
+
+def _add_leaf(
+    subparsers: argparse._SubParsersAction,
+    name: str,
+    help: str,
+    handler: Callable[[argparse.Namespace], int],
+) -> argparse.ArgumentParser:
+    parser = subparsers.add_parser(name, help=help)
+    _add_framework_root(parser)
+    parser.set_defaults(_handler=handler)
+    return parser
+
+
+class CommandGroup:
+    """One top-level command that only holds subcommands."""
+
+    def __init__(self, name: str, subparsers: argparse._SubParsersAction, help: str | None):
+        self.name = name
+        self.help = help
+        self._subparsers = subparsers
+        self._names: set[str] = set()
+
+    def command(
+        self, name: str, *, help: str, handler: Callable[[argparse.Namespace], int]
+    ) -> argparse.ArgumentParser:
+        if name in self._names:
+            path = f"{self.name} {name}"
+            raise ValueError(f"command {path!r} registered twice")
+        parser = _add_leaf(self._subparsers, name, help, handler)
+        self._names.add(name)
+        return parser
+
+    def names(self) -> list[str]:
+        return sorted(self._names)
+
+
+class CommandRegistry:
+    """The top-level commands and groups of one parser."""
+
+    def __init__(self, subparsers: argparse._SubParsersAction):
+        self._subparsers = subparsers
+        self._commands: set[str] = set()
+        self._groups: dict[str, CommandGroup] = {}
+
+    def command(
+        self, name: str, *, help: str, handler: Callable[[argparse.Namespace], int]
+    ) -> argparse.ArgumentParser:
+        if name in self._commands or name in self._groups:
+            raise ValueError(f"command {name!r} registered twice")
+        parser = _add_leaf(self._subparsers, name, help, handler)
+        self._commands.add(name)
+        return parser
+
+    def group(self, name: str, *, help: str | None = None) -> CommandGroup:
+        if name in self._commands:
+            raise ValueError(f"command {name!r} registered twice")
+        group = self._groups.get(name)
+        if group is None:
+            # help=None still makes argparse keep a help entry, which a later caller can fill.
+            parser = self._subparsers.add_parser(name, help=help)
+            leaves = parser.add_subparsers(dest=f"{name}_subcommand", required=True)
+            group = self._groups[name] = CommandGroup(name, leaves, help)
+        elif help is not None:
+            if group.help is None:
+                entry = next(a for a in self._subparsers._choices_actions if a.dest == name)
+                entry.help = group.help = help
+            elif help != group.help:
+                raise ValueError(f"group {name!r} already has help {group.help!r}")
+        return group
+
+    def names(self) -> list[str]:
+        return sorted([*self._commands, *self._groups])
+
+
+def discover_commands(
+    registry: CommandRegistry, package: types.ModuleType | None = None
+) -> list[str]:
+    """Register every module of the command package, in name order; return those names."""
+    if package is None:
+        package = importlib.import_module("delta_console.commands")
+    names = sorted(info.name for info in pkgutil.iter_modules(package.__path__))
+    for name in names:
+        module = importlib.import_module(f"{package.__name__}.{name}")
+        register = getattr(module, "register", None)
+        if not callable(register):
+            raise TypeError(f"{package.__name__}.{name} has no register()")
+        register(registry)
+    return names
 
 
 def resolve_framework_root(arg: str | None) -> Path:
-    """The absolute framework root from `--framework-root` or `$DELTA_FRAMEWORK_ROOT`."""
-    raw = arg or os.environ.get("DELTA_FRAMEWORK_ROOT")
+    """The absolute framework root from the flag or the environment; exits 2 without one."""
+    raw = arg or os.environ.get(_ROOT_VAR)
     if not raw:
-        print(
-            "error: no framework root: pass --framework-root or set $DELTA_FRAMEWORK_ROOT",
-            file=sys.stderr,
-        )
+        print(f"error: no framework root: pass --framework-root or set ${_ROOT_VAR}", file=sys.stderr)
         raise SystemExit(2)
     if not Path(raw).is_dir():
-        print(f"error: framework root {raw!r} is not a directory", file=sys.stderr)
+        print(f"error: framework root is not a directory: {raw}", file=sys.stderr)
         raise SystemExit(2)
     return Path(raw).resolve()
 
 
 def add_build_flag(
-    parser: argparse.ArgumentParser,
-    *,
-    required: bool = False,
-    help: str = "build name under data/",
+    parser: argparse.ArgumentParser, *, required: bool = False, help: str = "build name under data/"
 ) -> None:
-    """Declare `--build <name>` (never argparse-required) and the retired `--project`."""
-    parser.add_argument(
-        "--build",
-        default=None,
-        help=f"{help} (required)" if required else help,
-    )
-    parser.add_argument(
-        "--project",
-        dest="retired_project",
-        default=None,
-        help=argparse.SUPPRESS,
-    )
+    """Give a command its `--build <name>`; `main` enforces `required`, not argparse."""
+    parser.add_argument("--build", default=None, help=f"{help} (required)" if required else help)
+    parser.add_argument("--project", dest="retired_project", default=None, help=argparse.SUPPRESS)
     parser.set_defaults(build_required=required)
 
 
+def did_you_mean_build(framework_root: Path, value: str) -> str:
+    """The hint for a build name given where a path was expected, or ""."""
+    if not value or "/" in value or value.startswith("~") or Path(value).is_dir():
+        return ""
+    if not (Path(framework_root) / "data" / value).is_dir():
+        return ""
+    return f" — did you mean --build {value}?"
+
+
 def _refuse_retired_project(args: argparse.Namespace) -> None:
-    retired = getattr(args, "retired_project", None)
-    if retired is not None:
+    value = getattr(args, "retired_project", None)
+    if value is not None:
         raise ValueError(
-            f"--project names a project directory by its path; this command takes its build "
-            f"as --build <name> — did you mean --build {retired}?"
+            "--project names a project directory by its path; this command takes its build as "
+            f"--build <name> — did you mean --build {value}?"
         )
 
 
@@ -87,161 +158,30 @@ def _require_build(args: argparse.Namespace) -> None:
         raise ValueError("--build <name> is required: the build under data/")
 
 
-def _is_path(raw: str) -> bool:
-    return raw.startswith("~") or "/" in raw or os.path.isabs(raw)
-
-
 def _resolve_build_arg(args: argparse.Namespace) -> None:
-    """Rewrite `args.build` once: a path directly under `<root>/data/` becomes the build's name."""
-    raw = getattr(args, "build", None)
-    if raw is None:
+    """Rewrite `args.build`, when given as a path to a build, to the build's name."""
+    value = getattr(args, "build", None)
+    if value is None:
         return
-    if raw in (".", ".."):
-        raise ValueError(
-            f"--build {raw!r} is not a build name: name a build directly under <root>/data"
-        )
-    if not _is_path(raw):
+    if value == "" and not getattr(args, "build_required", True):
+        args.build = None  # an empty flag counts as omitted wherever it may be omitted
         return
-    root = resolve_framework_root(getattr(args, "framework_root", None))
-    resolved = Path(raw).expanduser().resolve()
-    if resolved.parent != (root / "data").resolve():
-        raise ValueError(
-            f"--build {raw!r} is not a build directly under <root>/data ({root / 'data'})"
-        )
-    args.build = resolved.name
-
-
-def did_you_mean_build(framework_root: Path, value: str) -> str:
-    """` — did you mean --build <value>?` for a bare name that is a build and no local directory."""
-    if _is_path(value) or Path(value).is_dir():
-        return ""
-    if (Path(framework_root) / "data" / value).is_dir():
-        return f" — did you mean --build {value}?"
-    return ""
-
-
-# ---------------------------------------------------------------------------------------------
-# The command registry
-# ---------------------------------------------------------------------------------------------
-
-
-class CommandGroup:
-    """A top-level command with leaf subcommands of its own."""
-
-    def __init__(
-        self,
-        name: str,
-        parser: argparse.ArgumentParser,
-        subparsers: "argparse._SubParsersAction",
-        help_action: argparse.Action,
-        help: str | None,
-    ) -> None:
-        self.name = name
-        self.parser = parser
-        self._subparsers = subparsers
-        self._help_action = help_action
-        self.help = help
-        self._leaves: dict[str, argparse.ArgumentParser] = {}
-
-    def _adopt_help(self, help: str) -> None:
-        self.help = help
-        self._help_action.help = help
-
-    def command(self, name: str, *, help: str, handler: Handler) -> argparse.ArgumentParser:
-        if name in self._leaves:
-            raise ValueError(f"command {f'{self.name} {name}'!r} registered twice")
-        parser = self._subparsers.add_parser(name, help=help)
-        _add_framework_root(parser)
-        parser.set_defaults(_handler=handler)
-        self._leaves[name] = parser
-        return parser
-
-    def names(self) -> list[str]:
-        return sorted(self._leaves)
-
-
-class CommandRegistry:
-    """Registers top-level commands and groups on the top-level parser's subparsers action."""
-
-    def __init__(self, subparsers: "argparse._SubParsersAction") -> None:
-        self._subparsers = subparsers
-        self._commands: dict[str, argparse.ArgumentParser] = {}
-        self._groups: dict[str, CommandGroup] = {}
-
-    def command(self, name: str, *, help: str, handler: Handler) -> argparse.ArgumentParser:
-        if name in self._commands or name in self._groups:
-            raise ValueError(f"command {name!r} registered twice")
-        parser = self._subparsers.add_parser(name, help=help)
-        _add_framework_root(parser)
-        parser.set_defaults(_handler=handler)
-        self._commands[name] = parser
-        return parser
-
-    def group(self, name: str, *, help: str | None = None) -> CommandGroup:
-        if name in self._commands:
-            raise ValueError(f"command {name!r} registered twice")
-        existing = self._groups.get(name)
-        if existing is not None:
-            if help is not None:
-                if existing.help is None:
-                    existing._adopt_help(help)
-                elif existing.help != help:
-                    raise ValueError(f"group {name!r} already has help {existing.help!r}")
-            return existing
-        parser = self._subparsers.add_parser(name, help=help)
-        help_action = self._subparsers._choices_actions[-1]
-        group = CommandGroup(
-            name,
-            parser,
-            parser.add_subparsers(dest=f"{name}_subcommand", required=True),
-            help_action,
-            help,
-        )
-        self._groups[name] = group
-        return group
-
-    def names(self) -> list[str]:
-        return sorted({*self._commands, *self._groups})
-
-
-def build_parser() -> tuple[argparse.ArgumentParser, CommandRegistry]:
-    """The top-level parser and an empty registry wrapping its subparsers."""
-    parser = argparse.ArgumentParser(
-        prog="deltactl",
-        description="deltactl: the operator console for Directive Loop.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    parser.add_argument("--framework-root", default=None, help=_FRAMEWORK_ROOT_HELP)
-    subparsers = parser.add_subparsers(dest="command", required=True)
-    return parser, CommandRegistry(subparsers)
-
-
-def discover_commands(
-    registry: CommandRegistry, package: types.ModuleType | None = None
-) -> list[str]:
-    """Import each module of the commands package in name order and call its `register`."""
-    if package is None:
-        package = importlib.import_module("delta_console.commands")
-    discovered: list[str] = []
-    for info in sorted(pkgutil.iter_modules(package.__path__), key=lambda m: m.name):
-        module = importlib.import_module(f"{package.__name__}.{info.name}")
-        register = getattr(module, "register", None)
-        if not callable(register):
-            raise TypeError(f"{package.__name__}.{info.name} has no register()")
-        register(registry)
-        discovered.append(info.name)
-    return discovered
-
-
-# ---------------------------------------------------------------------------------------------
-# The top-level help's `context:` block
-# ---------------------------------------------------------------------------------------------
+    refusal = "--build takes a build name, or a path directly under <root>/data"
+    # Refused before anything is resolved, so no framework root is needed to say so.
+    # "" is the cwd to pathlib, and `data/""` is data/ itself: refused with the dot forms.
+    if value in ("", ".", ".."):
+        raise ValueError(f"{refusal}: got {value!r}")
+    if not (os.path.isabs(value) or "/" in value or value.startswith("~")):
+        return
+    data = resolve_framework_root(args.framework_root) / "data"
+    path = Path(os.path.expanduser(value)).resolve()
+    if path.parent != data.resolve():
+        raise ValueError(f"{refusal}: {value!r} is not directly under {data}")
+    args.build = path.name
 
 
 def _wants_top_level_help(argv: list[str] | None, names: list[str]) -> bool:
-    """True when `-h`/`--help` comes before any command name."""
-    tokens = sys.argv[1:] if argv is None else argv
-    for token in tokens:
+    for token in sys.argv[1:] if argv is None else argv:
         if token in ("-h", "--help"):
             return True
         if token in names:
@@ -249,83 +189,93 @@ def _wants_top_level_help(argv: list[str] | None, names: list[str]) -> bool:
     return False
 
 
-def _flag_root(argv: list[str]) -> str | None:
-    for index, token in enumerate(argv):
-        if token == "--framework-root":
-            return argv[index + 1] if index + 1 < len(argv) else None
-        if token.startswith("--framework-root="):
-            return token.partition("=")[2]
-    return None
+def _top_level_root_flag(argv: list[str] | None, names: list[str]) -> str | None:
+    """The `--framework-root` given ahead of any command, read before argparse runs."""
+    value = None
+    tokens = iter(sys.argv[1:] if argv is None else argv)
+    for token in tokens:
+        if token in names:
+            break
+        flag, equals, rest = token.partition("=")
+        if len(flag) > 2 and "--framework-root".startswith(flag):  # argparse takes a prefix too
+            value = rest if equals else next(tokens, None)
+    return value
 
 
-def _console_line() -> str:
-    checkout = Path(__file__).resolve().parent.parent
-    line = f"console: {checkout}"
-    if (checkout / ".git").exists():
-        try:
-            result = subprocess.run(
-                ["git", "-C", str(checkout), "rev-parse", "--short", "HEAD"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return line
-        sha = result.stdout.strip()
-        if result.returncode == 0 and sha:
-            line += f" (git {sha})"
-    return line
-
-
-def _context_block(argv: list[str]) -> str:
-    """The three `context:` lines, reported without raising or exiting."""
-    flag = _flag_root(argv) or None
-    env = os.environ.get("DELTA_FRAMEWORK_ROOT") or None
-    root: Path | None = None
-    if flag is None and env is None:
-        root_line = (
-            "framework root: not set — pass --framework-root or set $DELTA_FRAMEWORK_ROOT"
+def _git_suffix(checkout: Path) -> str:
+    # Only a repository of its own: an enclosing one's sha would not be the console's.
+    if not (checkout / ".git").exists():
+        return ""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(checkout), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
         )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return f" (git {result.stdout.strip()})" if result.returncode == 0 else ""
+
+
+def _context_block(argv: list[str] | None, names: list[str]) -> str:
+    """The `context:` epilog of the top-level help. It reports a bad state and never exits."""
+    checkout = Path(__file__).resolve().parent.parent
+
+    flag = _top_level_root_flag(argv, names)
+    raw = flag or os.environ.get(_ROOT_VAR)
+    root = Path(raw).resolve() if raw else None
+    if root is None:
+        root_text = f"not set — pass --framework-root or set ${_ROOT_VAR}"
     else:
-        raw = flag if flag is not None else env
-        source = "--framework-root" if flag is not None else "$DELTA_FRAMEWORK_ROOT"
-        shown = Path(raw).resolve()
-        root_line = f"framework root: {shown} (from {source})"
-        if shown.is_dir():
-            root = shown
-        else:
-            root_line += " — NOT A DIRECTORY"
+        source = "--framework-root" if flag else f"${_ROOT_VAR}"
+        root_text = f"{root} (from {source})"
+        if not root.is_dir():
+            root_text += " — NOT A DIRECTORY"
 
     session = load_session()
-    project = session.get("project")
-    if project:
-        thread = session.get("thread") or "none"
-        target_line = f"target project: {project} (thread: {thread})"
-        if root is not None and not (root / "data" / str(project)).is_dir():
-            target_line += f" — not under {root}/data/"
-        target_line += "  [session: .delta/session.json]"
+    project = session["project"]
+    if not project:
+        target = "none — no project in .delta/session.json"
     else:
-        target_line = "target project: none — no project in .delta/session.json"
+        target = f"{project} (thread: {session['thread'] or 'none'})"
+        if root is not None and not (root / "data" / str(project)).is_dir():
+            target += f" — not under {root}/data/"
+        target += "  [session: .delta/session.json]"
 
-    return "\n".join(["context:", f"  {_console_line()}", f"  {root_line}", f"  {target_line}"])
+    return "\n".join(
+        [
+            "context:",
+            f"  console: {checkout}{_git_suffix(checkout)}",
+            f"  framework root: {root_text}",
+            f"  target project: {target}",
+        ]
+    )
 
 
-# ---------------------------------------------------------------------------------------------
-# Entry points
-# ---------------------------------------------------------------------------------------------
+def build_parser() -> tuple[argparse.ArgumentParser, CommandRegistry]:
+    """The top-level parser and its still empty registry."""
+    parser = argparse.ArgumentParser(
+        prog="deltactl",
+        description="deltactl: the operator console for Directive Loop.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--framework-root", default=None, help=_ROOT_HELP)
+    registry = CommandRegistry(parser.add_subparsers(dest="command", required=True))
+    return parser, registry
 
 
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser, registry = build_parser()
     discover_commands(registry)
-    tokens = sys.argv[1:] if argv is None else argv
-    if _wants_top_level_help(tokens, registry.names()):
-        parser.epilog = _context_block(tokens)
+    names = registry.names()
+    if _wants_top_level_help(argv, names):
+        parser.epilog = _context_block(argv, names)
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run one command; the sole place an exception becomes an exit code."""
+    """Run one command. The sole place an exception becomes an `error:` line and an exit code."""
     try:
         args = parse_arguments(argv)
         _refuse_retired_project(args)

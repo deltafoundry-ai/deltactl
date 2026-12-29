@@ -1,819 +1,623 @@
-"""`promote gaps` and `promote check`: handlers, rendering and registration."""
+"""The `promote gaps`, `check`, `build`, `assets`, `refs` and `tests` commands, one test per
+carried case."""
 
 import argparse
+import ast
 from pathlib import Path
 
 import pytest
 
-from delta_console import promotion
-from delta_console.cli import CommandRegistry, build_parser, main, parse_arguments, resolve_framework_root
+from delta_console.assets import AssetFinding, AssetReport, AssetRule
+from delta_console.cli import CommandRegistry, build_parser
+from delta_console.cli import main, parse_arguments
+from delta_console.cli import resolve_framework_root
 from delta_console.commands import promote
-from delta_console.promotion import ConstantGap, GapUnit, PromotionGapReport
+from delta_console.promotion import ConstantGap, GapUnit, PromotionGapReport, SymbolLead
+from delta_console.references import Reference, ReferenceReport
+from delta_console.same_name_tests import SameNameReport, SameNameTest
+from delta_console.steps import RunResult, StepResult
 from tests.gitrepo import git, init_repo
+
+_GROUP_HELP = (
+    "promotion: the gap report and gate, the executor, and the hard-asset, reference and "
+    "same-named test reports ($0)"
+)
+_GAP_HEADERS = ["Constant / Scope", "File:Line", "Kind", "Verdict", "Missing literal(s)"]
+_LEAD_HEADERS = ["Symbol", "File:Line", "Kind"]
+_HOSTILE = "docs/[abc]*.md [bold]x[/bold]"
 
 
 @pytest.fixture(autouse=True)
-def _wide_terminal(monkeypatch):
-    monkeypatch.setenv("COLUMNS", "200")
-    monkeypatch.delenv("NO_COLOR", raising=False)
+def _plain_wide_terminal(monkeypatch):
+    monkeypatch.setenv("COLUMNS", "250")
+    for name in ("FORCE_COLOR", "TTY_COMPATIBLE"):
+        monkeypatch.delenv(name, raising=False)
 
 
-def _write(path: Path, text: str) -> Path:
+def write(root: Path, name: str, text: str) -> Path:
+    path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return path
 
 
-def _parent(tmp_path: Path, source: str, prose: str, allow: str | None = None) -> Path:
-    root = tmp_path / "parent"
-    _write(root / "modules" / "core" / "src" / "mod.py", source)
-    _write(root / ".ai" / "_directives" / "d.md", prose)
-    if allow is not None:
-        _write(root / "promotion-gaps.toml", allow)
+def make_tree(root: Path, source: str, prose: str = "nothing relevant") -> Path:
+    write(root, "modules/core/src/app.py", source)
+    write(root, ".ai/_directives/d.md", prose)
     return root
 
 
-def _fake_report(tree_root: Path, *constants: ConstantGap, **kwargs) -> PromotionGapReport:
-    return PromotionGapReport(tree_root=tree_root, constants=list(constants), **kwargs)
+def rows(output: str) -> list[list[str]]:
+    """The cells of each table line, header rows included."""
+    return [
+        [cell.strip() for cell in line[1:-1].split(line[0])]
+        for line in output.splitlines()
+        if line.startswith(("┃", "│"))
+    ]
 
 
-def _gap(name="_GAP", missing=("missing value",), covered=(), **kwargs) -> ConstantGap:
-    units = [GapUnit(t) for t in missing] + [GapUnit(t, True) for t in covered]
-    return ConstantGap(name, kwargs.pop("source_file", "a/b.py"), 7, "string", units, **kwargs)
+def run(root: Path, *argv: str) -> int:
+    return main(["promote", *argv, "--framework-root", str(root)])
 
 
-# --- Commands --------------------------------------------------------------------------------
+def stub_report(monkeypatch, report: PromotionGapReport) -> list:
+    calls = []
 
-
-def test_commands_1_gaps_returns_0_and_passes_build(monkeypatch, tmp_path, capsys):
-    seen = []
-
-    def fake(root, *, build=None):
-        seen.append((root, build))
-        return _fake_report(tmp_path, _gap())
+    def fake(framework_root, *, build=None):
+        calls.append((framework_root, build))
+        return report
 
     monkeypatch.setattr(promote, "build_report", fake)
-    assert main(["promote", "gaps", "--framework-root", str(tmp_path), "--build", "b1"]) == 0
-    assert seen == [(tmp_path.resolve(), "b1")]
-    assert main(["promote", "gaps", "--framework-root", str(tmp_path)]) == 0
-    assert seen[-1] == (tmp_path.resolve(), None)
-    assert "1 gating finding(s), 0 suppressed." in capsys.readouterr().out
+    return calls
 
 
-def test_commands_1_check_fails_with_row_and_summary_before_verdict(tmp_path, capsys):
-    root = _parent(tmp_path, "_GATING = 'a gating literal'\n", "prose")
-    assert main(["promote", "check", "--framework-root", str(root)]) == 2
-    out = capsys.readouterr().out
-    row = out.index("_GATING")
-    summary = out.index("1 gating finding(s), 0 suppressed.")
-    failed = out.index("check FAILED — 1 unreviewed promotion gap(s).")
-    assert row < summary < failed
-    assert "a gating literal" in out
-    assert "check PASSED" not in out
+def gap(name="_A", *, covered=(False,), suppressed=False) -> ConstantGap:
+    units = [GapUnit(f"unit {i}", hit) for i, hit in enumerate(covered)]
+    return ConstantGap(name, "m.py", 3, "collection", units, suppressed)
 
 
-def test_commands_1_check_passes_when_clean(tmp_path, capsys):
-    root = _parent(tmp_path, "_OK = 'a stated literal'\n", "it holds a stated literal here")
-    assert main(["promote", "check", "--framework-root", str(root)]) == 0
-    out = capsys.readouterr().out
-    assert "check PASSED — no unreviewed promotion gaps." in out
-    assert "check FAILED" not in out
-    assert "0 gating finding(s), 0 suppressed." in out
+# --- Commands ------------------------------------------------------------------------------------
 
 
-def test_commands_1_check_flips_when_literal_is_written(tmp_path, capsys):
-    root = _parent(tmp_path, "_GATING = 'a gating literal'\n", "prose")
-    assert main(["promote", "check", "--framework-root", str(root)]) == 2
-    _write(root / ".ai" / "_directives" / "d.md", "now a gating literal is stated")
-    assert main(["promote", "check", "--framework-root", str(root)]) == 0
+def test_commands_1_handlers_and_exit_codes(tmp_path, monkeypatch, capsys):
+    args = argparse.Namespace(framework_root=str(tmp_path), build="b9", tier2=False)
+    calls = stub_report(monkeypatch, PromotionGapReport(tmp_path, [gap()]))
+
+    assert promote._cmd_promote_gaps(args) == 0
+    assert calls == [(tmp_path.resolve(), "b9")]
+    capsys.readouterr()
+
+    assert promote._cmd_promote_check(args) == 2
+    lines = capsys.readouterr().out.splitlines()
+    row = next(i for i, line in enumerate(lines) if "_A" in line)
+    summary = lines.index("1 gating finding(s), 0 suppressed.")
+    verdict = lines.index(
+        "check FAILED — 1 unreviewed promotion gap(s). Review or suppress in promotion-gaps.toml."
+    )
+    assert row < summary < verdict
+
+    stub_report(monkeypatch, PromotionGapReport(tmp_path))
+    assert promote._cmd_promote_check(args) == 0
+    assert "check PASSED — no unreviewed promotion gaps." in capsys.readouterr().out.splitlines()
+
+    for leaf, handler in (
+        ("gaps", promote._cmd_promote_gaps),
+        ("check", promote._cmd_promote_check),
+    ):
+        assert parse_arguments(["promote", leaf])._handler is handler
 
 
-def test_commands_1_gaps_exits_0_even_with_findings(tmp_path):
-    root = _parent(tmp_path, "_GATING = 'a gating literal'\n", "prose")
-    assert main(["promote", "gaps", "--framework-root", str(root)]) == 0
+def test_commands_1_check_scores_the_named_build(tmp_path, capsys):
+    make_tree(tmp_path, "_ROOT = 'root source'\n", "root source")
+    write(tmp_path, "data/b1/modules/core/src/app.py", "_LOST = 'build only value'\n")
+
+    assert run(tmp_path, "check") == 0
+    assert run(tmp_path, "check", "--build", "b1") == 2
+    assert "_LOST" in capsys.readouterr().out
+
+    assert run(tmp_path, "check", "--build", "no-such-build") == 2
+    assert "no-such-build" in capsys.readouterr().err
 
 
-def test_commands_2_flags_parse_with_defaults():
-    args = parse_arguments(["promote", "gaps", "--framework-root", "/r"])
-    assert args.build is None and args.tier2 is False
-    args = parse_arguments(["promote", "check", "--build", "b1", "--tier2"])
-    assert args.build == "b1" and args.tier2 is True
-    assert args._handler is promote._cmd_promote_check
+@pytest.mark.parametrize("leaf", ["gaps", "check"])
+def test_commands_2_flags(leaf):
+    args = parse_arguments(["promote", leaf])
+    assert (args.build, args.tier2) == (None, False)
+
+    args = parse_arguments(["promote", leaf, "--build", "b1", "--tier2"])
+    assert (args.build, args.tier2) == ("b1", True)
 
 
-def test_commands_2_heading_names_tree_and_differing_prose_root(tmp_path, capsys):
-    root = tmp_path / "parent"
-    _write(root / ".ai" / "_directives" / "d.md", "prose")
-    _write(root / "data" / "b1" / "modules" / "m" / "src" / "x.py", "_BUILD_ONLY = 'build only literal'\n")
-    assert main(["promote", "gaps", "--framework-root", str(root), "--build", "b1"]) == 0
-    out = capsys.readouterr().out
-    tree = (root / "data" / "b1").resolve()
-    assert f"Promotion gaps — scanned {tree}" in out
-    assert f"directives and promotion-gaps.toml from {root.resolve()}" in out
-    assert "_BUILD_ONLY" in out and "build only literal" in out
+@pytest.mark.parametrize("leaf", ["gaps", "check"])
+def test_commands_2_headings_and_tables(tmp_path, capsys, leaf):
+    make_tree(tmp_path, "_ROOT = 'root source'\n", "root source")
+    build = tmp_path.resolve() / "data" / "b1"
+    write(build, "modules/core/src/app.py", "def lost_name(): pass\n")
 
-    plain = _parent(tmp_path / "other", "_X = 'some literal'\n", "prose")
-    main(["promote", "gaps", "--framework-root", str(plain)])
-    assert "directives and promotion-gaps.toml from" not in capsys.readouterr().out
+    run(tmp_path, leaf, "--build", "b1", "--tier2")
+    output = capsys.readouterr().out
+
+    lines = output.splitlines()
+    assert f"Promotion gaps — scanned {build}" in lines
+    assert f"directives and promotion-gaps.toml from {tmp_path.resolve()}" in lines
+    assert any(line.startswith("Tier 2 — symbol leads") and "never a gate" in line for line in lines)
+    assert rows(output) == [
+        _GAP_HEADERS,
+        _LEAD_HEADERS,
+        ["lost_name", "modules/core/src/app.py:1", "function"],
+    ]
+
+    run(tmp_path, leaf)
+    plain = capsys.readouterr().out
+    assert "directives and promotion-gaps.toml from" not in plain
+    assert "Tier 2" not in plain
+    assert rows(plain) == [_GAP_HEADERS]
 
 
-def test_commands_3_suppressed_gap_row_and_covered_allowlist_entry(tmp_path, capsys):
-    source = "_SUPPRESSED = 'suppressed literal'\n_COVERED = 'covered literal'\n"
-    root = _parent(
+def test_commands_3_suppressed_and_covered_rows(tmp_path, capsys):
+    make_tree(
         tmp_path,
-        source,
-        "the covered literal is stated",
-        '[allow]\n_SUPPRESSED = "reviewed"\n_COVERED = "also reviewed"\n',
+        "_HELD = 'unstated value'\n_DONE = 'stated value'\n",
+        "stated value",
     )
-    assert main(["promote", "gaps", "--framework-root", str(root)]) == 0
-    out = capsys.readouterr().out
-    line = next(ln for ln in out.splitlines() if "_SUPPRESSED" in ln)
-    assert "GAP (suppressed)" in line
-    assert "_COVERED" not in out
-    assert "0 gating finding(s), 1 suppressed." in out
-    assert main(["promote", "check", "--framework-root", str(root)]) == 0
+    write(tmp_path, "promotion-gaps.toml", '[allow]\n_HELD = "ok"\n_DONE = "ok"\n')
+
+    assert run(tmp_path, "gaps") == 0
+    output = capsys.readouterr().out
+
+    assert rows(output)[1:] == [
+        ["_HELD", "modules/core/src/app.py:1", "string", "GAP (suppressed)", "unstated value"]
+    ]
+    assert "_DONE" not in output
+    assert "0 gating finding(s), 1 suppressed." in output.splitlines()
 
 
-def test_commands_3_partial_shows_missing_only(tmp_path, capsys):
-    root = _parent(tmp_path, "_P = ['stated one', 'absent two']\n", "stated one is here")
-    main(["promote", "gaps", "--framework-root", str(root)])
-    out = capsys.readouterr().out
-    assert "PARTIAL" in out and "absent two" in out and "stated one" not in out
+def test_commands_3_suppressed_partial(tmp_path, monkeypatch, capsys):
+    partial = gap("_HALF", covered=(True, False), suppressed=True)
+    stub_report(monkeypatch, PromotionGapReport(tmp_path, [partial]))
+
+    assert run(tmp_path, "gaps") == 0
+
+    assert rows(capsys.readouterr().out)[1][3] == "PARTIAL (suppressed)"
 
 
-def test_commands_3_verdict_styles(monkeypatch, tmp_path):
-    for verdict_name, (gap, style) in {
-        "GAP": (_gap(), "red"),
-        "PARTIAL": (_gap(covered=("ok value",)), "yellow"),
-    }.items():
-        cell = promote._verdict_cell(gap)
-        assert cell.plain == verdict_name and cell.style == style
-    suppressed = promote._verdict_cell(_gap(suppressed=True))
-    assert suppressed.plain == "GAP (suppressed)" and suppressed.style == "red"
-    covered = promote._verdict_cell(_gap(missing=(), covered=("ok value",)))
-    assert covered.plain == "COVERED" and covered.style == "green"
-
-
-def test_commands_3_tier2_table_only_under_flag(tmp_path, capsys):
-    root = _parent(tmp_path, "def lead_symbol(): pass\n", "prose")
-    main(["promote", "gaps", "--framework-root", str(root)])
-    assert "Tier 2" not in capsys.readouterr().out
-    main(["promote", "gaps", "--framework-root", str(root), "--tier2"])
-    out = capsys.readouterr().out
-    assert "Tier 2 — symbol leads" in out and "lead_symbol" in out
-    assert main(["promote", "check", "--framework-root", str(root), "--tier2"]) == 0
-    assert "Tier 2 — symbol leads" in capsys.readouterr().out
-
-
-def test_commands_4_register_creates_group_with_help():
+@pytest.mark.parametrize("created_first", [False, True], ids=["no_group", "help_less_group"])
+def test_commands_4_registration(created_first):
     parser, registry = build_parser()
+    assert isinstance(registry, CommandRegistry)
+    if created_first:
+        registry.group("promote")
+
     promote.register(registry)
+
     assert registry.names() == ["promote"]
-    assert {"check", "gaps"} <= set(registry.group("promote").names())
-    assert registry.group("promote").help == promote._PROMOTE_HELP
-    assert promote._PROMOTE_HELP == (
-        "promotion: the gap report and gate, the executor, and the hard-asset, reference and "
-        "same-named test reports ($0)"
+    assert {"gaps", "check"} <= set(registry.group("promote").names())
+    # COLUMNS is wide enough that the group's help stays on its line.
+    assert any(
+        line.split()[:1] == ["promote"] and line.endswith(_GROUP_HELP)
+        for line in parser.format_help().splitlines()
     )
-    text = " ".join(parser.format_help().split())
-    assert f"promote {promote._PROMOTE_HELP}" in text
 
 
-def test_commands_4_register_adopts_help_of_a_helpless_group():
-    parser, registry = build_parser()
-    registry.group("promote").command("other", help="o", handler=lambda a: 0)
-    assert registry.group("promote").help is None
+def test_commands_4_leaves_come_from_group_command(monkeypatch):
+    _, registry = build_parser()
+    group = registry.group("promote")
+    made = []
+    command = group.command
+
+    def spy(name, **kwargs):
+        leaf = command(name, **kwargs)
+        made.append(name)
+        return leaf
+
+    monkeypatch.setattr(group, "command", spy)
+    monkeypatch.setattr(argparse.ArgumentParser, "add_subparsers", None)
+
     promote.register(registry)
-    assert registry.names() == ["promote"]
-    assert {"check", "gaps", "other"} <= set(registry.group("promote").names())
-    assert registry.group("promote").help == promote._PROMOTE_HELP
-    assert f"promote {promote._PROMOTE_HELP}" in " ".join(parser.format_help().split())
+
+    assert {"gaps", "check"} <= set(made)
 
 
-def test_commands_4_discovered_by_the_real_registry():
-    args = parse_arguments(["promote", "gaps"])
-    assert args._handler is promote._cmd_promote_gaps
+# --- The build's prose root ----------------------------------------------------------------------
 
 
-# --- Literal rendering -----------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("command", ["gaps", "check"])
-def test_literal_rendering_1_cells_and_root(tmp_path, capsys, monkeypatch, command):
-    tree = tmp_path / "root [bold]x[/bold] [abc]"
-    gap = _gap(
-        name="[bold]_NAME[/bold]",
-        missing=("docs/[abc]*.md", "[bold]x[/bold]"),
-        source_file="docs/[abc]*.md",
+def test_build_prose_root_1_the_roots_directives_and_allowlist(tmp_path, capsys):
+    make_tree(tmp_path, "_ROOT = 'root source'\n", "a named value")
+    write(tmp_path, "promotion-gaps.toml", '[allow]\n_ALLOWED = "ok"\n')
+    write(
+        tmp_path,
+        "data/b1/modules/core/src/app.py",
+        "_NAMED = 'named value'\n_ALLOWED = 'allowed value'\n_LOST = 'lost value'\n",
     )
-    report = _fake_report(tree, gap, symbols=[], prose_root=tree)
-    report.symbols.append(promotion.SymbolLead("[red]sym[/red]", "p/[abc].py", 3, "function"))
-    handler = {"gaps": promote._cmd_promote_gaps, "check": promote._cmd_promote_check}[command]
-    ns = argparse.Namespace(framework_root=str(tmp_path), build=None, tier2=True)
-    monkeypatch.setattr(promote, "build_report", lambda root, *, build=None: report)
-    handler(ns)
-    out = capsys.readouterr().out
-    assert f"Promotion gaps — scanned {tree}" in out
-    for literal in ("[bold]_NAME[/bold]", "docs/[abc]*.md:7", "docs/[abc]*.md", "[bold]x[/bold]",
-                    "[red]sym[/red]", "p/[abc].py:3"):
-        assert literal in out
+
+    assert run(tmp_path, "gaps", "--build", "b1") == 0
+    output = capsys.readouterr().out
+
+    assert [(row[0], row[3]) for row in rows(output)[1:]] == [
+        ("_ALLOWED", "GAP (suppressed)"),
+        ("_LOST", "GAP"),
+    ]
+    assert f"directives and promotion-gaps.toml from {tmp_path.resolve()}" in output.splitlines()
+    assert "1 gating finding(s), 1 suppressed." in output.splitlines()
 
 
-def test_literal_rendering_7_heading_is_one_whole_line(monkeypatch, capsys, tmp_path):
+# --- Literal rendering ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("leaf", ["gaps", "check"])
+def test_literal_rendering_1_cells_and_root(tmp_path, monkeypatch, capsys, leaf):
+    constant = ConstantGap(_HOSTILE, _HOSTILE, 1, _HOSTILE, [GapUnit(_HOSTILE)])
+    lead = SymbolLead(_HOSTILE, _HOSTILE, 2, _HOSTILE)
+    root = Path("/scanned") / _HOSTILE
+    stub_report(monkeypatch, PromotionGapReport(root, [constant], [lead], prose_root=root / "p"))
+    monkeypatch.setenv("COLUMNS", "300")
+
+    run(tmp_path, leaf, "--tier2")
+    output = capsys.readouterr().out
+
+    assert f"Promotion gaps — scanned {root}" in output.splitlines()
+    assert f"directives and promotion-gaps.toml from {root / 'p'}" in output.splitlines()
+    assert rows(output)[1] == [_HOSTILE, f"{_HOSTILE}:1", _HOSTILE, "GAP", _HOSTILE]
+    assert rows(output)[3] == [_HOSTILE, f"{_HOSTILE}:2", _HOSTILE]
+
+
+def test_literal_rendering_7_the_heading_is_never_wrapped(tmp_path, monkeypatch, capsys):
+    root = Path("/" + "long-segment/" * 38 + "tail-end")
+    assert len(str(root)) >= 500
+    stub_report(monkeypatch, PromotionGapReport(root))
     monkeypatch.setenv("COLUMNS", "40")
-    root = Path("/" + "r" * 499)
-    assert len(str(root)) == 500
-    monkeypatch.setattr(promote, "build_report", lambda r, *, build=None: _fake_report(root))
-    for handler in (promote._cmd_promote_gaps, promote._cmd_promote_check):
-        handler(argparse.Namespace(framework_root=str(tmp_path), build=None, tier2=False))
-        lines = capsys.readouterr().out.splitlines()
-        assert f"Promotion gaps — scanned {root}" in lines
+
+    assert run(tmp_path, "gaps") == 0
+
+    assert f"Promotion gaps — scanned {root}" in capsys.readouterr().out.splitlines()
 
 
-# --- The build's prose root, through the command ---------------------------------------------
+# --- Consumed names ------------------------------------------------------------------------------
 
 
-def test_prose_root_1_build_gaps_names_the_gap_and_prose_root(tmp_path, capsys):
-    root = tmp_path / "parent"
-    _write(root / ".ai" / "_directives" / "d.md", "parent names parent_value")
-    _write(root / "promotion-gaps.toml", '[allow]\n_ALLOWED = "ok"\n')
-    _write(
-        root / "data" / "b1" / "modules" / "m" / "src" / "x.py",
-        "_NAMED = 'parent_value'\n_ALLOWED = 'allowed value'\n_OTHER = 'other value'\n",
-    )
-    assert main(["promote", "gaps", "--framework-root", str(root), "--build", "b1"]) == 0
-    out = capsys.readouterr().out
-    assert "_OTHER" in out and "_NAMED" not in out
-    assert "GAP (suppressed)" in out
-    assert f"from {root.resolve()}" in out
-    assert "1 gating finding(s), 1 suppressed." in out
-
-
-# --- Consumed names --------------------------------------------------------------------------
-
-
-def test_consumed_names_1_core_utilities(tmp_path, monkeypatch):
+def test_consumed_names_8_2_1(tmp_path):
+    assert promote.resolve_framework_root is resolve_framework_root
     assert resolve_framework_root(str(tmp_path)) == tmp_path.resolve()
-    assert callable(main) and callable(parse_arguments) and callable(build_parser)
-    assert CommandRegistry.group and promote.register
-    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(tmp_path))
+    assert callable(main) and callable(parse_arguments)
+
     repo = init_repo(tmp_path / "repo")
-    assert git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "main"
+    assert git(repo, "status", "--porcelain").stdout == ""
+
+    # The command module uses CommandRegistry to annotate `register`, and for nothing else.
+    tree = ast.parse(Path(promote.__file__).read_text(encoding="utf-8"))
+    annotations = {
+        id(node.annotation) for node in ast.walk(tree) if isinstance(node, ast.arg)
+    }
+    uses = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "CommandRegistry"]
+    assert uses
+    assert all(id(use) in annotations for use in uses)
 
 
-# --- promote build ---------------------------------------------------------------------------
-
-from delta_console import promote_build as _pb  # noqa: E402
-from delta_console.steps import FAIL, PASS, PLANNED, SKIP, RunResult, StepResult  # noqa: E402
+# --- promote build -------------------------------------------------------------------------------
 
 
 @pytest.fixture
-def seen_promote(monkeypatch):
-    """Replace the executor: record what the handler hands it and return a passing run."""
-    seen: dict = {}
+def promoted(monkeypatch):
+    """The command's `promote`, faked: records its arguments and reports `outcomes`."""
+    calls, outcomes = [], []
 
-    def fake(source, dest, **kwargs):
-        seen.update(source=source, dest=dest, **kwargs)
-        return RunResult(steps=[StepResult("carve:validate_source", PASS, "ok")], dry_run=kwargs["dry_run"])
+    def fake(**kwargs):
+        calls.append(kwargs)
+        for outcome in outcomes:
+            kwargs["on_step"](outcome)
+        return RunResult(list(outcomes))
 
     monkeypatch.setattr(promote, "promote", fake)
-    return seen
+    return calls, outcomes
 
 
-def test_build_registers_the_leaf_and_its_flags():
-    args = parse_arguments(
-        ["promote", "build", "--from", "b-1", "--to", "out", "--dry-run", "--stop-after", "carve",
-         "--resume-from", "wire", "--framework-root", "/x"]
+def test_build_passes_its_flags_through(tmp_path, promoted):
+    calls, _ = promoted
+
+    assert run(tmp_path, "build", "--from", "b-1", "--to", "~/de-99") == 0
+    assert run(
+        tmp_path, "build", "--from", "b-1", "--to", "d",
+        "--dry-run", "--stop-after", "carve", "--resume-from", "wire",
+    ) == 0  # fmt: skip
+
+    first, second = ({k: v for k, v in call.items() if k != "on_step"} for call in calls)
+    assert first == {
+        "source": tmp_path.resolve() / "data" / "b-1",
+        "dest": "~/de-99",
+        "dry_run": False,
+        "stop_after": None,
+        "resume_from": None,
+        "parent": tmp_path.resolve(),
+    }
+    assert (second["dry_run"], second["stop_after"], second["resume_from"]) == (
+        True, "carve", "wire",
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [("/abs/b", Path("/abs/b")), ("rel/b", Path("rel/b")), ("~/b", Path("~/b").expanduser())],
+)
+def test_build_takes_a_path_as_given(tmp_path, promoted, raw, expected):
+    run(tmp_path, "build", "--from", raw, "--to", "d")
+
+    assert promoted[0][0]["source"] == expected
+
+
+def test_build_renders_each_status_and_hints_the_resume(tmp_path, promoted, capsys):
+    promoted[1].extend(
+        [
+            StepResult("a:pass", "PASS", "fine"),
+            StepResult("a:fail", "FAIL", "boom"),
+            StepResult("a:skip", "SKIP"),
+            StepResult("a:plan", "PLANNED"),
+        ]
     )
+
+    assert run(tmp_path, "build", "--from", "b", "--to", "d") == 2
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1:5] == ["PASS a:pass  fine", "FAIL a:fail  boom", "SKIP a:skip", "PLANNED a:plan"]
+    assert any("--resume-from a:fail" in line for line in lines[5:])
+
+
+def test_literal_rendering_6_detail_and_destination(tmp_path, promoted, monkeypatch, capsys):
+    promoted[1].append(StepResult("a:step", "PASS", _HOSTILE))
+    monkeypatch.setenv("COLUMNS", "40")
+
+    assert run(tmp_path, "build", "--from", "b", "--to", f"/to/{_HOSTILE}") == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert any(line.endswith(f"-> /to/{_HOSTILE}") for line in lines)
+    assert f"PASS a:step  {_HOSTILE}" in lines
+
+
+def test_build_an_unknown_selector_exits_2_through_main(tmp_path, capsys):
+    code = run(tmp_path, "build", "--from", "b", "--to", str(tmp_path / "d"), "--stop-after", "nope")
+
+    captured = capsys.readouterr()
+    assert code == 2
+    assert captured.err.startswith("error: ") and "nope" in captured.err
+    assert "error:" not in captured.out
+
+
+def test_build_dry_run_reports_a_bad_source(tmp_path, capsys):
+    code = run(tmp_path, "build", "--from", "no-such", "--to", str(tmp_path / "d"), "--dry-run")
+
+    output = capsys.readouterr().out
+    assert code == 2
+    assert "FAIL carve:validate_source" in output
+    assert "--resume-from carve:validate_source" in output
+    assert not (tmp_path / "d").exists()
+
+
+def test_build_is_a_leaf_of_the_promote_group():
+    args = parse_arguments(["promote", "build", "--from", "b", "--to", "d"])
+
     assert args._handler is promote._cmd_promote_build
-    assert (args.source, args.dest, args.dry_run) == ("b-1", "out", True)
-    assert (args.stop_after, args.resume_from) == ("carve", "wire")
-    defaults = parse_arguments(["promote", "build", "--from", "b", "--to", "o"])
-    assert (defaults.dry_run, defaults.stop_after, defaults.resume_from) == (False, None, None)
-    assert "build" in promote_help_names()
+    assert (args.dry_run, args.stop_after, args.resume_from) == (False, None, None)
 
 
-def promote_help_names():
-    parser, registry = build_parser()
-    promote.register(registry)
-    return registry.group("promote").names()
+# --- promote assets ------------------------------------------------------------------------------
 
 
-def test_build_a_bare_from_is_a_build_under_data(tmp_path, seen_promote):
-    assert main(["promote", "build", "--from", "b-1", "--to", str(tmp_path / "x"),
-                 "--framework-root", str(tmp_path)]) == 0
-    assert seen_promote["source"] == tmp_path.resolve() / "data" / "b-1"
-    assert seen_promote["parent"] == tmp_path.resolve()
-    assert seen_promote["dry_run"] is False
-    assert seen_promote["stop_after"] is None and seen_promote["resume_from"] is None
-    assert callable(seen_promote["on_step"])
-
-
-def test_build_passes_the_selectors_and_dry_run(tmp_path, seen_promote):
-    main(["promote", "build", "--from", "b", "--to", "o", "--dry-run", "--stop-after", "carve",
-          "--resume-from", "carve:copy_tree", "--framework-root", str(tmp_path)])
-    assert seen_promote["dry_run"] is True
-    assert seen_promote["stop_after"] == "carve"
-    assert seen_promote["resume_from"] == "carve:copy_tree"
-
-
-def test_executor_13c_tilde_from_and_to_are_both_expanded(tmp_path, monkeypatch, seen_promote):
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    main(["promote", "build", "--from", "~/b", "--to", "~/x", "--framework-root", str(tmp_path)])
-    assert seen_promote["source"] == tmp_path / "home" / "b"
-    assert seen_promote["dest"] == tmp_path / "home" / "x"
-
-
-@pytest.mark.parametrize("given", ["rel/b", "../b", "./b"])
-def test_executor_13f_a_value_with_a_separator_is_a_path_as_given(tmp_path, seen_promote, given):
-    (tmp_path / "data" / "rel" / "b").mkdir(parents=True)  # a decoy under data/
-    main(["promote", "build", "--from", given, "--to", "o", "--framework-root", str(tmp_path)])
-    assert seen_promote["source"] == Path(given)
-    assert seen_promote["source"] != tmp_path / "data" / "rel" / "b"
-
-
-def test_build_an_absolute_from_is_a_path(tmp_path, seen_promote):
-    main(["promote", "build", "--from", str(tmp_path / "abs-b"), "--to", "o",
-          "--framework-root", str(tmp_path)])
-    assert seen_promote["source"] == tmp_path / "abs-b"
-
-
-def test_build_a_clean_run_returns_0_and_renders_each_step(tmp_path, capsys, monkeypatch):
-    def fake(source, dest, *, on_step, **kwargs):
-        results = [
-            StepResult("carve:validate_source", PASS, "fine"),
-            StepResult("carve:copy_tree", PLANNED),
-            StepResult("wire:host_poetry_install", SKIP, "after --stop-after carve"),
-        ]
-        for r in results:
-            on_step(r)
-        return RunResult(steps=results, dry_run=True)
-
-    monkeypatch.setattr(promote, "promote", fake)
-    assert main(["promote", "build", "--from", "b", "--to", "out", "--dry-run",
-                 "--framework-root", str(tmp_path)]) == 0
-    out = capsys.readouterr().out
-    assert "PASS" in out and "carve:validate_source" in out and "fine" in out
-    assert "PLANNED" in out and "SKIP" in out and "after --stop-after carve" in out
-    assert "dry run" in out
-    assert "re-enter" not in out
-
-
-def test_build_a_failure_returns_2_with_the_resume_hint(tmp_path, capsys, monkeypatch):
-    def fake(source, dest, *, on_step, **kwargs):
-        results = [
-            StepResult("carve:validate_source", PASS),
-            StepResult("wire:docker_rebuild", FAIL, "boom"),
-            StepResult("wire:verify_host_import", SKIP),
-        ]
-        for r in results:
-            on_step(r)
-        return RunResult(steps=results)
-
-    monkeypatch.setattr(promote, "promote", fake)
-    assert main(["promote", "build", "--from", "b", "--to", "out",
-                 "--framework-root", str(tmp_path)]) == 2
-    out = capsys.readouterr().out
-    assert "FAIL" in out and "boom" in out
-    assert "--resume-from wire:docker_rebuild" in out
-
-
-def test_build_an_unknown_selector_is_a_2_not_a_traceback(tmp_path, capsys):
-    assert main(["promote", "build", "--from", "b", "--to", str(tmp_path / "o"),
-                 "--stop-after", "nope", "--framework-root", str(tmp_path)]) == 2
-    shown = capsys.readouterr()
-    # `main`'s boundary prints it: the handler raises, and never prints `error:` itself
-    assert shown.err.startswith("error: ") and "nope" in shown.err
-    assert "error:" not in shown.out
-
-
-def test_build_end_to_end_a_bad_source_fails_through_the_real_executor(tmp_path, capsys):
-    (tmp_path / "data" / "b").mkdir(parents=True)
-    dest = tmp_path / "out"
-    assert main(["promote", "build", "--from", "b", "--to", str(dest), "--dry-run",
-                 "--framework-root", str(tmp_path)]) == 2
-    out = capsys.readouterr().out
-    assert "carve:validate_source" in out and "FAIL" in out
-    assert "--resume-from carve:validate_source" in out
-    assert not dest.exists()
-
-
-def test_build_end_to_end_a_dry_run_of_a_real_build_returns_0(tmp_path, capsys, monkeypatch):
-    for key in ("AUTHOR", "COMMITTER"):
-        monkeypatch.setenv(f"GIT_{key}_NAME", "T")
-        monkeypatch.setenv(f"GIT_{key}_EMAIL", "t@example.invalid")
-    # The framework root is a clean parent: the carry's gate reads its manifest and its status.
-    init_repo(tmp_path)
-    _write(tmp_path / "hard-assets.toml", _CLEAN)
-    _write(tmp_path / ".gitignore", "data/\n")
-    git(tmp_path, "add", "-A")
-    git(tmp_path, "commit", "-m", "the parent")
-    build = init_repo(tmp_path / "data" / "b-1", commit=False)
-    _write(build / "docker-compose.yml", "name: b-1\n")
-    _write(build / "pyproject.toml", "x = 1\n")
-    _write(build / "modules/core/src/delta/__init__.py", "")
-    _write(build / "modules/orchestrator/src/delta/__init__.py", "")
-    git(build, "add", "-A")
-    git(build, "commit", "-m", "b")
-    dest = tmp_path / "out"
-    assert main(["promote", "build", "--from", "b-1", "--to", str(dest), "--dry-run",
-                 "--framework-root", str(tmp_path)]) == 0
-    out = capsys.readouterr().out
-    assert "PLANNED" in out and "carve:copy_tree" in out
-    assert not dest.exists()
-
-
-# --- Literal rendering -----------------------------------------------------------------------
-
-
-def test_literal_rendering_6_promote_build_detail_and_destination_render_as_given(
-    tmp_path, capsys, monkeypatch
-):
-    detail = "docs/[abc]*.md and [bold]x[/bold]"
-
-    def fake(source, dest, *, on_step, **kwargs):
-        results = [StepResult("carve:validate_source", PASS, detail)]
-        for r in results:
-            on_step(r)
-        return RunResult(steps=results)
-
-    monkeypatch.setattr(promote, "promote", fake)
-    dest = tmp_path / "out [bold]x[/bold] docs [abc]"
-    assert main(["promote", "build", "--from", "b", "--to", str(dest),
-                 "--framework-root", str(tmp_path)]) == 0
-    out = capsys.readouterr().out
-    assert detail in out
-    assert f"{dest}" in out
-
-
-def test_literal_rendering_6_a_failing_detail_and_the_hint_render_as_given(
-    tmp_path, capsys, monkeypatch
-):
-    def fake(source, dest, *, on_step, **kwargs):
-        results = [StepResult("carve:[abc]", FAIL, "[red]x[/red] docs/[abc]*.md")]
-        for r in results:
-            on_step(r)
-        return RunResult(steps=results)
-
-    monkeypatch.setattr(promote, "promote", fake)
-    assert main(["promote", "build", "--from", "b", "--to", "o",
-                 "--framework-root", str(tmp_path)]) == 2
-    out = capsys.readouterr().out
-    assert "[red]x[/red] docs/[abc]*.md" in out
-    assert "--resume-from carve:[abc]" in out
-
-
-def test_build_step_styles_are_green_red_dim_cyan():
-    styles = {r.status: promote._step_line(StepResult("n", r.status)).spans[0].style
-              for r in map(lambda s: StepResult("n", s), (PASS, FAIL, SKIP, PLANNED))}
-    assert styles == {PASS: "green", FAIL: "red", SKIP: "dim", PLANNED: "cyan"}
-
-
-def test_build_the_executor_is_the_one_from_promote_build():
-    assert promote.promote is _pb.promote
-
-
-# --- promote assets --------------------------------------------------------------------------
-
-
-def _assets_parent(tmp_path: Path, manifest: str, files=("a.txt",)) -> Path:
-    root = init_repo(tmp_path / "assets-parent")
-    _write(root / "hard-assets.toml", manifest)
+def assets_repo(root: Path, manifest: str, *files: str) -> Path:
+    init_repo(root, commit=False)
+    write(root, "hard-assets.toml", manifest)
     for name in files:
-        _write(root / name, "x\n")
+        write(root, name, "x\n")
     git(root, "add", "-A")
-    git(root, "commit", "-m", "files")
     return root
 
 
-_CLEAN = '[[rule]]\npaths = ["**"]\npromote = "carry"\npublish = "plan"\nreason = "everything"\n'
+def asset_rule(paths: str, promote_as: str = "carry", extra: str = "") -> str:
+    return f'[[rule]]\npaths = {paths}\npromote = "{promote_as}"\nreason = "why"\n{extra}'
 
 
-def test_command_7_assets_passes_when_clean(tmp_path, capsys):
-    root = _assets_parent(tmp_path, _CLEAN)
-    assert main(["promote", "assets", "--framework-root", str(root)]) == 0
-    out = capsys.readouterr().out
-    assert "assets PASSED" in out
-    assert "3 tracked path(s), 1 rule(s), 0 finding(s)." in out
-    assert "Finding" not in out  # the findings table renders only on findings
-    assert '"plan"' in out
+def test_assets_7_a_clean_run(tmp_path, capsys):
+    assets_repo(tmp_path, asset_rule('["**"]'), "a.txt", "b.txt")
+
+    assert run(tmp_path, "assets") == 0
+    output = capsys.readouterr().out
+
+    assert output.splitlines()[-2:] == [
+        "3 tracked path(s), 1 rule(s), 0 finding(s).",
+        "assets PASSED",
+    ]
+    assert rows(output) == [
+        ["#", "Paths", "Promote", "Source", "Publish", "Matched", "Reason"],
+        ["1", "**", "carry", "build", "—", "3", "why"],
+    ]
 
 
-def test_command_7_assets_fails_naming_the_path(tmp_path, capsys):
-    root = _assets_parent(
-        tmp_path, '[[rule]]\npaths = ["README.md"]\npromote = "carry"\nreason = "r"\n'
-    )
-    assert main(["promote", "assets", "--framework-root", str(root)]) == 2
-    out = capsys.readouterr().out
-    assert "assets FAILED" in out
-    assert "a.txt" in out and "unclassified" in out and "no rule matched" in out
-    assert "2 tracked path(s), 1 rule(s), 3 finding(s)." not in out
-    assert "tracked path(s), 1 rule(s), 2 finding(s)." in out  # a.txt, and the manifest itself
-
-
-def test_command_7_assets_publish_cells(tmp_path, capsys):
+def test_assets_7_publish_and_matched_cells(tmp_path, capsys):
     manifest = (
-        '[[rule]]\npaths = ["a.txt"]\npromote = "carry"\npublish = true\nreason = "r1"\n'
-        '[[rule]]\npaths = ["README.md"]\npromote = "carry"\npublish = false\nreason = "r2"\n'
-        '[[rule]]\npaths = ["hard-assets.toml"]\npromote = "carry"\nreason = "r3"\n'
+        asset_rule('["docs/*"]', extra="publish = true\n")
+        + asset_rule('["x/*", "y/*"]', "drop", "publish = false\n")
+        + asset_rule('["hard-assets.toml"]')
+        + asset_rule('["z"]', "exclude", 'publish = "plan"\n')
     )
-    root = _assets_parent(tmp_path, manifest)
-    assert main(["promote", "assets", "--framework-root", str(root)]) == 0
-    out = capsys.readouterr().out
-    assert "yes" in out and "no" in out and "—" in out
+    assets_repo(tmp_path, manifest, "docs/a.md", "docs/b.md")
+
+    assert run(tmp_path, "assets") == 0
+
+    table = rows(capsys.readouterr().out)[1:]
+    # A second pattern takes a line of its own, with every other cell blank.
+    assert [row[1] for row in table] == ["docs/*", "x/*", "y/*", "hard-assets.toml", "z"]
+    assert [(row[0], row[4], row[5]) for row in table if row[0]] == [
+        ("1", "yes", "2"),
+        ("2", "no", "0"),
+        ("3", "—", "1"),
+        ("4", "plan", "0"),
+    ]
 
 
-def test_command_7_assets_malformed_manifest_is_an_error(tmp_path, capsys):
-    root = _assets_parent(tmp_path, '[[rule]]\npaths = ["a"]\npromote = "keep"\nreason = "r"\n')
-    assert main(["promote", "assets", "--framework-root", str(root)]) != 0
+def test_assets_7_findings_fail_the_run(tmp_path, capsys):
+    assets_repo(tmp_path, asset_rule('["hard-assets.toml"]'), "stray.cfg")
+
+    assert run(tmp_path, "assets") == 2
+    output = capsys.readouterr().out
+
+    table = rows(output)
+    header = table.index(["Finding", "Subject", "Detail"])
+    assert [row[:2] for row in table[header + 1 :]] == [["unclassified", "stray.cfg"]]
+    assert output.splitlines()[-2:] == [
+        "2 tracked path(s), 1 rule(s), 1 finding(s).",
+        "assets FAILED",
+    ]
+
+
+@pytest.mark.parametrize(
+    "manifest", ["rule = 3\n", "not toml =\n", None], ids=["shape", "toml", "missing"]
+)
+def test_assets_7_a_bad_manifest_is_an_error(tmp_path, capsys, manifest):
+    init_repo(tmp_path)
+    if manifest is not None:
+        write(tmp_path, "hard-assets.toml", manifest)
+
+    assert run(tmp_path, "assets") != 0
     captured = capsys.readouterr()
+
     assert captured.err.startswith("error: ")
-    assert "rule 1" in captured.err
-    assert "assets PASSED" not in captured.out and "assets FAILED" not in captured.out
+    assert "assets PASSED" not in captured.out
 
 
-def test_command_7_assets_missing_manifest_is_an_error(tmp_path, capsys):
-    root = init_repo(tmp_path / "bare")
-    assert main(["promote", "assets", "--framework-root", str(root)]) != 0
-    assert capsys.readouterr().err.startswith("error: ")
+def test_assets_is_a_leaf_of_the_promote_group(tmp_path):
+    args = parse_arguments(["promote", "assets", "--framework-root", str(tmp_path)])
+
+    assert args._handler is promote._cmd_promote_assets
+    assert args.framework_root == str(tmp_path)
 
 
-def test_literal_rendering_2_promote_assets(tmp_path, capsys):
-    manifest = (
-        '[[rule]]\npaths = ["docs/[abc]*.md"]\npromote = "carry"\n'
-        'reason = "keep [bold]x[/bold] here"\n'
-    )
-    root = _assets_parent(tmp_path, manifest, files=("[bold]x[/bold].txt",))
-    assert main(["promote", "assets", "--framework-root", str(root)]) == 2
-    out = capsys.readouterr().out
-    assert "docs/[abc]*.md" in out
-    assert "keep [bold]x[/bold] here" in out
-    # a finding's subject (the path) and its detail
-    assert "[bold]x[/bold].txt" in out
-    assert "no rule matched" in out
-
-
-def test_literal_rendering_2_finding_detail_is_literal(tmp_path, monkeypatch, capsys):
-    from delta_console.assets import AssetFinding, AssetReport
-
+def test_literal_rendering_2_rules_and_findings(tmp_path, monkeypatch, capsys):
     report = AssetReport(
-        tree_root=tmp_path,
-        findings=[AssetFinding("stale", "[bold]x[/bold]", "see docs/[abc]*.md [red]now[/red]")],
+        tmp_path,
+        rules=[AssetRule(1, [_HOSTILE], "carry", _HOSTILE)],
+        matches={1: []},
+        findings=[AssetFinding("stale", _HOSTILE, _HOSTILE)],
     )
     monkeypatch.setattr(promote, "check_assets", lambda root: report)
-    assert main(["promote", "assets", "--framework-root", str(tmp_path)]) == 2
-    out = capsys.readouterr().out
-    assert "[bold]x[/bold]" in out
-    assert "see docs/[abc]*.md [red]now[/red]" in out
+    monkeypatch.setenv("COLUMNS", "300")
+
+    assert run(tmp_path, "assets") == 2
+    table = rows(capsys.readouterr().out)
+
+    assert (table[1][1], table[1][6]) == (_HOSTILE, _HOSTILE)
+    assert table[3] == ["stale", _HOSTILE, _HOSTILE]
 
 
-def test_command_assets_is_registered_under_promote():
-    parser, registry = build_parser()
-    promote.register(registry)
-    assert "assets" in registry.group("promote").names()
-    args = parser.parse_args(["promote", "assets", "--framework-root", "/x"])
-    assert args._handler is promote._cmd_promote_assets
+def test_literal_rendering_2_a_tracked_path_and_a_manifest_value(tmp_path, capsys):
+    manifest = (
+        f"[[rule]]\npaths = ['hard-assets.toml', '{_HOSTILE}x']\n"
+        f"promote = 'carry'\nreason = '{_HOSTILE}'\n"
+    )
+    assets_repo(tmp_path, manifest, _HOSTILE)
+
+    assert run(tmp_path, "assets") == 2
+    table = rows(capsys.readouterr().out)
+
+    assert (table[1][1], table[2][1], table[1][6]) == ("hard-assets.toml", f"{_HOSTILE}x", _HOSTILE)
+    assert table[4][:2] == ["unclassified", _HOSTILE]
 
 
-# --- promote refs ----------------------------------------------------------------------------
+# --- promote refs --------------------------------------------------------------------------------
 
 
-def _refs_report(tmp_path, refs, summary=None):
-    from delta_console.references import ReferenceReport
+def test_refs_is_a_leaf_of_the_promote_group(tmp_path):
+    args = parse_arguments(["promote", "refs", "--framework-root", str(tmp_path)])
 
-    class Fixed(ReferenceReport):
-        def summary(self) -> str:
-            return summary if summary is not None else super().summary()
-
-    return Fixed(tree_root=tmp_path, references=list(refs))
+    assert args._handler is promote._cmd_promote_refs
+    assert args.framework_root == str(tmp_path)
 
 
-def _run_refs(monkeypatch, tmp_path, capsys, report):
-    monkeypatch.setattr(promote, "find_dangling", lambda root: report)
-    assert main(["promote", "refs", "--framework-root", str(tmp_path)]) == 0
-    return capsys.readouterr().out
-
-
-def test_refs_command_is_registered_on_the_promote_group():
-    parser, registry = build_parser()
-    promote.register(registry)
-    assert "refs" in registry.group("promote").names()
-    args = parser.parse_args(["promote", "refs", "--framework-root", "/x"])
-    assert args.framework_root == "/x"
-
-
-def test_refs_dangling_table_groups_by_target_sorted_by_count_then_key(monkeypatch, tmp_path, capsys):
-    from delta_console.references import Reference
-
-    refs = [
-        Reference("a.md", 1, "path", "docs/zz-once.md"),
-        Reference("a.md", 2, "path", "docs/aa-twice.md"),
-        Reference("b.md", 3, "path", "docs/aa-twice.md"),
-        Reference("c.md", 4, "name", "BB-ONCE.md"),
-    ]
-    out = _run_refs(monkeypatch, tmp_path, capsys, _refs_report(tmp_path, refs))
-    for header in ("Kind", "Target", "Citations", "Cited from"):
-        assert header in out
-    order = [out.index(t) for t in ("docs/aa-twice.md", "BB-ONCE.md", "docs/zz-once.md")]
-    assert order == sorted(order)
-    assert "a.md:2, b.md:3" in out
-    assert "File with memory" not in out
-
-
-def test_refs_cited_from_lists_three_then_plus_n_more(monkeypatch, tmp_path, capsys):
-    from delta_console.references import Reference
-
-    refs = [Reference(f"f{i}.md", i, "path", "docs/gone.md") for i in range(1, 6)]
-    out = _run_refs(monkeypatch, tmp_path, capsys, _refs_report(tmp_path, refs))
-    assert "f1.md:1, f2.md:2, f3.md:3, +2 more" in out
-    assert "f4.md" not in out
-
-
-def test_refs_memory_table_is_sorted_by_count_then_file(monkeypatch, tmp_path, capsys):
-    from delta_console.references import Reference
-
-    refs = [
-        Reference("z.md", 1, "memory", "m"),
-        Reference("z.md", 2, "memory", "m"),
-        Reference("b.md", 1, "memory", "m"),
-        Reference("a.md", 1, "memory", "m"),
-    ]
-    out = _run_refs(monkeypatch, tmp_path, capsys, _refs_report(tmp_path, refs))
-    assert "Kind" not in out
-    order = [out.index(f) for f in ("z.md", "a.md", "b.md")]
-    assert order == sorted(order)
-
-
-def test_refs_literal_rendering_of_data_values_and_the_header_and_summary(monkeypatch, tmp_path, capsys):
-    from delta_console.references import Reference
-
-    refs = [
-        Reference("src/[bold]cite[/bold].md", 4, "path", "docs/[abc]*.md"),
-        Reference("mem/only-memory.md", 1, "memory", "m"),
-    ]
-    report = _refs_report(tmp_path, refs, summary="[bold]summary[/bold] line")
-    out = _run_refs(monkeypatch, tmp_path, capsys, report)
-    assert "docs/[abc]*.md" in out
-    assert "src/[bold]cite[/bold].md:4" in out
-    assert "File with memory [[links]]" in out
-    assert "[bold]summary[/bold] line" in out
-    assert "\x1b[" not in out
-
-
-def test_refs_returns_0_over_a_tree_with_findings(tmp_path, capsys):
-    root = init_repo(tmp_path / "t", commit=False)
-    _write(root / "a.md", "see docs/gone.md and [[mem]]\n")
-    git(root, "add", "-A")
-    git(root, "commit", "-m", "x")
-    assert main(["promote", "refs", "--framework-root", str(root)]) == 0
-    out = capsys.readouterr().out
-    assert "docs/gone.md" in out and "a.md:1" in out
-    assert "1 dangling citation(s) to 1 target(s) in 1 file(s); 1 memory link(s) in 1 file(s)" in out
-
-
-# --- promote tests ---------------------------------------------------------------------------
-
-_TEST_REL = "modules/core/tests/test_a.py"
-
-
-def _tests_trees(tmp_path, parent_src, build_src, rel=_TEST_REL, build="b1"):
-    root = tmp_path / "parent"
-    _write(root / rel, parent_src)
-    _write(root / "data" / build / rel, build_src)
-    return root
-
-
-def _snapshot(root: Path) -> dict[str, bytes]:
-    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
-
-
-def test_tests_command_is_registered_with_build_required():
-    parser, registry = build_parser()
-    promote.register(registry)
-    assert "tests" in registry.group("promote").names()
-    args = parser.parse_args(["promote", "tests", "--build", "b1", "--framework-root", "/x"])
-    assert (args.build, args.framework_root) == ("b1", "/x")
-    with pytest.raises(SystemExit):
-        parser.parse_args(["promote", "tests", "--framework-root", "/x"])
-
-
-def test_tests_exits_0_with_rows_and_summary_and_writes_nothing(tmp_path, capsys):
-    root = _tests_trees(
+def test_literal_rendering_4_cells_header_and_summary(tmp_path, monkeypatch, capsys):
+    target = f"target/{_HOSTILE}"
+    citing = f"citing/{_HOSTILE}"
+    memory = "mem/[bold]only[/bold].md"
+    report = ReferenceReport(
         tmp_path,
-        "def test_one():\n    assert f() == 1\n\n\n@d\ndef test_two():\n    assert g()\n",
-        "def test_one():\n    assert True\n\n\ndef test_two():\n    assert g()\n",
+        [Reference(citing, 7, "path", target), Reference(memory, 1, "memory", "note")],
     )
-    before = _snapshot(root)
-    assert main(["promote", "tests", "--build", "b1", "--framework-root", str(root)]) == 0
-    out = capsys.readouterr().out
-    assert _snapshot(root) == before
-    lines = out.splitlines()
-    resolved = root.resolve()
-    assert lines[0] == f"Same-named tests — {resolved} against {resolved / 'data' / 'b1'}"
-    for header in ("File", "Test", "Parent line", "Build line"):
-        assert header in out
-    row_one = next(line for line in lines if "test_one" in line)
-    assert _TEST_REL in row_one
-    cells_one = [c.strip() for c in row_one.split("│")]
-    assert cells_one[3:5] == ["1", "1"]
-    row_two = next(line for line in lines if "test_two" in line)
-    cells_two = [c.strip() for c in row_two.split("│")]
-    assert cells_two[3:5] == ["6", "5"]
-    assert lines[-1] == (
-        "2 same-named test(s) with a different body, of 2 compared in 1 shared test file(s)"
-    )
-    assert "not parsed" not in out
+    report.summary = lambda: "[bold]summary[/bold] line"
+    monkeypatch.setattr(promote, "find_dangling", lambda root: report)
+    monkeypatch.setenv("COLUMNS", "300")
+
+    assert run(tmp_path, "refs") == 0
+    output = capsys.readouterr().out
+
+    table = rows(output)
+    assert (table[1][1], table[1][3]) == (target, f"{citing}:7")
+    assert table[2:] == [["File with memory [[links]]", "Count"], [memory, "1"]]
+    assert "[bold]summary[/bold] line" in output.splitlines()
 
 
-def test_tests_no_differing_and_one_unparsed_file_prints_no_table(tmp_path, capsys):
-    root = _tests_trees(tmp_path, "def test_a(:\n", "def test_a():\n    pass\n")
-    assert main(["promote", "tests", "--build", "b1", "--framework-root", str(root)]) == 0
-    out = capsys.readouterr().out
-    lines = out.splitlines()
-    assert "Parent line" not in out and "┃" not in out and "│" not in out
-    assert lines[1] == f"not parsed: {_TEST_REL}"
-    assert lines[-1] == (
-        "0 same-named test(s) with a different body, of 0 compared in 1 shared test file(s); "
-        "1 file(s) not parsed"
-    )
-    assert len(lines) == 3
+# --- promote tests -------------------------------------------------------------------------------
 
 
-def test_tests_missing_build_maps_to_exit_2_with_nothing_on_stdout(tmp_path, capsys):
-    root = tmp_path / "parent"
-    root.mkdir()
-    assert main(["promote", "tests", "--build", "nope", "--framework-root", str(root)]) == 2
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "error:" in captured.err
-
-
-def test_tests_a_build_given_as_a_path_under_data_resolves_to_its_name(tmp_path, capsys):
-    root = _tests_trees(tmp_path, "def test_a():\n    return 1\n", "def test_a():\n    return 2\n")
-    given = str(root / "data" / "b1")
-    assert main(["promote", "tests", "--build", given, "--framework-root", str(root)]) == 0
-    assert "1 same-named test(s) with a different body" in capsys.readouterr().out
-
-
-def test_literal_rendering_5_promote_tests_values_render_as_given(tmp_path, capsys, monkeypatch):
-    from delta_console.same_name_tests import SameNameReport, SameNameTest
-
-    parent = tmp_path / "[bold]p[/bold]-docs" / "[abc]*"
-    build = parent / "data" / "b1"
-    report = SameNameReport(
-        parent_root=parent,
-        build_root=build,
-        differing=[
-            SameNameTest(
-                "modules/[bold]x[/bold]/tests/test_[abc]*.py", "Test[bold]K[/bold]::test_[abc]", 3, 4
-            )
-        ],
-        compared=1,
-        shared_files=2,
-        unparsed=["docs/[abc]*.md", "[bold]x[/bold]/test_y.py"],
-    )
-    monkeypatch.setattr(promote, "find_same_name_tests", lambda p, b: report)
-    parent.mkdir(parents=True)
-    assert main(["promote", "tests", "--build", "b1", "--framework-root", str(parent)]) == 0
-    out = capsys.readouterr().out
-    assert f"Same-named tests — {parent.resolve()} against {parent.resolve() / 'data' / 'b1'}" in out
-    assert "modules/[bold]x[/bold]/tests/test_[abc]*.py" in out
-    assert "Test[bold]K[/bold]::test_[abc]" in out
-    assert "not parsed: docs/[abc]*.md" in out
-    assert "not parsed: [bold]x[/bold]/test_y.py" in out
-    assert "\x1b[" not in out
-
-
-# --- the subcommand-flag case over all six promote subcommands -------------------------------
-
-_SIX = (
-    ("gaps", []),
-    ("check", []),
-    ("build", ["--from", "b", "--to", "d"]),
-    ("assets", []),
-    ("refs", []),
-    ("tests", ["--build", "b1"]),
-)
-
-
-@pytest.mark.parametrize(("name", "extra"), _SIX)
-def test_subcommand_flag_1_top_level_framework_root_survives(name, extra):
-    args = parse_arguments(["--framework-root", "/top", "promote", name, *extra])
-    assert args.framework_root == "/top"
-
-
-@pytest.mark.parametrize(("name", "extra"), _SIX)
-def test_subcommand_flag_1_one_after_the_subcommand_wins(name, extra):
+def test_tests_is_a_leaf_of_the_promote_group(tmp_path):
     args = parse_arguments(
-        ["--framework-root", "/top", "promote", name, *extra, "--framework-root", "/leaf"]
+        ["promote", "tests", "--build", "b1", "--framework-root", str(tmp_path)]
     )
-    assert args.framework_root == "/leaf"
+
+    assert args._handler is promote._cmd_promote_tests
+    assert (args.build, args.framework_root) == ("b1", str(tmp_path))
 
 
-@pytest.mark.parametrize(("name", "extra"), _SIX)
-def test_subcommand_flag_1_neither_position_leaves_none(name, extra):
-    for argv in (
-        ["--framework-root", "/top", "promote", name, *extra],
-        ["promote", name, *extra, "--framework-root", "/leaf"],
-    ):
-        assert parse_arguments(argv).framework_root is not None
+def test_literal_rendering_5_cells_roots_and_notice(tmp_path, monkeypatch, capsys):
+    parent = Path("/parent") / _HOSTILE
+    build = Path("/build") / _HOSTILE
+    path = f"file/{_HOSTILE}"
+    name = f"name/{_HOSTILE}"
+    report = SameNameReport(
+        parent, build, [SameNameTest(path, name, 3, 4)], 1, 2, [f"unread/{_HOSTILE}"]
+    )
+    calls = []
+
+    def fake(parent_root, build_root):
+        calls.append((parent_root, build_root))
+        return report
+
+    monkeypatch.setattr(promote, "find_same_name_tests", fake)
+    monkeypatch.setenv("COLUMNS", "300")
+
+    assert run(tmp_path, "tests", "--build", "b1") == 0
+    output = capsys.readouterr().out
+
+    assert calls == [(tmp_path.resolve(), tmp_path.resolve() / "data" / "b1")]
+    assert f"Same-named tests — {parent} against {build}" in output.splitlines()
+    assert rows(output)[1] == [path, name, "3", "4"]
+    assert f"not parsed: unread/{_HOSTILE}" in output.splitlines()
+
+
+# --- The subcommand flag -------------------------------------------------------------------------
+
+_LEAVES = {
+    "gaps": [],
+    "check": [],
+    "build": ["--from", "b1", "--to", "new"],
+    "assets": [],
+    "refs": [],
+    "tests": ["--build", "b1"],
+}
+
+
+@pytest.mark.parametrize(
+    "before, after, expected",
+    [
+        ("/top-root", None, "/top-root"),
+        ("/top-root", "/leaf-root", "/leaf-root"),
+        (None, "/leaf-root", "/leaf-root"),
+        (None, None, None),
+    ],
+    ids=["before", "both", "after", "neither"],
+)
+@pytest.mark.parametrize("leaf", _LEAVES)
+def test_subcommand_flag_1_on_every_promote_leaf(leaf, before, after, expected):
+    argv = [] if before is None else ["--framework-root", before]
+    argv += ["promote", leaf, *_LEAVES[leaf]]
+    if after is not None:
+        argv += ["--framework-root", after]
+
+    args = parse_arguments(argv)
+
+    assert args.framework_root == expected

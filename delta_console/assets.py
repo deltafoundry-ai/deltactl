@@ -1,8 +1,7 @@
-"""The hard-asset manifest: `hard-assets.toml` loader, path matcher and default-deny classifier.
+"""The hard-asset manifest: what `hard-assets.toml` says of each tracked file, default-deny.
 
-Pure standard library, and `rich`-free: rendering belongs to `commands/promote.py`.
-
-First match wins, so rule ORDER is policy and a later rule never overrides an earlier one.
+Rules are read in file order and the first match wins. `plan_carry` says what a promotion's
+carry does with each path of the parent and of the tree it is carried into.
 """
 
 import fnmatch
@@ -20,15 +19,12 @@ _RULE_KEYS = frozenset({"paths", "promote", "source", "publish", "docs", "reason
 PUBLISH_PLAN = "plan"
 _REPRODUCED_PREFIXES = ("modules/",)
 _GIT_TIMEOUT = 60
-
-_TOP_LEVEL_KEYS = frozenset({"rule", "satellite"})
-_STALE_UNMATCHED = "no tracked path matches the rule"
-_STALE_SHADOWED = "every tracked path the rule matches is first matched by an earlier rule"
+_TOP_LEVEL_KEYS = ("rule", "satellite")
 
 
 @dataclass
 class AssetRule:
-    index: int  # 1-based, the rule's place in the manifest
+    index: int  # 1-based, in file order
     paths: list[str]
     promote: str
     reason: str
@@ -40,7 +36,7 @@ class AssetRule:
 @dataclass
 class AssetFinding:
     kind: str  # "unclassified", "stale" or "reproduced"
-    subject: str
+    subject: str  # a path, or `rule <n>` for a stale rule
     detail: str
 
 
@@ -48,7 +44,7 @@ class AssetFinding:
 class AssetReport:
     tree_root: Path
     rules: list = field(default_factory=list)
-    matches: dict = field(default_factory=dict)  # rule.index -> the paths it was first match for
+    matches: dict = field(default_factory=dict)  # rule index -> the paths it is first match for
     findings: list = field(default_factory=list)
     tracked: int = 0
 
@@ -57,145 +53,24 @@ class AssetReport:
         return len(self.findings) > 0
 
 
-# ---------------------------------------------------------------------------------------------
-# The path matcher
-# ---------------------------------------------------------------------------------------------
-
-
-def _match_segments(pattern: list[str], path: list[str]) -> bool:
-    if not pattern:
-        return not path
-    head, rest = pattern[0], pattern[1:]
-    if head == "**":
-        # A whole `**` segment spans zero or more path segments.
-        return any(_match_segments(rest, path[skip:]) for skip in range(len(path) + 1))
-    if not path:
-        return False
-    # Any other segment, `b**` included, is a plain glob that never crosses `/`.
-    return fnmatch.fnmatchcase(path[0], head) and _match_segments(rest, path[1:])
+# --- Matching ------------------------------------------------------------------------------------
 
 
 def match_path(pattern: str, path: str) -> bool:
-    return _match_segments(pattern.split("/"), path.split("/"))
-
-
-# ---------------------------------------------------------------------------------------------
-# The manifest
-# ---------------------------------------------------------------------------------------------
-
-
-def parse_rules(raw_rules: list[dict]) -> list[AssetRule]:
-    rules: list[AssetRule] = []
-    for index, raw in enumerate(raw_rules, start=1):
-        label = f"rule {index}"
-        if not isinstance(raw, dict):
-            raise ValueError(f"{label}: a rule must be a table")
-        unknown = sorted(str(k) for k in raw if k not in _RULE_KEYS)
-        if unknown:
-            raise ValueError(f"{label}: unknown key(s) {', '.join(unknown)}")
-
-        paths = raw.get("paths")
-        if not isinstance(paths, list) or not paths:
-            raise ValueError(f"{label}: `paths` must be a non-empty list of patterns")
-        for pattern in paths:
-            if not isinstance(pattern, str) or not pattern.strip():
-                raise ValueError(f"{label}: every pattern in `paths` must be a non-blank string")
-
-        promote = raw.get("promote")
-        if promote not in _PROMOTE_ACTIONS:
-            raise ValueError(
-                f"{label}: `promote` is required and must be one of {', '.join(_PROMOTE_ACTIONS)}"
-            )
-
-        source = raw.get("source", "build")
-        if source not in _SOURCES:
-            raise ValueError(f"{label}: `source` must be one of {', '.join(_SOURCES)}")
-
-        publish = raw.get("publish")
-        if "publish" in raw and not (isinstance(publish, bool) or publish == PUBLISH_PLAN):
-            raise ValueError(f'{label}: `publish` must be true, false or "plan"')
-
-        docs = raw.get("docs", False)
-        if not isinstance(docs, bool):
-            raise ValueError(f"{label}: `docs` must be true or false")
-        if docs and (source != "parent" or publish is not True):
-            raise ValueError(f'{label}: `docs = true` needs source = "parent" and publish = true')
-
-        reason = raw.get("reason")
-        if not isinstance(reason, str) or not reason.strip():
-            raise ValueError(f"{label}: `reason` is required and must not be blank")
-
-        rules.append(
-            AssetRule(
-                index=index,
-                paths=list(paths),
-                promote=promote,
-                reason=reason.strip(),
-                source=source,
-                publish=publish,
-                docs=docs,
-            )
-        )
-    return rules
-
-
-def _read_manifest(tree_root: Path | str) -> tuple[dict, list[AssetRule]]:
-    manifest = Path(tree_root) / MANIFEST_FILENAME
-    if not manifest.is_file():
-        raise FileNotFoundError(f"no {MANIFEST_FILENAME} under {tree_root}")
-    try:
-        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
-    except tomllib.TOMLDecodeError as exc:
-        raise ValueError(f"{manifest} is not valid TOML: {exc}") from exc
-    unknown = sorted(k for k in data if k not in _TOP_LEVEL_KEYS)
-    if unknown:
-        raise ValueError(f"{manifest}: unknown top-level key(s) {', '.join(unknown)}")
-    raw_rules = data.get("rule", [])
-    if not isinstance(raw_rules, list) or not all(isinstance(r, dict) for r in raw_rules):
-        raise ValueError(f"{manifest}: `rule` must be a list of tables")
-    return data, parse_rules(raw_rules)
-
-
-def load_manifest(tree_root: Path | str) -> list[AssetRule]:
-    return _read_manifest(tree_root)[1]
-
-
-def has_satellite_table(tree_root: Path | str) -> bool:
-    data, _ = _read_manifest(tree_root)
-    return isinstance(data.get("satellite"), dict)
-
-
-# ---------------------------------------------------------------------------------------------
-# The repository
-# ---------------------------------------------------------------------------------------------
-
-
-def tracked_paths(tree_root: Path | str) -> list[str]:
-    root = Path(tree_root)
-    if not (root / ".git").exists():
-        raise FileNotFoundError(f"{root} is not a git repository root (no .git)")
-    try:
-        done = subprocess.run(
-            ["git", "ls-files", "-z"],
-            cwd=root,
-            capture_output=True,
-            timeout=_GIT_TIMEOUT,
-            stdin=subprocess.DEVNULL,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"git ls-files timed out after {_GIT_TIMEOUT}s in {root}") from exc
-    except OSError as exc:
-        raise RuntimeError(f"git ls-files could not be launched in {root}: {exc}") from exc
-    if done.returncode != 0:
-        detail = done.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"git ls-files failed in {root} (exit {done.returncode}): {detail}")
-    listing = done.stdout.decode("utf-8", errors="replace")
-    return sorted(p for p in listing.split("\0") if p)
-
-
-# ---------------------------------------------------------------------------------------------
-# Classification
-# ---------------------------------------------------------------------------------------------
+    """Whether `pattern` matches `path`, segment by segment: only a whole `**` spans segments."""
+    segments = path.split("/")
+    # reached[i]: the pattern read so far can consume exactly the first i segments.
+    reached = [True] + [False] * len(segments)
+    for part in pattern.split("/"):
+        if part == "**":
+            first = reached.index(True) if True in reached else len(reached)
+            reached = [i >= first for i in range(len(reached))]
+        else:
+            reached = [False] + [
+                reached[i] and fnmatch.fnmatchcase(segment, part)
+                for i, segment in enumerate(segments)
+            ]
+    return reached[-1]
 
 
 def _rule_matches(rule: AssetRule, path: str) -> bool:
@@ -203,68 +78,166 @@ def _rule_matches(rule: AssetRule, path: str) -> bool:
 
 
 def classify(paths: list[str], rules: list[AssetRule]) -> dict[str, AssetRule | None]:
-    ordered = sorted(rules, key=lambda r: r.index)
-    result: dict[str, AssetRule | None] = {}
-    for path in paths:
-        result[path] = next((r for r in ordered if _rule_matches(r, path)), None)
-    return result
+    """Each path's first matching rule, or None."""
+    return {path: next((r for r in rules if _rule_matches(r, path)), None) for path in paths}
 
 
-def _reproduced_detail(rule: AssetRule, satellite: bool) -> str | None:
-    if rule.promote == "exclude":
-        return f"rule {rule.index} excludes a path inside the reproduced half"
-    if rule.source == "parent":
-        if satellite and rule.promote == "carry":
-            return None
-        return f"rule {rule.index} makes the parent win inside the reproduced half"
-    return None
+# --- The manifest --------------------------------------------------------------------------------
 
 
-def check_assets(framework_root: Path | str) -> AssetReport:
-    root = Path(framework_root)
-    rules = load_manifest(root)
-    paths = tracked_paths(root)
-    satellite = has_satellite_table(root)
-    classified = classify(paths, rules)
+def _non_blank(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
-    report = AssetReport(tree_root=root, rules=rules, tracked=len(paths))
-    report.matches = {rule.index: [] for rule in rules}
-    for path in paths:
-        rule = classified[path]
-        if rule is not None:
-            report.matches[rule.index].append(path)
 
-    for path in paths:
-        if classified[path] is None:
-            report.findings.append(AssetFinding("unclassified", path, "no rule matched"))
+def _parse_rule(index: int, raw: dict) -> AssetRule:
+    def refuse(problem: str) -> ValueError:
+        return ValueError(f"rule {index}: {problem}")
 
-    for path in paths:
-        rule = classified[path]
-        if rule is None or not path.startswith(_REPRODUCED_PREFIXES):
-            continue
-        detail = _reproduced_detail(rule, satellite)
-        if detail is not None:
-            report.findings.append(AssetFinding("reproduced", path, detail))
+    unknown = sorted(set(raw) - _RULE_KEYS)
+    if unknown:
+        raise refuse(f"unknown key(s): {', '.join(unknown)}")
+    paths = raw.get("paths")
+    if not (isinstance(paths, list) and paths and all(_non_blank(path) for path in paths)):
+        raise refuse("`paths` must be a non-empty list of non-blank strings")
+    promote = raw.get("promote")
+    if promote not in _PROMOTE_ACTIONS:
+        raise refuse(f"`promote` is required, one of {', '.join(_PROMOTE_ACTIONS)}")
+    source = raw.get("source", "build")
+    if source not in _SOURCES:
+        raise refuse(f"`source` must be one of {', '.join(_SOURCES)}")
+    publish = raw.get("publish")
+    if "publish" in raw and not (isinstance(publish, bool) or publish == PUBLISH_PLAN):
+        raise refuse(f'`publish` must be true, false or "{PUBLISH_PLAN}"')
+    docs = raw.get("docs", False)
+    if not isinstance(docs, bool):
+        raise refuse("`docs` must be true or false")
+    if docs and not (source == "parent" and publish is True):
+        raise refuse('`docs = true` needs source = "parent" and publish = true')
+    reason = raw.get("reason")
+    if not _non_blank(reason):
+        raise refuse("`reason` is required and must not be blank")
+    return AssetRule(index, list(paths), promote, reason.strip(), source, publish, docs)
 
-    for rule in rules:
-        if report.matches[rule.index] or rule.promote in ("drop", "exclude"):
-            continue
-        shadowed = any(_rule_matches(rule, path) for path in paths)
-        if satellite and not shadowed:
-            continue
-        report.findings.append(
-            AssetFinding(
-                "stale",
-                f"rule {rule.index}",
-                _STALE_SHADOWED if shadowed else _STALE_UNMATCHED,
-            )
+
+def parse_rules(raw_rules: list[dict]) -> list[AssetRule]:
+    """The rules of the manifest's `[[rule]]` tables; a ValueError names the first bad one."""
+    return [_parse_rule(index, raw) for index, raw in enumerate(raw_rules, 1)]
+
+
+def _read_manifest(tree_root: Path) -> tuple[list[AssetRule], dict]:
+    """The checked rules and the whole parsed manifest."""
+    path = Path(tree_root) / MANIFEST_FILENAME
+    try:
+        manifest = tomllib.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:  # bad TOML, or bytes that are not UTF-8
+        raise ValueError(f"{path}: {exc}") from exc
+    unknown = sorted(set(manifest) - set(_TOP_LEVEL_KEYS))
+    if unknown:
+        raise ValueError(f"{path}: unknown top-level key(s): {', '.join(unknown)}")
+    raw_rules = manifest.get("rule", [])
+    if not isinstance(raw_rules, list):
+        raise ValueError(f"{path}: `rule` must be an array of tables ([[rule]])")
+    for index, raw in enumerate(raw_rules, 1):
+        if not isinstance(raw, dict):
+            raise ValueError(f"{path}: rule {index} is not a table; `rule` must be [[rule]]")
+    return parse_rules(raw_rules), manifest
+
+
+def load_manifest(tree_root: Path) -> list[AssetRule]:
+    """The rules of `tree_root`'s manifest. A `[satellite]` table is accepted and not read."""
+    return _read_manifest(tree_root)[0]
+
+
+def has_satellite_table(tree_root: Path) -> bool:
+    return isinstance(_read_manifest(tree_root)[1].get("satellite"), dict)
+
+
+# --- The tree ------------------------------------------------------------------------------------
+
+
+def tracked_paths(tree_root: Path) -> list[str]:
+    """The files git tracks in the repository rooted at `tree_root`, sorted."""
+    if not (Path(tree_root) / ".git").exists():  # a directory, or a worktree's file
+        raise FileNotFoundError(f"not a git repository root (no .git): {tree_root}")
+    try:
+        result = subprocess.run(
+            ["git", "ls-files", "-z"],
+            cwd=tree_root,
+            capture_output=True,
+            timeout=_GIT_TIMEOUT,
+            stdin=subprocess.DEVNULL,
         )
-    return report
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise RuntimeError(f"git ls-files could not run in {tree_root}: {exc}") from exc
+    if result.returncode != 0:
+        message = result.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(
+            f"git ls-files exited {result.returncode} in {tree_root}: {message}"
+        )
+    # Bytes, so no file name is altered. An unmerged path is listed once per stage.
+    names = result.stdout.decode("utf-8", "surrogateescape").split("\0")
+    return sorted({name for name in names if name})
 
 
-# ---------------------------------------------------------------------------------------------
-# The carry plan
-# ---------------------------------------------------------------------------------------------
+# --- The check -----------------------------------------------------------------------------------
+
+
+def _reproduced(path: str, rule: AssetRule, satellite: bool) -> AssetFinding | None:
+    if rule.promote == "exclude":
+        detail = f"rule {rule.index} excludes a path inside the reproduced half"
+    elif rule.source == "parent" and not (satellite and rule.promote == "carry"):
+        detail = f"rule {rule.index} makes the parent win inside the reproduced half"
+    else:
+        return None
+    return AssetFinding("reproduced", path, detail)
+
+
+def _stale(
+    rule: AssetRule, matched: list[str], paths: list[str], satellite: bool
+) -> AssetFinding | None:
+    if matched or rule.promote in ("drop", "exclude"):
+        return None
+    if not satellite:
+        detail = "no tracked path is first matched by this rule"
+    elif any(_rule_matches(rule, path) for path in paths):
+        detail = "every tracked path the rule matches is first matched by an earlier rule"
+    else:
+        return None
+    return AssetFinding("stale", f"rule {rule.index}", detail)
+
+
+def check_assets(framework_root: Path) -> AssetReport:
+    """Every tracked file against the manifest: unclassified, then reproduced, then stale."""
+    rules = load_manifest(framework_root)
+    paths = tracked_paths(framework_root)
+    satellite = has_satellite_table(framework_root)
+
+    classified = classify(paths, rules)
+    matches: dict[int, list[str]] = {rule.index: [] for rule in rules}
+    for path, rule in classified.items():
+        if rule is not None:
+            matches[rule.index].append(path)
+
+    findings = [
+        AssetFinding("unclassified", path, "no manifest rule matches")
+        for path, rule in classified.items()
+        if rule is None
+    ]
+    findings += [
+        finding
+        for path, rule in classified.items()
+        if rule is not None and path.startswith(_REPRODUCED_PREFIXES)
+        if (finding := _reproduced(path, rule, satellite))
+    ]
+    findings += [
+        finding
+        for rule in rules
+        if (finding := _stale(rule, matches[rule.index], paths, satellite))
+    ]
+    return AssetReport(framework_root, rules, matches, findings, len(paths))
+
+
+# --- The carry plan ------------------------------------------------------------------------------
 
 
 @dataclass
@@ -288,78 +261,66 @@ class CarryPlan:
         )
 
 
-def _same_content(left: Path, right: Path) -> bool:
-    """Two regular files by bytes; a link only to a link with the same target text. An absent
-    copy (or any entry that is neither a file nor a link) is identical to nothing."""
-    left_link, right_link = left.is_symlink(), right.is_symlink()
-    if left_link or right_link:
-        return left_link and right_link and os.readlink(left) == os.readlink(right)
-    if not (left.is_file() and right.is_file()):
-        return False
-    if left.stat().st_size != right.stat().st_size:
-        return False
-    return left.read_bytes() == right.read_bytes()
+def _identical(mine: Path, theirs: Path) -> bool:
+    """A link is identical only to a link with the same target text; an absent copy to nothing."""
+    if mine.is_symlink() or theirs.is_symlink():
+        return (
+            mine.is_symlink()
+            and theirs.is_symlink()
+            and os.readlink(mine) == os.readlink(theirs)
+        )
+    return mine.is_file() and theirs.is_file() and mine.read_bytes() == theirs.read_bytes()
 
 
 def plan_carry(
-    parent_root: Path | str,
+    parent_root: Path,
     rules: list[AssetRule],
     parent_paths: list[str],
-    other_root: Path | str,
+    other_root: Path,
     other_paths: list[str],
     *,
     other_file: Callable[[str], Path] | None = None,
 ) -> CarryPlan:
-    """Partition the parent's tracked paths by the manifest and by content against `other`."""
-    parent_root = Path(parent_root)
-    other_root = Path(other_root)
-    parent_set = set(parent_paths)
-    other_set = set(other_paths)
-    classified = classify(sorted(parent_set | other_set), rules)
+    """What carrying the parent's files into the other tree does with each path of either.
+
+    `other_file` says where the other tree's copy of a path is read, when not at
+    `other_root / path`. A ValueError names an unclassified parent path, or an excluded path
+    in the reproduced half.
+    """
+    ours, theirs = set(parent_paths), set(other_paths)
     plan = CarryPlan()
 
-    for path in sorted(parent_set):
-        if classified[path] is None:
-            raise ValueError(f"{path}: no hard-asset rule matches this parent path (unclassified)")
-
-    excluded = []
-    for path in sorted(parent_set | other_set):
-        rule = classified[path]
-        if rule is None or rule.promote != "exclude":
-            continue
-        if path.startswith(_REPRODUCED_PREFIXES):
-            raise ValueError(
-                f"rule {rule.index} excludes {path}, a path inside the reproduced half "
-                f"({', '.join(_REPRODUCED_PREFIXES)})"
-            )
-        excluded.append(path)
-    plan.exclude = excluded
-    excluded_set = set(excluded)
-
-    for path in sorted(parent_set):
-        if path in excluded_set:
-            continue
-        rule = classified[path]
-        if path not in other_set:
-            getattr(plan, rule.promote).append(path)
-            continue
-        theirs = other_file(path) if other_file is not None else other_root / path
-        if _same_content(parent_root / path, theirs):
-            plan.shared_same += 1
-        elif rule.source == "parent":
-            plan.parent_wins.append(path)
+    for path, rule in classify(sorted(ours | theirs), rules).items():
+        if rule is not None and rule.promote == "exclude":
+            if path.startswith(_REPRODUCED_PREFIXES):
+                raise ValueError(
+                    f"rule {rule.index} excludes {path}, a path inside the reproduced half"
+                )
+            plan.exclude.append(path)
+        elif path not in ours:
+            # The parent is authoritative for its own files: one it retired does not return.
+            if rule is not None and rule.promote == "carry" and rule.source == "parent":
+                plan.remove.append(path)
+        elif rule is None:
+            raise ValueError(f"no manifest rule matches the parent's {path}")
+        elif path not in theirs:
+            getattr(plan, rule.promote).append(path)  # "carry", "archive" or "drop"
         else:
-            plan.build_kept.append(path)
+            copy = Path(other_root) / path if other_file is None else other_file(path)
+            if _identical(Path(parent_root) / path, copy):
+                plan.shared_same += 1
+            elif rule.source == "parent":
+                plan.parent_wins.append(path)
+            else:
+                plan.build_kept.append(path)
 
-    for path in sorted(other_set - parent_set):
-        rule = classified[path]
-        if rule is not None and rule.promote == "carry" and rule.source == "parent":
-            plan.remove.append(path)
-
-    by_lower: dict[str, list[str]] = {}
-    for path in other_set:
-        by_lower.setdefault(path.lower(), []).append(path)
-    plan.case_collisions = sorted(
-        (p, o) for p in parent_set for o in by_lower.get(p.lower(), ()) if o != p
-    )
+    folded: dict[str, list[str]] = {}
+    for path in sorted(theirs):
+        folded.setdefault(path.lower(), []).append(path)
+    plan.case_collisions = [
+        (mine, other)
+        for mine in sorted(ours)
+        for other in folded.get(mine.lower(), [])
+        if other != mine
+    ]
     return plan

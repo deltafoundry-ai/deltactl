@@ -64,7 +64,7 @@ reads.)
    milestones: dict[int, str]) -> AnchorReport`, pure, which `load_and_report` reads its three inputs
    for and calls; `CoverageMap(globals, per_milestone, offset, titles)`; topic
    presence reads the tag's whole leaf, everything after its last `/` split on `.`, `_`, `-`,
-   NEVER only its last `.` segment),
+   NEVER only its last `.` segment; a leaf with no word of four letters or more is NEVER present),
    `load_and_report` (each directory a `str` or a `Path`), `record_path` and `write_record` (the Mode-2 given: `recorded_at` ISO seconds
    `+00:00`, `mean_carry` null when nothing is scored, `unrouted` a list of tags). Command `eval anchors` per §4.5 (the mean
    carry line always printed, `n/a` with nothing scored): `--build`
@@ -135,7 +135,11 @@ break); a typed signature carries its shorthand: one line holds `name(`, every i
    <n> milestone file(s)` and the marker `  (in the carried section)` appear ONLY when a milestone
    holds the section, the output byte for byte as before without one; a Tests clause holding a
    `*Carry:*` line (`_CARRY_LINE_RE`) is NEVER unscored, and NEVER pointer-only beside a carried
-   section. Tests (one test per case, every fixture by value): §4.6's REQUIRED tests, each its own
+   section.
+   *Settled:* the other fields of a bullet with no milestone file (empty or none) and how a
+   percentage is rounded to a whole number are the builder's: the bullet is reported unrouted, and
+   nothing parses the figure. Any form is accepted without a declaration.
+   Tests (one test per case, every fixture by value): §4.6's REQUIRED tests, each its own
    test, each lettered item a case of its own:
    *Carry:* §4.6 (1)–(23)
    *Carry:* §8.2 1
@@ -161,7 +165,7 @@ break); a typed signature carries its shorthand: one line holds `name(`, every i
    Contract §4.1 lists, and the closed step once no stage is `todo` (a `skipped` plan review is no
    bar); the warnings are dispositioned when `(a hand-edit exists or the record
    PLAN_WARNINGS_<build>.md exists) and (not a satellite build or its REVIEW_BRIEF_<build>.md exists)`,
-   one expression: the brief is needed whichever arm dispositioned them (a satellite build's record
+   one expression, and NEITHER is uncommitted (`uncommitted_records`, one `git --no-optional-locks status`: untracked, ignored, staged or edited; a record counts once COMMITTED, NEVER as it merely exists, else the architect's `commit <paths>, then the plan review`; the givens likewise, `uncommitted_givens`, evidence `<n> missing, <m> not committed`; a review report counts as it exists): the brief is needed whichever arm dispositioned them (a satellite build's record
    is in the satellite, NEVER the framework root's), then the
    reviewer's step; a plan review not run before the build is `skipped`, never next; one whose
    report exists reads `done` (NEVER `todo` while its findings await disposition: that is the next
@@ -203,13 +207,15 @@ break); a typed signature carries its shorthand: one line holds `name(`, every i
    included: `deltactl run --build <build>` is in its action, NEVER its command. That action and the Mode-1
    dispositions' (both by value in Contract §4.1) end at the disposition and say the run is then the Operator's, NEVER that the architect runs it.
    The gates step's action is `the §7.2 gate span (preflight, every directive's gate, cleanup)`.
+   A gated report reading `FAIL`, not accepted, is NOT that step: with no commit after the report changing the build's code (a path outside its `.ai/`), the build's ARCHITECT, `fix the defect recorded in <reports>, or accept the FAIL …`; with one, the span's owner, `resume the §7.2 gate span after the fix: …`; both by value in Contract §4.1. A committed factory report is compared by ANCESTRY (`<sha>..HEAD`), NEVER by time.
+   `next --copy` prints the report, then puts the command on the clipboard (`copy_to_clipboard`: `pbcopy`, or `wl-copy` then `xclip`; its output to `DEVNULL`, NEVER a pipe) and says `copied: <command>` on stderr; `next --command` prints the command alone; NEITHER runs it, a step with no command or a failed copy is a `RuntimeError` (exit 2), NEVER a silent success, and no test reaches a real clipboard tool.
    A scoped build's gated stems are the planned ones, then `rerun_stems(project_dir)`, the
    `gates_rerun` list of `.ai/SCOPE.json` (absent → `[]`). Each rerun entry is marked
    ` (rerun: §7.2 changed)`. An ill-formed file is `ValueError` `.ai/SCOPE.json ill-formed: <why>`:
    the gates stage reads not done with that evidence, and `next` still exits 0, NEVER a crash.
-   Tests (one test per case, every fixture by value): the twenty-nine properties of Contract §4.1 and
+   Tests (one test per case, every fixture by value): the thirty-three properties of Contract §4.1 and
    §4.4's 1, by property (names are not prescribed), each lettered sub-item its own case.
-   *Carry:* §4.1 1–29; §4.4 1
+   *Carry:* §4.1 1–33; §4.4 1
    *Carry:* §8.2 1
    `@produces: DeltaConsole/cycle.next_step` `@produces: DeltaConsole/commands.cycle_next`
 
@@ -220,7 +226,7 @@ break); a typed signature carries its shorthand: one line holds `name(`, every i
    `available_roles` read it. The role constants and helpers live in `roles.py`, NEVER in `cli.py`,
    `commands/cycle.py` or Core's `session.py` (which holds only the three `.delta/session.json` functions); `roles.py`
    imports `SHELL_GUARD_VAR` from Core's `framework.py`, never a second constant, and
-   `preconditions_path`, `missing_review_givens` and `missing_satellite_givens` from M3's `cycle.py`,
+   `preconditions_path`, `missing_review_givens`, `missing_satellite_givens`, `uncommitted_givens` and `uncommitted_records` from M3's `cycle.py`,
    NEVER defining its own: the review's preconditions are `<root>/.ai/reports/PRECONDITIONS_<build>.md`.
    The architect of a satellite: NO `console` role (`deltactl session console` refused as an open role with no `--project`); `session_satellite(root, role, *, build, project)` (`session`'s `--project` is a checkout PATH, for the architect and an open role only, NEVER a build name: every other built-in role is refused it, and a `--project` naming no directory where `<root>/data/<it>` exists is refused with Core's `did_you_mean_build` hint; Core's resolver NEVER touches `--project`, so it reaches `_cmd_session` as given, `~` included, and this milestone NEVER edits Core's resolver; `--build` → the build's `satellite_root`; both → `ValueError` `not both`), and a `satellite=None` parameter on `persona_path` (`<satellite>/blueprints/personas/PROJECT_<ROLE>.md`, the architect's `PROJECT_ARCHITECT.md`), `session_argv` (missing persona → `FileNotFoundError` naming it and the roles the checkout offers) and `session_cwd` (the satellite); `architect --build` starts only when the next owner is `PROJECT_ARCHITECT` on a satellite build, `ARCHITECT` otherwise; bare `architect` stays the Framework Architect; before any session starts and after every refusal (`_cmd_session` computes `session_satellite`, `session_cwd`, `session_argv` and `session_stage_prompt` FIRST, so a refused session prints no banner), `architect` ALONE prints to stderr `Framework Architect (framework) — <cwd>` or, routed to a satellite, `Project Architect (satellite) — <cwd>` (the home written `~`), and with NEITHER flag a second line, `For a satellite's Project Architect: --project <satellite checkout>, or --build <satellite build>`.
    An open role (a name NOT in `SESSION_PERSONAS`; the `role` argument is NO argparse `choices` list, and the console NAMES no open role): `OPEN_ROLE_FORM` is checked BEFORE any path is built and before the `--project`-names-a-build refusal, which comes before every other; an open role NEVER gets `DELTA_SHELL_GUARD=off`, a stage prompt, a banner or `--build`; a built-in name NEVER resolves to a checkout's `PROJECT_<ROLE>.md`.
@@ -229,7 +235,7 @@ break); a typed signature carries its shorthand: one line holds `name(`, every i
    started, then, on a satellite build, while `review_brief` is absent; a satellite build's prompt is
    `satellite_plan_review_prompt`), `--build <build>` (reviewer: the Mode-2 review, refused until M3's `missing_review_givens`
    is empty, the preconditions and each `anchors.record_path` record, or on a satellite build
-   `missing_satellite_givens`, its prompt `satellite_review_prompt`; every reviewer session runs at
+   `missing_satellite_givens`, and M3's `uncommitted_givens` too (`<path> (not committed)`; `--plan` refuses an uncommitted brief likewise), its prompt `satellite_review_prompt`; every reviewer session runs at
    the framework root, a satellite's too, its prompt's absolute paths reaching the satellite, and a satellite build's
    review ALONE adds, BEFORE `--append-system-prompt` and NEVER last, `--add-dir <satellite> --allowedTools Edit(/<satellite>/.ai/reports/**)` (`reviewed_satellite`); architect: only on the PA's step, with
    prompt `Build <build> (data/<build>), stage '<stage>'. Your step: <action>.`) and `--ad-hoc`; a
@@ -238,11 +244,11 @@ break); a typed signature carries its shorthand: one line holds `name(`, every i
    report to write, `<prefix>_<build>.md` (`AR_MODE1_PREREVIEW` for a plan review, `AR_MODE2_BUILDREVIEW` for a build review, M3's prefixes) or the first free `_r<n>` (n ≥ 2), never an existing one,
    under the satellite for a satellite build.
    `coding --build <build>` appends the BUILD's `blueprints/personas/CLAUDE_CODING_AGENT.md` (the file the Foreman appends), refused when the build lacks it; bare `coding` the root's.
-   Tests (one test per case, every fixture by value): §4.2's (1)–(11) and 12–32 and §4.4's 2, by
+   Tests (one test per case, every fixture by value): §4.2's (1)–(11) and 12–34 and §4.4's 2, by
    property (names are not prescribed), each lettered sub-item its own case; each role helper
    defined in `delta_console.roles` (a callable's `__module__`) and none in `cli.py`, `session.py`
    or `delta_console.commands.cycle`, where `_cmd_session` is defined.
-   *Carry:* §4.2 (1)–(11); §4.2 12–32; §4.2 [A checkout's own role (an open role).] 1–4; §4.4 2
+   *Carry:* §4.2 (1)–(11); §4.2 12–34; §4.2 [A checkout's own role (an open role).] 1–4; §4.4 2
    *Carry:* §8.2 1
    `@produces: DeltaConsole/commands.cycle_session_stage`
 
@@ -267,6 +273,9 @@ break); a typed signature carries its shorthand: one line holds `name(`, every i
    line is literally `harvested <n> item(s) from <source>: <d> declaration(s), <f>
    future-improvement(s), <r> operator-review request(s); <p> name a parent symbol` (a gate step
    may read it). Do NOT write into the build.
+   *Settled:* which line ends a label's or a bullet's continuation, in a layout the coding persona's
+   retrospective form never writes, is the builder's: only the harvested cell's text differs. Any
+   reading that keeps the cases below is accepted without a declaration.
    Tests (one test per case, every fixture by value): the eight properties of Contract §4.3 and
    §4.4's 3, by property (names are not prescribed).
    *Carry:* §4.3 1–8; §4.4 3

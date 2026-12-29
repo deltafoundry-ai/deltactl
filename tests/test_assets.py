@@ -1,12 +1,14 @@
-"""The hard-asset manifest: matcher, loader, classifier and git inspection."""
+"""The hard-asset manifest, one test or table per carried case. `git` runs for real."""
 
-import subprocess
+import json
 from pathlib import Path
 
 import pytest
 
-from delta_console import assets
 from delta_console.assets import (
+    _GIT_TIMEOUT,
+    _RULE_KEYS,
+    PUBLISH_PLAN,
     AssetReport,
     AssetRule,
     check_assets,
@@ -19,397 +21,447 @@ from delta_console.assets import (
 )
 from tests.gitrepo import git, init_repo
 
+_SHADOWED = "every tracked path the rule matches is first matched by an earlier rule"
+_DOCS_NEEDS = '`docs = true` needs source = "parent" and publish = true'
 
-def _rule(index=1, paths=("a/**",), promote="carry", **kwargs) -> AssetRule:
-    return AssetRule(index, list(paths), promote, "why", **kwargs)
+
+def rule(*paths: str, promote: str | None = "carry", reason: str | None = "why", **extra) -> str:
+    """One `[[rule]]` table; a key given as None is left out."""
+    values = {"paths": list(paths), "promote": promote, "reason": reason, **extra}
+    lines = [f"{key} = {json.dumps(value)}" for key, value in values.items() if value is not None]
+    return "\n".join(["[[rule]]", *lines, ""])
 
 
-def _repo(tmp_path: Path, manifest: str, files: tuple[str, ...] = ()) -> Path:
-    root = init_repo(tmp_path / "parent")
-    (root / "hard-assets.toml").write_text(manifest, encoding="utf-8")
-    for name in files:
-        target = root / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("x\n")
-    git(root, "add", "-A")
-    git(root, "commit", "-m", "files")
+def write(root: Path, name: str, text: str = "x\n") -> None:
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def manifest_tree(root: Path, manifest: str) -> Path:
+    write(root, "hard-assets.toml", manifest)
     return root
 
 
-def _toml(*rules: str, extra: str = "") -> str:
-    return extra + "".join(
-        f'[[rule]]\npaths = {paths}\npromote = "{promote}"\nreason = "r"\n{more}\n'
-        for paths, promote, more in (r.split("|") for r in rules)
-    )
+def repo(root: Path, manifest: str, *files: str) -> Path:
+    """A repository tracking the manifest and `files`."""
+    init_repo(root, commit=False)
+    manifest_tree(root, manifest)
+    for name in files:
+        write(root, name)
+    git(root, "add", "-A")
+    return root
 
 
-# --- Matcher ---------------------------------------------------------------------------------
+def found(report: AssetReport) -> list[tuple[str, str]]:
+    return [(finding.kind, finding.subject) for finding in report.findings]
 
 
-def test_manifest_1_matcher():
-    assert match_path("docs/**", "docs/a.md")
-    assert match_path("docs/**", "docs/x/y/a.md")
-    assert match_path("docs/**", "docs")  # `**` spans zero segments
-    assert match_path("**/a.md", "a.md")
-    assert match_path("**/a.md", "x/y/a.md")
-    assert not match_path("docs/*", "docs/x/a.md")  # `*` never crosses `/`
-    assert not match_path("docs/**", "docsx/a.md")  # a sibling prefix
-    assert match_path("README.md", "README.md")
-    assert not match_path("README.md", "x/README.md")
-    assert not match_path("README.md", "README.md.bak")
-    assert not match_path("README.md", "readme.md")  # case-sensitive
+OWN = rule("hard-assets.toml")  # rule 1 where a case needs the manifest itself classified
 
 
-def test_manifest_11_segment_with_double_star_and_more_is_plain_star():
-    assert match_path("a/b**/c", "a/bx/c")
-    assert not match_path("a/b**/c", "a/bx/y/c")
-    assert not match_path("a/b**/c", "a/b/x/c")
-
-
-# --- Order -----------------------------------------------------------------------------------
-
-
-def test_manifest_2_first_match_wins_and_order_changes_classification():
-    specific = _rule(1, ["docs/a.md"], "drop")
-    broad = _rule(2, ["docs/**"], "carry")
-    assert classify(["docs/a.md"], [specific, broad])["docs/a.md"] is specific
-    flipped = [_rule(1, ["docs/**"], "carry"), _rule(2, ["docs/a.md"], "drop")]
-    assert classify(["docs/a.md"], flipped)["docs/a.md"] is flipped[0]
-    assert classify(["other"], [specific, broad]) == {"other": None}
-
-
-# --- Malformed -------------------------------------------------------------------------------
-
-_OK = {"paths": ["a"], "promote": "carry", "reason": "r"}
+# --- 1 and 11: the matcher -----------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "change",
+    ("pattern", "path", "expected"),
     [
-        {"typo": 1},
-        {"paths": []},
-        {"paths": "a"},
-        {"paths": ["a", " "]},
-        {"paths": [3]},
-        {"paths": None},
-        {"promote": None},
-        {"promote": "keep"},
-        {"source": "child"},
-        {"publish": "yes"},
-        {"publish": "Plan"},
-        {"publish": 1},
-        {"reason": None},
-        {"reason": "  "},
+        ("a/**/b", "a/b", True),
+        ("a/**/b", "a/x/b", True),
+        ("a/**/b", "a/x/y/b", True),
+        ("**/b", "b", True),
+        ("**", "a/b/c", True),
+        ("docs/**", "docs/a.md", True),
+        ("docs/**", "docs/sub/a.md", True),
+        ("docs/**", "docsx/a.md", False),
+        ("docs/*", "docs/a.md", True),
+        ("docs/*", "docs/sub/a.md", False),
+        ("docs/?.md", "docs//.md", False),
+        ("a?b", "a/b", False),
+        ("a[/]b", "a/b", False),
+        ("docs", "docs", True),
+        ("docs", "docs/a.md", False),
+        ("docs/a.md", "docs/a.md", True),
+        ("docs/a.md", "docs", False),
+        ("docs/a.md", "x/docs/a.md", False),
+        ("docs/[abc].md", "docs/b.md", True),
+        ("Docs/*", "docs/a.md", False),
     ],
 )
-def test_manifest_3_malformed_rule_names_rule_1(change):
-    raw = {**_OK, **change}
-    for key in [k for k, v in raw.items() if v is None]:
-        del raw[key]
+def test_matcher_1_segments(pattern, path, expected):
+    assert match_path(pattern, path) is expected
+
+
+@pytest.mark.parametrize(
+    ("pattern", "path", "expected"),
+    [
+        ("a/b**/c", "a/bx/c", True),
+        ("a/b**/c", "a/bx/y/c", False),
+        ("a/**b/c", "a/xb/c", True),
+        ("a/**b/c", "a/x/y/b/c", False),
+    ],
+)
+def test_matcher_11_stars_beside_other_characters_stay_in_a_segment(pattern, path, expected):
+    assert match_path(pattern, path) is expected
+
+
+# --- 2: order ------------------------------------------------------------------------------------
+
+
+def test_order_2_the_first_match_wins():
+    specific = AssetRule(1, ["docs/a.md"], "drop", "why")
+    broad = AssetRule(2, ["docs/**"], "carry", "why")
+    paths = ["docs/a.md", "docs/b.md", "other"]
+
+    assert classify(paths, [specific, broad]) == {
+        "docs/a.md": specific,
+        "docs/b.md": broad,
+        "other": None,
+    }
+    assert classify(paths, [broad, specific])["docs/a.md"] is broad
+
+
+# --- 3: malformed --------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        rule("a", publsh=True),
+        '[[rule]]\npromote = "carry"\nreason = "why"\n',
+        rule(),
+        rule(""),
+        rule("a", "  "),
+        '[[rule]]\npaths = "a"\npromote = "carry"\nreason = "why"\n',
+        '[[rule]]\npaths = [1]\npromote = "carry"\nreason = "why"\n',
+        rule("a", promote=None),
+        rule("a", promote="copy"),
+        rule("a", source="both"),
+        rule("a", publish="yes"),
+        rule("a", publish=1),
+        rule("a", reason=None),
+        rule("a", reason=""),
+        rule("a", reason="  \n "),
+        rule("a", reason=3),
+    ],
+)
+def test_malformed_3_a_bad_rule_is_named(tmp_path, manifest):
     with pytest.raises(ValueError, match="rule 1"):
-        parse_rules([raw])
+        load_manifest(manifest_tree(tmp_path, manifest))
 
 
-def test_manifest_3_second_rule_is_named_by_its_index():
+def test_malformed_3_a_later_bad_rule_is_named_by_its_index():
+    good = {"paths": ["a"], "promote": "carry", "reason": "why"}
+
     with pytest.raises(ValueError, match="rule 2"):
-        parse_rules([_OK, {**_OK, "promote": "nope"}])
+        parse_rules([good, {**good, "extra": 1}])
 
 
-def test_manifest_3_publish_message_is_exact():
-    with pytest.raises(ValueError, match='rule 1: `publish` must be true, false or "plan"'):
-        parse_rules([{**_OK, "publish": "maybe"}])
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        "other = 1\n",
+        rule("a") + "[other]\n",
+        "rule = [1, 2]\n",
+        "rule = 3\n",
+        "[rule]\n",
+        "not toml =\n",
+    ],
+)
+def test_malformed_3_a_bad_top_level(tmp_path, manifest):
+    with pytest.raises(ValueError):
+        load_manifest(manifest_tree(tmp_path, manifest))
 
 
-def test_manifest_3_reason_is_stripped_and_source_defaults_to_build():
-    (rule,) = parse_rules([{**_OK, "reason": "  because  "}])
-    assert (rule.reason, rule.source, rule.publish, rule.docs, rule.index) == (
-        "because",
-        "build",
-        None,
-        False,
-        1,
-    )
-
-
-def test_manifest_3_unknown_top_level_key_and_missing_file(tmp_path):
-    (tmp_path / "hard-assets.toml").write_text('[other]\nx = 1\n')
-    with pytest.raises(ValueError, match="other"):
-        load_manifest(tmp_path)
+def test_malformed_3_a_missing_file(tmp_path):
     with pytest.raises(FileNotFoundError):
-        load_manifest(tmp_path / "nowhere")
-
-
-def test_manifest_3_invalid_toml_and_non_table_rules(tmp_path):
-    (tmp_path / "hard-assets.toml").write_text("not = [valid")
-    with pytest.raises(ValueError):
         load_manifest(tmp_path)
-    (tmp_path / "hard-assets.toml").write_text("rule = [1, 2]\n")
-    with pytest.raises(ValueError):
-        load_manifest(tmp_path)
-    (tmp_path / "hard-assets.toml").write_text("")
-    assert load_manifest(tmp_path) == []
 
 
-# --- Default-deny ----------------------------------------------------------------------------
+def test_a_loaded_rule_has_its_defaults_and_a_stripped_reason(tmp_path):
+    manifest = rule("a", reason="  first \n") + rule("b", "c", promote="drop", source="parent")
 
-
-def test_manifest_4_default_deny_and_untracked_decoys(tmp_path):
-    root = _repo(tmp_path, _toml('["**"]|carry|'), ("a.txt",))
-    (root / "data").mkdir()
-    (root / "data" / "target.txt").write_text("decoy")
-    (root / "scratch.tmp").write_text("decoy")
-    report = check_assets(root)
-    assert isinstance(report, AssetReport)
-    assert report.findings == []
-    assert not report.has_findings
-
-    # Same tree, a manifest that does not cover the newly tracked file.
-    root2 = _repo(
-        tmp_path / "two", _toml('["hard-assets.toml", "README.md", "a.txt"]|carry|'), ("a.txt",)
-    )
-    (root2 / "data").mkdir()
-    (root2 / "data" / "target.txt").write_text("decoy")
-    (root2 / "scratch.tmp").write_text("decoy")
-    assert check_assets(root2).findings == []
-    (root2 / "new.py").write_text("x")
-    git(root2, "add", "new.py")
-    (finding,) = check_assets(root2).findings
-    assert (finding.kind, finding.subject, finding.detail) == (
-        "unclassified",
-        "new.py",
-        "no rule matched",
-    )
-
-
-# --- Stale -----------------------------------------------------------------------------------
-
-
-def test_manifest_5_stale_unmatched_and_shadowed(tmp_path):
-    root = _repo(
-        tmp_path,
-        _toml(
-            '["**"]|carry|',
-            '["a/**"]|archive|',  # wholly shadowed
-            '["zzz/**"]|carry|',  # matches nothing
-            '["zzz/**"]|drop|',  # drop: exempt
-            '["zzz/**"]|exclude|',  # exclude: exempt
-        ),
-        ("a/b.txt",),
-    )
-    report = check_assets(root)
-    assert [(f.kind, f.subject) for f in report.findings] == [("stale", "rule 2"), ("stale", "rule 3")]
-    assert report.matches[2] == [] and report.matches[3] == []
-    assert report.matches[4] == [] and report.matches[5] == []
-    assert set(report.matches) == {1, 2, 3, 4, 5}
-    assert "a/b.txt" in report.matches[1]
-
-
-# --- Reproduced ------------------------------------------------------------------------------
-
-
-def test_manifest_6_reproduced_parent_and_exclude(tmp_path):
-    parent = _toml(
-        '["modules/**"]|carry|source = "parent"', '["**"]|carry|source = "parent"'
-    )
-    root = _repo(tmp_path, parent, ("modules/a.py", "modules/b/c.py", "docs/d.md"))
-    report = check_assets(root)
-    assert [(f.kind, f.subject) for f in report.findings] == [
-        ("reproduced", "modules/a.py"),
-        ("reproduced", "modules/b/c.py"),
+    assert load_manifest(manifest_tree(tmp_path, manifest)) == [
+        AssetRule(1, ["a"], "carry", "first", "build", None, False),
+        AssetRule(2, ["b", "c"], "drop", "why", "parent", None, False),
     ]
-    assert all("rule 1 makes the parent win inside the reproduced half" == f.detail for f in report.findings)
+    assert load_manifest(manifest_tree(tmp_path, "")) == []
 
-    excl = _repo(tmp_path / "x", _toml('["modules/**"]|exclude|', '["**"]|carry|'), ("modules/a.py",))
-    (finding,) = check_assets(excl).findings
-    assert (finding.kind, finding.subject) == ("reproduced", "modules/a.py")
-    assert finding.detail == "rule 1 excludes a path inside the reproduced half"
 
-    outside = _repo(
-        tmp_path / "y", _toml('["docs/**"]|exclude|', '["**"]|carry|source = "parent"'), ("docs/a.md",)
+# --- 4: default-deny -----------------------------------------------------------------------------
+
+
+def test_default_deny_4_untracked_decoys_are_never_findings(tmp_path):
+    root = repo(tmp_path, OWN + rule("modules/**", "docs/**"), "modules/m/a.py", "docs/a.md")
+    write(root, "data/target/modules/x.py")
+    write(root, "scratch.txt")
+
+    clean = check_assets(root)
+    assert clean.findings == [] and not clean.has_findings
+    assert clean.tracked == 3
+    assert clean.matches == {1: ["hard-assets.toml"], 2: ["docs/a.md", "modules/m/a.py"]}
+    assert clean.tree_root == root
+
+    write(root, "new.cfg")
+    git(root, "add", "new.cfg")
+    report = check_assets(root)
+
+    assert found(report) == [("unclassified", "new.cfg")]
+    assert report.has_findings and report.tracked == 4
+
+
+# --- 5: stale ------------------------------------------------------------------------------------
+
+
+def test_stale_5_unmatched_and_shadowed_rules(tmp_path):
+    manifest = (
+        OWN
+        + rule("docs/**")
+        + rule("nothing/**")
+        + rule("docs/a.md", promote="archive")
+        + rule("build/**", promote="drop")
+        + rule("secret/**", promote="exclude")
     )
-    assert check_assets(outside).findings == []
+
+    report = check_assets(repo(tmp_path, manifest, "docs/a.md"))
+
+    assert found(report) == [("stale", "rule 3"), ("stale", "rule 4")]
+    assert report.matches == {
+        1: ["hard-assets.toml"],
+        2: ["docs/a.md"],
+        3: [],
+        4: [],
+        5: [],
+        6: [],
+    }
 
 
-# --- Git fails -------------------------------------------------------------------------------
+# --- 6: reproduced -------------------------------------------------------------------------------
 
 
-def test_manifest_8_no_git_dir_is_file_not_found(tmp_path):
-    with pytest.raises(FileNotFoundError):
-        tracked_paths(tmp_path)
+@pytest.mark.parametrize(
+    ("extra", "detail"),
+    [
+        ({"source": "parent"}, "rule 2 makes the parent win inside the reproduced half"),
+        (
+            {"source": "parent", "promote": "archive"},
+            "rule 2 makes the parent win inside the reproduced half",
+        ),
+        ({"promote": "exclude"}, "rule 2 excludes a path inside the reproduced half"),
+        (
+            {"promote": "exclude", "source": "parent"},
+            "rule 2 excludes a path inside the reproduced half",
+        ),
+    ],
+)
+def test_reproduced_6_one_finding_per_path_under_modules(tmp_path, extra, detail):
+    manifest = OWN + rule("modules/**", "docs/**", **extra)
+
+    report = check_assets(repo(tmp_path, manifest, "modules/a.py", "modules/b.py", "docs/a.md"))
+
+    assert [(f.kind, f.subject, f.detail) for f in report.findings] == [
+        ("reproduced", "modules/a.py", detail),
+        ("reproduced", "modules/b.py", detail),
+    ]
 
 
-def test_manifest_8_a_subdirectory_of_a_repository_is_no_root(tmp_path):
-    root = init_repo(tmp_path / "r")
-    (root / "sub").mkdir()
-    with pytest.raises(FileNotFoundError):
-        tracked_paths(root / "sub")
+def test_reproduced_6_a_build_carry_under_modules_is_none(tmp_path):
+    report = check_assets(repo(tmp_path, OWN + rule("modules/**"), "modules/a.py"))
+
+    assert report.findings == []
 
 
-def test_manifest_8_git_ls_files_command_and_sorted_result(tmp_path, monkeypatch):
-    root = init_repo(tmp_path / "r")
-    seen = {}
-    real = subprocess.run
+@pytest.mark.parametrize("reverse", [False, True], ids=["as_written", "reversed"])
+def test_reproduced_6_findings_are_ordered_by_kind(tmp_path, reverse):
+    tables = [rule("nothing/**"), rule("modules/**", source="parent"), OWN]
+    manifest = "".join(reversed(tables) if reverse else tables)
 
-    def spy(cmd, **kwargs):
-        seen.update(cmd=cmd, **kwargs)
-        return real(cmd, **kwargs)
+    report = check_assets(repo(tmp_path, manifest, "modules/a.py", "zzz.cfg"))
 
-    monkeypatch.setattr(assets.subprocess, "run", spy)
-    (root / "b.txt").write_text("1")
-    (root / "a.txt").write_text("1")
-    git(root, "add", "-A")
-    assert tracked_paths(root) == ["README.md", "a.txt", "b.txt"]
-    assert seen["cmd"] == ["git", "ls-files", "-z"]
-    assert seen["timeout"] == 60
-    assert seen["stdin"] == subprocess.DEVNULL
-    assert seen["cwd"] == root
+    assert [finding.kind for finding in report.findings] == [
+        "unclassified",
+        "reproduced",
+        "stale",
+    ]
 
 
-def test_manifest_8_git_fails_nonzero_timeout_and_missing(tmp_path, monkeypatch):
-    root = init_repo(tmp_path / "tree-abc")
-    real = subprocess.run
-
-    def nonzero(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 128, b"", b"fatal: broken")
-
-    def timeout(cmd, **kwargs):
-        raise subprocess.TimeoutExpired(cmd, 60)
-
-    def missing(cmd, **kwargs):
-        raise FileNotFoundError("git")
-
-    for fake in (nonzero, timeout, missing):
-        monkeypatch.setattr(assets.subprocess, "run", fake)
-        with pytest.raises(RuntimeError, match="tree-abc") as info:
-            tracked_paths(root)
-        assert not isinstance(info.value, (subprocess.TimeoutExpired, FileNotFoundError))
-    monkeypatch.setattr(assets.subprocess, "run", real)
-    assert "README.md" in tracked_paths(root)
+# --- 8: git --------------------------------------------------------------------------------------
 
 
-def test_manifest_8_no_git_on_path_is_runtime_error(tmp_path, monkeypatch):
-    root = init_repo(tmp_path / "tree-nopath")
-    monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))
-    with pytest.raises(RuntimeError, match="tree-nopath"):
+def stub_path(monkeypatch, directory: Path, script: str | None = None) -> None:
+    """Leave only `directory` on PATH, holding a `git` that runs `script` when given one."""
+    directory.mkdir()
+    if script is not None:
+        (directory / "git").write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+        (directory / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", str(directory))
+
+
+def test_git_8_a_non_zero_exit_names_the_tree(tmp_path):
+    root = repo(tmp_path / "tree-under-test", OWN)
+    (root / ".git" / "index").write_bytes(b"not an index")
+
+    with pytest.raises(RuntimeError, match="tree-under-test"):
         tracked_paths(root)
 
 
-# --- [satellite] -----------------------------------------------------------------------------
+def test_git_8_a_timeout_names_the_tree(tmp_path, monkeypatch):
+    root = repo(tmp_path / "tree-under-test", OWN)
+    stub_path(monkeypatch, tmp_path / "bin", "exec /bin/sleep 10")
+    monkeypatch.setattr("delta_console.assets._GIT_TIMEOUT", 0.2)
+
+    with pytest.raises(RuntimeError, match="tree-under-test"):
+        tracked_paths(root)
+    assert _GIT_TIMEOUT == 60
 
 
-def test_manifest_9_satellite_table_loads_rules_and_other_tables_refused(tmp_path):
-    (tmp_path / "hard-assets.toml").write_text(
-        '[satellite]\nanything = ["goes", 1]\n\n[[rule]]\npaths = ["a"]\npromote = "carry"\nreason = "r"\n'
-    )
+def test_git_8_no_git_on_path_names_the_tree(tmp_path, monkeypatch):
+    root = repo(tmp_path / "tree-under-test", OWN)
+    stub_path(monkeypatch, tmp_path / "bin")
+
+    with pytest.raises(RuntimeError, match="tree-under-test"):
+        tracked_paths(root)
+
+
+def test_git_8_only_a_repository_root_is_listed(tmp_path):
+    root = repo(tmp_path / "repo", OWN, "sub/a.txt")
+    bare = tmp_path / "bare"
+    bare.mkdir()
+
+    for tree in (bare, root / "sub"):
+        with pytest.raises(FileNotFoundError):
+            tracked_paths(tree)
+
+
+def test_git_8_a_worktree_is_a_root(tmp_path):
+    main_tree = init_repo(tmp_path / "repo")
+    worktree = tmp_path / "worktree"
+    git(main_tree, "worktree", "add", str(worktree), "-b", "side")
+
+    assert (worktree / ".git").is_file()
+    assert tracked_paths(worktree) == ["README.md"]
+
+
+def test_tracked_paths_are_sorted_whole_and_tracked_only(tmp_path):
+    root = repo(tmp_path, "", "b.txt", "a b.txt", "é.txt", "A.txt")
+    write(root, "untracked.txt")
+
+    assert tracked_paths(root) == ["A.txt", "a b.txt", "b.txt", "hard-assets.toml", "é.txt"]
+
+
+# --- 9: the satellite table and publish ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "table", ["[satellite]\n", '[satellite]\nanything = [1]\n[satellite.deeper]\nx = "y"\n']
+)
+def test_satellite_table_9_loads_beside_the_rules(tmp_path, table):
+    manifest_tree(tmp_path, rule("a") + table)
+
     assert [r.paths for r in load_manifest(tmp_path)] == [["a"]]
     assert has_satellite_table(tmp_path) is True
-    (tmp_path / "hard-assets.toml").write_text(
-        '[satellite]\n[extra]\n[[rule]]\npaths = ["a"]\npromote = "carry"\nreason = "r"\n'
-    )
-    with pytest.raises(ValueError, match="extra"):
-        load_manifest(tmp_path)
-    with pytest.raises(ValueError):
-        has_satellite_table(tmp_path)
-    (tmp_path / "hard-assets.toml").write_text("")
+
+
+@pytest.mark.parametrize("manifest", [rule("a"), "satellite = 3\n" + rule("a")])
+def test_satellite_table_9_absent_or_not_a_table(tmp_path, manifest):
+    manifest_tree(tmp_path, manifest)
+
+    assert len(load_manifest(tmp_path)) == 1
     assert has_satellite_table(tmp_path) is False
 
 
-def test_manifest_9_a_satellite_key_that_is_no_table_is_not_the_table(tmp_path):
-    (tmp_path / "hard-assets.toml").write_text(
-        'satellite = 3\n[[rule]]\npaths = ["a"]\npromote = "carry"\nreason = "r"\n'
+def test_satellite_table_9_another_table_is_refused(tmp_path):
+    manifest_tree(tmp_path, "[satellite]\n[orbit]\n")
+
+    for load in (load_manifest, has_satellite_table):
+        with pytest.raises(ValueError, match="orbit"):
+            load(tmp_path)
+
+
+def test_publish_9_plan_loads_and_other_strings_are_refused(tmp_path):
+    assert PUBLISH_PLAN == "plan"
+    assert load_manifest(manifest_tree(tmp_path, rule("a", publish="plan")))[0].publish == "plan"
+
+    with pytest.raises(ValueError) as refused:
+        load_manifest(manifest_tree(tmp_path, rule("a", publish="Plan")))
+    assert 'rule 1: `publish` must be true, false or "plan"' in str(refused.value)
+
+
+# --- 10: the satellite profile -------------------------------------------------------------------
+
+
+def test_satellite_10_a_parent_carry_under_modules(tmp_path):
+    manifest = (
+        OWN
+        + rule("modules/own.py", source="parent")
+        + rule("modules/**", promote="drop")
     )
-    assert has_satellite_table(tmp_path) is False
+    root = repo(tmp_path, manifest, "modules/own.py", "modules/other.py")
+
+    assert found(check_assets(root)) == [("reproduced", "modules/own.py")]
+
+    manifest_tree(root, manifest + "[satellite]\n")
+    assert check_assets(root).findings == []
 
 
-def test_manifest_9_publish_plan_is_case_sensitive():
-    (rule,) = parse_rules([{**_OK, "publish": "plan"}])
-    assert rule.publish == assets.PUBLISH_PLAN == "plan"
-    with pytest.raises(ValueError, match="rule 1"):
-        parse_rules([{**_OK, "publish": "Plan"}])
+def test_satellite_10_a_parent_archive_under_modules_is_still_reproduced(tmp_path):
+    manifest = OWN + rule("modules/**", promote="archive", source="parent") + "[satellite]\n"
 
+    report = check_assets(repo(tmp_path, manifest, "modules/a.py"))
 
-# --- The satellite profile -------------------------------------------------------------------
-
-_SAT = '[satellite]\nx = 1\n\n'
-
-
-def test_manifest_10_satellite_carry_parent_exempt_only_with_table(tmp_path):
-    body = _toml(
-        '["modules/keep.py"]|carry|source = "parent"', '["modules/**"]|drop|', '["**"]|carry|'
-    )
-    files = ("modules/keep.py", "modules/other.py", "docs/a.md")
-    with_table = _repo(tmp_path / "w", _SAT + body, files)
-    assert check_assets(with_table).findings == []
-    without = _repo(tmp_path / "wo", body, files)
-    assert [(f.kind, f.subject) for f in check_assets(without).findings] == [
-        ("reproduced", "modules/keep.py")
+    assert [(f.kind, f.subject, f.detail) for f in report.findings] == [
+        ("reproduced", "modules/a.py", "rule 2 makes the parent win inside the reproduced half")
     ]
 
 
-def test_manifest_10_satellite_archive_parent_still_reproduced(tmp_path):
-    body = _SAT + _toml('["modules/**"]|archive|source = "parent"', '["**"]|carry|')
-    root = _repo(tmp_path, body, ("modules/a.py",))
-    (finding,) = check_assets(root).findings
-    assert finding.kind == "reproduced"
-    assert finding.detail == "rule 1 makes the parent win inside the reproduced half"
-
-
-def test_manifest_10_satellite_exclude_still_reproduced(tmp_path):
-    body = _SAT + _toml('["modules/**"]|exclude|', '["**"]|carry|')
-    (finding,) = check_assets(_repo(tmp_path, body, ("modules/a.py",))).findings
-    assert finding.kind == "reproduced"
-    assert finding.detail == "rule 1 excludes a path inside the reproduced half"
-
-
-def test_manifest_10_satellite_stale_only_when_wholly_shadowed(tmp_path):
-    body = _SAT + _toml(
-        '["**"]|carry|',
-        '["a/**"]|carry|',  # shadowed: stale
-        '["zzz/**"]|carry|source = "parent"',  # unmatched: not stale
+def test_satellite_10_only_a_wholly_shadowed_rule_is_stale(tmp_path):
+    manifest = (
+        OWN
+        + rule("docs/**")
+        + rule("modules/gone.py", source="parent")
+        + rule("docs/a.md")
+        + rule("docs/*", promote="drop")
+        + rule("docs/a.*", promote="exclude")
+        + "[satellite]\n"
     )
-    root = _repo(tmp_path, body, ("a/b.txt",))
-    (finding,) = check_assets(root).findings
-    assert (finding.kind, finding.subject) == ("stale", "rule 2")
-    assert finding.detail == "every tracked path the rule matches is first matched by an earlier rule"
-    # Without the table the unmatched rule is stale too.
-    plain = _repo(tmp_path / "p", body.removeprefix(_SAT), ("a/b.txt",))
-    assert [f.subject for f in check_assets(plain).findings] == ["rule 2", "rule 3"]
 
+    report = check_assets(repo(tmp_path, manifest, "docs/a.md"))
 
-def test_manifest_10_satellite_shadowed_drop_and_exclude_are_silent(tmp_path):
-    body = _SAT + _toml('["**"]|carry|', '["a/**"]|drop|', '["a/**"]|exclude|')
-    assert check_assets(_repo(tmp_path, body, ("a/b.txt",))).findings == []
-
-
-# --- docs ------------------------------------------------------------------------------------
-
-
-def test_manifest_12_docs_true_needs_parent_and_publish_true():
-    ok = {**_OK, "source": "parent", "publish": True, "docs": True}
-    assert parse_rules([ok])[0].docs is True
-    assert parse_rules([{**_OK}])[0].docs is False
-    bad = [
-        {**ok, "source": "build"},
-        {**ok, "publish": False},
-        {**ok, "publish": "plan"},
-        {k: v for k, v in ok.items() if k != "publish"},
+    assert [(f.kind, f.subject, f.detail) for f in report.findings] == [
+        ("stale", "rule 4", _SHADOWED)
     ]
-    for raw in bad:
-        with pytest.raises(ValueError) as info:
-            parse_rules([raw])
-        assert 'rule 1' in str(info.value)
-        assert '`docs = true` needs source = "parent" and publish = true' in str(info.value)
-    with pytest.raises(ValueError, match="rule 1: `docs` must be true or false"):
-        parse_rules([{**ok, "docs": "yes"}])
-    assert "docs" in assets._RULE_KEYS
+    assert report.matches[3] == [] and report.matches[4] == []
 
 
-def test_constants_and_report_defaults():
-    assert assets.MANIFEST_FILENAME == "hard-assets.toml"
-    assert assets._PROMOTE_ACTIONS == ("carry", "archive", "drop", "exclude")
-    assert assets._SOURCES == ("build", "parent")
-    assert assets._REPRODUCED_PREFIXES == ("modules/",)
-    assert assets._GIT_TIMEOUT == 60
-    first, second = AssetReport(Path(".")), AssetReport(Path("."))
-    first.findings.append(1)
-    assert second.findings == [] and second.rules == [] and second.matches == {}
+# --- 12: docs ------------------------------------------------------------------------------------
+
+
+def test_docs_12_loads_on_a_published_parent_rule(tmp_path):
+    manifest = rule("a", source="parent", publish=True, docs=True) + rule("b")
+
+    assert [r.docs for r in load_manifest(manifest_tree(tmp_path, manifest))] == [True, False]
+    assert "docs" in _RULE_KEYS
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"source": "build", "publish": True},
+        {"source": "parent", "publish": False},
+        {"source": "parent", "publish": "plan"},
+        {"source": "parent"},
+    ],
+)
+def test_docs_12_needs_a_published_parent_rule(tmp_path, extra):
+    with pytest.raises(ValueError) as refused:
+        load_manifest(manifest_tree(tmp_path, rule("a", docs=True, **extra)))
+
+    assert "rule 1" in str(refused.value)
+    assert _DOCS_NEEDS in str(refused.value)
+
+
+def test_docs_12_is_a_boolean(tmp_path):
+    with pytest.raises(ValueError) as refused:
+        load_manifest(manifest_tree(tmp_path, rule("a", docs="yes")))
+
+    assert "rule 1: `docs` must be true or false" in str(refused.value)

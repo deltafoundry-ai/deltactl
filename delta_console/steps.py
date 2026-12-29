@@ -1,8 +1,4 @@
-"""A pure, profile-free step runner: phased, dry-run aware, resumable.
-
-It imports nothing from the console: a step is a name and a callable, and the runner records one
-`StepResult` per step, always, so a report never omits a step it did not run.
-"""
+"""A phased, resumable step runner. It knows nothing of what its steps do."""
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -15,13 +11,12 @@ PLANNED = "PLANNED"
 
 @dataclass
 class Step:
-    name: str
+    name: str  # "<phase>:<step>"
     run: Callable[[], str | None]
-    readonly: bool = False
+    readonly: bool = False  # runs even under a dry run
 
     @property
     def phase(self) -> str:
-        """The text before the first `:` of the name (the whole name when it holds none)."""
         return self.name.split(":", 1)[0]
 
 
@@ -34,45 +29,38 @@ class StepResult:
 
 @dataclass
 class RunResult:
-    steps: list = field(default_factory=list)
+    steps: list[StepResult] = field(default_factory=list)
     dry_run: bool = False
 
     @property
     def success(self) -> bool:
-        return not any(s.status == FAIL for s in self.steps)
+        return not any(step.status == FAIL for step in self.steps)
 
     @property
     def errors(self) -> list[str]:
         return [f"{s.name}: {s.detail}" for s in self.steps if s.status == FAIL]
 
     def status_of(self, name: str) -> str | None:
-        for s in self.steps:
-            if s.name == name:
-                return s.status
-        return None
+        return next((step.status for step in self.steps if step.name == name), None)
 
 
 def selectors(steps: list[Step]) -> list[str]:
-    """Each distinct phase in first-seen order, then every step name."""
-    phases: list[str] = []
-    for step in steps:
-        if step.phase not in phases:
-            phases.append(step.phase)
-    return [*phases, *(step.name for step in steps)]
+    """Every phase in first-seen order, then every step name."""
+    return [*dict.fromkeys(step.phase for step in steps), *(step.name for step in steps)]
 
 
 def _matches(steps: list[Step], selector: str) -> list[int]:
-    return [i for i, s in enumerate(steps) if selector in (s.name, s.phase)]
+    return [i for i, step in enumerate(steps) if selector in (step.name, step.phase)]
 
 
-def _resolve(steps: list[Step], selector: str, flag: str, *, last: bool) -> int:
-    found = _matches(steps, selector)
-    if not found:
-        raise ValueError(
-            f"unknown selector {selector!r} for {flag}: valid selectors are "
-            + ", ".join(selectors(steps))
-        )
-    return found[-1] if last else found[0]
+def _execute(step: Step, dry_run: bool) -> StepResult:
+    if dry_run and not step.readonly:
+        return StepResult(step.name, PLANNED)
+    try:
+        detail = step.run()
+    except Exception as exc:  # any failure of a step is its result, not the runner's
+        return StepResult(step.name, FAIL, str(exc))
+    return StepResult(step.name, PASS, detail or "")
 
 
 def run_steps(
@@ -83,46 +71,33 @@ def run_steps(
     resume_from: str | None = None,
     on_step: Callable[[StepResult], None] | None = None,
 ) -> RunResult:
-    """Run `steps` in order and record every one of them.
-
-    `resume_from` is the FIRST step a selector matches and `stop_after` the LAST. A FAIL halts the
-    run: every step after it is recorded as a SKIP with no detail.
-    """
-    start = 0
-    stop = len(steps) - 1
-    if resume_from is not None:
-        start = _resolve(steps, resume_from, "--resume-from", last=False)
-    if stop_after is not None:
-        stop = _resolve(steps, stop_after, "--stop-after", last=True)
-    if resume_from is not None and stop_after is not None and stop < start:
+    """Run the window of `steps` in order; the first failure skips the rest of it."""
+    valid = selectors(steps)
+    for selector in (resume_from, stop_after):
+        if selector is not None and selector not in valid:
+            raise ValueError(
+                f"unknown step selector {selector!r}; valid selectors: {', '.join(valid)}"
+            )
+    start = 0 if resume_from is None else _matches(steps, resume_from)[0]
+    end = len(steps) - 1 if stop_after is None else _matches(steps, stop_after)[-1]
+    if resume_from is not None and stop_after is not None and end < start:
         raise ValueError(
-            f"empty window: --stop-after {stop_after} ends before --resume-from {resume_from} starts"
+            f"nothing to run: --stop-after {stop_after} ends before --resume-from {resume_from}"
         )
 
     result = RunResult(dry_run=dry_run)
-
-    def record(name: str, status: str, detail: str = "") -> None:
-        entry = StepResult(name, status, detail)
-        result.steps.append(entry)
-        if on_step is not None:
-            on_step(entry)
-
     failed = False
     for index, step in enumerate(steps):
-        if failed:
-            record(step.name, SKIP)
-        elif index < start:
-            record(step.name, SKIP, f"before --resume-from {resume_from}")
-        elif index > stop:
-            record(step.name, SKIP, f"after --stop-after {stop_after}")
-        elif dry_run and not step.readonly:
-            record(step.name, PLANNED)
+        if index < start:
+            outcome = StepResult(step.name, SKIP, f"before --resume-from {resume_from}")
+        elif index > end:
+            outcome = StepResult(step.name, SKIP, f"after --stop-after {stop_after}")
+        elif failed:
+            outcome = StepResult(step.name, SKIP)
         else:
-            try:
-                detail = step.run()
-            except Exception as exc:  # noqa: BLE001 - a step's failure is its result
-                failed = True
-                record(step.name, FAIL, str(exc))
-            else:
-                record(step.name, PASS, "" if detail is None else str(detail))
+            outcome = _execute(step, dry_run)
+            failed = outcome.status == FAIL
+        result.steps.append(outcome)
+        if on_step is not None:
+            on_step(outcome)
     return result

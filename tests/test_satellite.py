@@ -1,9 +1,10 @@
-"""The satellite manifest and the `promote satellite` engine, on real temporary git repositories.
+"""The satellite manifest, the promotion core, the build's records and the releases, one test per
+carried case.
 
-No push, no suite, no container: every fixture is a satellite and a closed build of it, by value.
+Every test runs on real git repositories: a satellite, and a closed build of it under a framework
+root's `data/`.
 """
 
-import ast
 import os
 import shutil
 import subprocess
@@ -13,2612 +14,3064 @@ from pathlib import Path
 import pytest
 
 from delta_console import satellite
+from delta_console.assets import MANIFEST_FILENAME, AssetRule, parse_rules
+from delta_console.assets import classify, tracked_paths
+from delta_console.build_records import CLOSE_PACKET_TRAILER, SUPERSEDED_BY_TRAILER
+from delta_console.build_records import accepted_fail, gate_result, satellite_root
+from delta_console.cli import main
+from delta_console.layout import boundary_violations, coverage_violations, read_contracts
+from delta_console.layout import read_layout, tracked_files
+from delta_console.promote_build import PROMOTED_BUILD_TRAILER, is_build_run_state
 from delta_console.satellite import (
-    BuildRecords,
-    CarryFile,
-    SatelliteManifest,
-    SatellitePromotion,
+    Claim,
+    DocsChange,
+    DocsRelease,
+    Publish,
+    Release,
+    apply_docs_release,
     apply_promotion,
+    apply_publish,
     apply_records,
+    apply_release,
     build_dir_of,
-    build_owned,
+    claim_tokens,
+    plan_docs_release,
+    plan_release,
     load_satellite_manifest,
     manifest_at,
     parse_satellite_manifest,
+    plan_carry_into,
     plan_promotion,
+    plan_publish,
     plan_records,
     plan_records_commit,
     plan_source,
-    promotion_message,
     read_plan_source,
 )
-from tests.gitrepo import git, head, snapshot, status
+from delta_console.seed import carried_changes
+from tests.gitrepo import git, head, init_repo, snapshot, status
 
 BUILD = "b1"
+_REAL_RUN = subprocess.run  # a test's own push: the console's own runs are guarded below
 
-RULES = """
+RECORDS_RULE = """
 [[rule]]
 paths = [".ai/reports/builds/**"]
 promote = "carry"
 source = "parent"
 publish = false
 reason = "a build's records stay private"
+"""
 
+OWN_RULE = """
 [[rule]]
-paths = ["README.md", "hard-assets.toml", "tests/test_parent_only.py", "scripts/**", ".ai/**", "docs/**"]
+paths = ["README.md", "hard-assets.toml", "scripts/**", "tests/test_parent_only.py", "pkg/ax.py", "docs/**", ".ai/**"]
 promote = "carry"
 source = "parent"
 publish = false
 reason = "the repository's own"
-
-[[rule]]
-paths = ["pkg/**", "delta_console/**", "tests/test_*.py", "bin/**"]
-promote = "drop"
-source = "build"
-publish = true
-reason = "the build's"
 """
 
-MANIFEST = '[satellite]\nthreshold = "v1"\n' + RULES
+BUILT_RULE = """
+[[rule]]
+paths = ["delta_console/**", "pkg/**", "tests/**"]
+promote = "drop"
+publish = true
+reason = "built"
+"""
 
-SAT_FILES = {
-    "hard-assets.toml": MANIFEST,
-    "README.md": "sat readme\n",
-    "tests/test_parent_only.py": "parent\n",
-    "pkg/replace.py": "old\n",
-    "pkg/gone.py": "gone\n",
-    "pkg/same.py": "same\n",
+MANIFEST = '[satellite]\nthreshold = "v1"\n' + RECORDS_RULE + OWN_RULE + BUILT_RULE
+
+REPO_FILES = {
+    "README.md": "repo readme\n",
+    "delta_console/a.py": "A = 1\n",
+    "delta_console/old.py": "OLD = 1\n",
+    "delta_console/same.py": "SAME = 1\n",
+    "tests/test_parent_only.py": "# the repository's\n",
+    "docs/guide.md": "guide\n",
+    ".ai/_directives/Alpha.md": "# Alpha\n",
 }
 
 BUILD_FILES = {
     "README.md": "build readme\n",
-    "scripts/build_only.sh": "echo build\n",
-    "tests/test_parent_only.py": "build's own\n",
-    "pkg/replace.py": "new\n",
-    "pkg/same.py": "same\n",
-    "pkg/added.py": "added\n",
-    ".ai/foreman_state.json": "{}\n",
-    ".claude/run1.jsonl": "{}\n",
+    "delta_console/a.py": "A = 2\n",
+    "delta_console/new.py": "NEW = 1\n",
+    "delta_console/same.py": "SAME = 1\n",
+    "tests/test_parent_only.py": "# the build's\n",
+    "scripts/build_only.sh": "exit 0\n",
+    ".claude/run.jsonl": "{}\n",
 }
 
-
-
-def init_repo(path: Path, *, commit: bool = True) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    git(path, "init", "-b", "main")
-    git(path, "config", "user.name", "Test")
-    git(path, "config", "user.email", "test@example.invalid")
-    if commit:
-        (path / "README.md").write_text("base\n")
-        git(path, "add", "README.md")
-        git(path, "commit", "-m", "initial commit")
-    return path
-
-def put(root: Path, rel: str, value) -> None:
-    target = root / rel
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.is_symlink() or target.exists():
-        target.unlink()
-    if isinstance(value, tuple) and value[0] == "link":
-        os.symlink(value[1], target)
-    elif isinstance(value, tuple) and value[0] == "exec":
-        target.write_text(value[1])
-        target.chmod(0o755)
-    elif isinstance(value, bytes):
-        target.write_bytes(value)
-    else:
-        target.write_text(value)
-
-
-def commit_all(root: Path, message: str) -> str:
-    git(root, "add", "-A")
-    git(root, "commit", "--allow-empty", "-m", message)
-    return head(root)
-
-
-def trailer_commit(root: Path, subject: str, trailer: str | None = None) -> str:
-    args = ["commit", "--allow-empty", "-m", subject]
-    if trailer:
-        args += ["-m", trailer]
-    git(root, *args)
-    return head(root)
-
-
-@dataclass
-class World:
-    fw: Path
-    sat: Path
-    bd: Path
-    build: str
-    source: str
-
-
-def make_world(
-    tmp_path: Path,
-    *,
-    build: str = BUILD,
-    sat_files: dict | None = None,
-    build_files: dict | None = None,
-    plans: tuple = ("Alpha",),
-    gates: dict | None = None,
-    close: bool = True,
-    source_root: bool = True,
-    carried: list | None = None,
-) -> World:
-    fw = tmp_path / "fw"
-    sat = init_repo(tmp_path / "sat", commit=False)
-    for rel, value in {**SAT_FILES, **(sat_files or {})}.items():
-        if value is not None:
-            put(sat, rel, value)
-    for stem, text in (gates or {}).items():
-        put(sat, f".ai/reports/GATE_{stem}_{build}.md", text)
-    source = commit_all(sat, "satellite base")
-    if close:
-        trailer_commit(sat, f"close {build}", f"Close-Packet: {build}")
-
-    bd = init_repo(fw / "data" / build, commit=False)
-    for rel, value in {**BUILD_FILES, **(build_files or {})}.items():
-        if value is not None:
-            put(bd, rel, value)
-    if source_root:
-        put(bd, ".ai/source_root", str(sat))
-    commit_all(bd, "build work")
-    if carried:
-        lines = [
-            f"{git(bd, 'hash-object', rel).stdout.strip()}  {rel}\n" for rel in carried
-        ]
-        put(bd, ".ai/carried", "".join(lines))
-        commit_all(bd, "carried")
-    for stem in plans:
-        trailer_commit(bd, f"plan: {stem}", f"Source-Commit: {source}")
-    return World(fw=fw, sat=sat, bd=bd, build=build, source=source)
-
-
-def plan(w: World) -> SatellitePromotion:
-    return plan_promotion(w.fw, w.build, w.sat)
-
-
-def refused(w: World, text: str) -> str:
-    before = snapshot(w.sat)
-    with pytest.raises(ValueError) as caught:
-        plan(w)
-    assert text in str(caught.value)
-    assert snapshot(w.sat) == before
-    return str(caught.value)
-
-
-def status_all(repo: Path) -> str:
-    raw = git(repo, "status", "--porcelain", "-z", "--untracked-files=all").stdout
-    return "".join(f"{entry}\n" for entry in raw.split("\0") if entry)
-
-
-def tree_paths(repo: Path, rev: str = "HEAD") -> list[str]:
-    return git(repo, "ls-tree", "-r", "--name-only", rev).stdout.split()
-
-
-def contract(owned: list[str], consumed: list[str] | None = None) -> str:
-    fence = "```"
-    text = "## 8.1 Owned\n\n" + fence + "\n" + "".join(f"{p}\n" for p in owned) + fence + "\n"
-    if consumed is not None:
-        text += "\n## 8.2 Consumed\n\n" + fence + "\n" + "".join(f"{c}\n" for c in consumed) + fence + "\n"
-    return text
-
-
-ALPHA = contract(["delta_console/a.py", "tests/test_a.py"])
-BETA = contract(["delta_console/b.py"])
-
-
-def layout_world(tmp_path: Path, *, beta=BETA, build_extra=None, plans=("Alpha",)) -> World:
-    return make_world(
-        tmp_path,
-        sat_files={
-            ".ai/_directives/Alpha.contract.md": ALPHA,
-            ".ai/_directives/Beta.contract.md": beta,
-        },
-        build_files={
-            "delta_console/a.py": "def f():\n    return 1\n",
-            "tests/test_a.py": "x = 1\n",
-            "delta_console/b.py": "y = 1\n",
-            "tests/test_parent_only.py": None,
-            **(build_extra or {}),
-        },
-        plans=plans,
-    )
-
-
-# --- The module ------------------------------------------------------------------------------
-
-
-def test_module_is_rich_free():
-    tree = ast.parse(Path(satellite.__file__).read_text(encoding="utf-8"))
-    names = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            names += [a.name for a in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            names.append(node.module or "")
-    assert not [n for n in names if n == "rich" or n.startswith("rich.")]
-
-
-def test_constants():
-    assert satellite.SATELLITE_TABLE == "satellite"
-    assert satellite.RECORDS_DIR == ".ai/reports/builds"
-    assert satellite.PROMOTED_BUILD_TRAILER == "Promoted-Build"
-    assert satellite.PLAN_SOURCE_TRAILER == "Plan-Source"
-
-
-# --- 1: the manifest -------------------------------------------------------------------------
-
-
-def test_1_manifest_defaults(tmp_path):
-    m = parse_satellite_manifest(MANIFEST)
-    assert (m.branch, m.release, m.claims) == ("main", "release", ("README.md",))
-    assert (m.published_branch, m.name, m.license, m.release_remote) == ("release", "", "", "")
-    assert [r.index for r in m.rules] == [1, 2, 3]
-
-
-def test_1_manifest_keeps_named_values():
-    m = parse_satellite_manifest(
-        '[satellite]\nthreshold = "v1"\nbranch = "trunk"\nrelease = "stable"\n'
-        'claims = ["a.md", "docs/b.md"]\nrelease_remote = "origin"\n' + RULES
-    )
-    assert (m.branch, m.release, m.claims, m.release_remote) == (
-        "trunk", "stable", ("a.md", "docs/b.md"), "origin",
-    )
-    assert isinstance(m.claims, tuple)
-
-
-def test_1_release_stable_without_published_branch_gives_stable():
-    m = parse_satellite_manifest('[satellite]\nthreshold = "v"\nrelease = "stable"\n' + RULES)
-    assert m.published_branch == "stable"
-
-
-def test_1_published_branch_is_kept_when_named():
-    m = parse_satellite_manifest('[satellite]\nthreshold = "v"\npublished_branch = "pub"\n' + RULES)
-    assert m.published_branch == "pub"
-
-
-def test_1_constructor_defaults():
-    m = SatelliteManifest([], "t")
-    assert (m.published_branch, m.claims, m.license, m.release_remote) == ("release", ("README.md",), "", "")
-    assert SatelliteManifest([], "t", claims=["x"]).claims == ("x",)
-
-
-def _rule(**kw) -> str:
-    fields = {"paths": '["x/**"]', "promote": '"drop"', "source": '"build"', "publish": "true", "reason": '"r"'}
-    fields.update(kw)
-    return "[[rule]]\n" + "".join(f"{k} = {v}\n" for k, v in fields.items() if v is not None)
-
-
-HEAD_TABLE = '[satellite]\nthreshold = "v1"\n'
-
-REFUSALS = {
-    "invalid-toml": ("[satellite\n", "TOML"),
-    "unknown-top-level": (HEAD_TABLE + "[other]\na = 1\n", "other"),
-    "no-satellite-table": (_rule(), "not a satellite's manifest"),
-    "no-threshold": ("[satellite]\n" + _rule(), "threshold"),
-    "blank-threshold": ('[satellite]\nthreshold = " "\n' + _rule(), "threshold"),
-    "unknown-key": (HEAD_TABLE + "color = 1\n" + _rule(), "color"),
-    "branch-equals-release": (HEAD_TABLE + 'branch = "x"\nrelease = "x"\n' + _rule(), "branch"),
-    "blank-branch": (HEAD_TABLE + 'branch = " "\n' + _rule(), "branch"),
-    "blank-release": (HEAD_TABLE + 'release = ""\n' + _rule(), "release"),
-    "claims-string": (HEAD_TABLE + 'claims = "README.md"\n' + _rule(), "claims"),
-    "claims-empty": (HEAD_TABLE + "claims = []\n" + _rule(), "claims"),
-    "claims-absolute": (HEAD_TABLE + 'claims = ["/etc/x"]\n' + _rule(), "claims"),
-    "claims-traversal": (HEAD_TABLE + 'claims = ["a/../b"]\n' + _rule(), "claims"),
-    "claims-blank-item": (HEAD_TABLE + 'claims = [" "]\n' + _rule(), "claims"),
-    "blank-published-branch": (HEAD_TABLE + 'published_branch = " "\n' + _rule(), "published_branch"),
-    "blank-release-remote": (HEAD_TABLE + 'release_remote = ""\n' + _rule(), "[satellite] release_remote must be a non-blank string"),
-    "rule-without-publish": (HEAD_TABLE + _rule(publish=None), "rule 1: a satellite rule must state publish"),
-    "archive": (HEAD_TABLE + _rule(promote='"archive"'), "rule 1"),
-    "exclude": (HEAD_TABLE + _rule(promote='"exclude"'), "rule 1"),
-    "drop-with-parent-source": (HEAD_TABLE + _rule(source='"parent"'), "rule 1"),
-    "carry-with-default-source": (HEAD_TABLE + _rule(promote='"carry"', source=None), "rule 1"),
-    "second-rule-is-numbered": (HEAD_TABLE + _rule() + _rule(publish=None), "rule 2"),
-}
-
-
-@pytest.mark.parametrize("text, needle", REFUSALS.values(), ids=REFUSALS.keys())
-def test_1_manifest_refusal(text, needle):
-    with pytest.raises(ValueError) as caught:
-        parse_satellite_manifest(text)
-    assert needle in str(caught.value)
-
-
-def test_1_publish_may_be_plan():
-    m = parse_satellite_manifest(HEAD_TABLE + _rule(publish='"plan"'))
-    assert m.rules[0].publish == "plan"
-
-
-def test_build_owned():
-    m = parse_satellite_manifest(MANIFEST)
-    assert build_owned(m.rules[2]) is True
-    assert build_owned(m.rules[1]) is False
-    assert build_owned(None) is False
-
-
-def test_47_name():
-    assert parse_satellite_manifest('[satellite]\nthreshold = "v"\nname = "directive-loop"\n' + RULES).name == "directive-loop"
-    assert parse_satellite_manifest(MANIFEST).name == ""
-    with pytest.raises(ValueError, match="name"):
-        parse_satellite_manifest('[satellite]\nthreshold = "v"\nname = " "\n' + RULES)
-
-
-def test_77_license():
-    assert parse_satellite_manifest('[satellite]\nthreshold = "v"\nlicense = "Apache-2.0"\n' + RULES).license == "Apache-2.0"
-    assert parse_satellite_manifest(MANIFEST).license == ""
-    with pytest.raises(ValueError) as caught:
-        parse_satellite_manifest('[satellite]\nthreshold = "v"\nlicense = " "\n' + RULES)
-    assert "[satellite] license must be a non-blank string" in str(caught.value)
-
-
-def test_57_manifest_at_without_a_manifest(tmp_path):
-    repo = init_repo(tmp_path / "r")
-    with pytest.raises(FileNotFoundError, match="no hard-assets.toml at"):
-        manifest_at(repo, head(repo))
-
-
-def test_57_manifest_at_reads_the_commit_not_the_tree(tmp_path):
-    repo = init_repo(tmp_path / "r")
-    put(repo, "hard-assets.toml", MANIFEST)
-    first = commit_all(repo, "m")
-    put(repo, "hard-assets.toml", MANIFEST.replace("v1", "v2"))
-    assert manifest_at(repo, first).threshold == "v1"
-
-
-def test_66_load_reads_the_working_tree_not_head(tmp_path):
-    w = make_world(tmp_path)
-    assert load_satellite_manifest(w.sat).threshold == "v1"
-    (w.sat / "hard-assets.toml").unlink()
-    with pytest.raises(FileNotFoundError):
-        load_satellite_manifest(w.sat)
-    with pytest.raises(FileNotFoundError):
-        plan(w)
-
-
-# --- 62: refusal 1 ---------------------------------------------------------------------------
-
-
-def test_62_no_build_directory(tmp_path):
-    w = make_world(tmp_path)
-    with pytest.raises(ValueError) as caught:
-        plan_promotion(w.fw, "ghost", w.sat)
-    assert str(caught.value) == f"no build ghost under {w.fw}/data/"
-
-
-@pytest.mark.parametrize("name", ["", ".", "..", "a/b", "../b1"])
-def test_8_refusal_1_a_path_given_for_a_name(tmp_path, name):
-    w = make_world(tmp_path)
-    before = snapshot(w.sat)
-    with pytest.raises(ValueError):
-        build_dir_of(w.fw, name)
-    with pytest.raises(ValueError):
-        plan_promotion(w.fw, name, w.sat)
-    assert snapshot(w.sat) == before
-
-
-def test_build_dir_of_a_file_is_not_a_build(tmp_path):
-    (tmp_path / "data").mkdir()
-    (tmp_path / "data" / "f").write_text("x")
-    with pytest.raises(ValueError, match="no build f under"):
-        build_dir_of(tmp_path, "f")
-    assert build_dir_of(make_world(tmp_path / "w").fw, BUILD).name == BUILD
-
-
-# --- 2 to 8: the carry -----------------------------------------------------------------------
-
-
-def test_3_a_promotion_carries_build_owned_paths_only(tmp_path):
-    w = make_world(tmp_path)
-    put(w.sat, "scripts/loose a.sh", "mine\n")
-    close = head(w.sat)
-    p = plan(w)
-    assert [c.path for c in p.added] == ["pkg/added.py"]
-    assert [c.path for c in p.replaced] == ["pkg/replace.py"]
-    assert p.deleted == ["pkg/gone.py"]
-    assert p.unchanged == ["pkg/same.py"]
-    assert p.untracked == ["scripts/loose a.sh"]
-    sha = apply_promotion(p)
-    assert head(w.sat) == sha
-    assert git(w.sat, "rev-parse", "HEAD^").stdout.strip() == close
-    assert (w.sat / "pkg/replace.py").read_text() == "new\n"
-    assert (w.sat / "pkg/added.py").read_text() == "added\n"
-    assert not (w.sat / "pkg/gone.py").exists()
-    assert (w.sat / "README.md").read_text() == "sat readme\n"
-    assert (w.sat / "tests/test_parent_only.py").read_text() == "parent\n"
-    assert not (w.sat / "scripts/build_only.sh").exists()
-    assert not (w.sat / ".claude").exists()
-    assert not (w.sat / ".ai/foreman_state.json").exists()
-    assert status_all(w.sat) == "?? scripts/loose a.sh\n"
-    assert "scripts/loose a.sh" not in tree_paths(w.sat)
-    assert (w.sat / "scripts/loose a.sh").read_text() == "mine\n"
-
-
-def test_3_a_build_path_that_reads_as_a_glob_is_carried(tmp_path):
-    w = make_world(tmp_path, build_files={"pkg/[ab]x.py": "glob\n"})
-    put(w.sat, "pkg/ax.py", "untracked repository copy\n")
-    # pkg/ax.py is build-owned, so an untracked one is refused; a repository-owned twin is the case
-    put(w.sat, "docs/[ab]x.md", "x\n")
-    (w.sat / "pkg/ax.py").unlink()
-    p = plan(w)
-    apply_promotion(p)
-    assert "pkg/[ab]x.py" in tree_paths(w.sat)
-    assert status_all(w.sat) == "?? docs/[ab]x.md\n"
-
-
-def test_3_a_glob_named_build_path_stages_no_neighbour(tmp_path):
-    w = make_world(tmp_path, sat_files={"docs/ax.md": "x\n"}, build_files={"docs/[ab]x.md": "g\n"})
-    put(w.sat, "docs/bx.md", "untracked\n")
-    p = plan(w)
-    apply_promotion(p)
-    assert "docs/bx.md" not in tree_paths(w.sat)
-    assert status_all(w.sat) == "?? docs/bx.md\n"
-
-
-def test_4_the_message_is_the_template(tmp_path):
-    w = make_world(tmp_path, gates={"Alpha": "**Overall Result:** PASS\n"})
-    p = plan(w)
-    apply_promotion(p)
-    body = git(w.sat, "log", "-1", "--format=%B").stdout
-    build_head = head(w.bd)
-    close = git(w.sat, "rev-parse", "HEAD^").stdout.strip()
-    assert body.rstrip("\n").split("\n") == [
-        f"promote: {BUILD}'s build-owned paths",
-        "",
-        f"Build: {BUILD}, HEAD {build_head}.",
-        f"Planned from: Alpha {w.source}.",
-        f"Gates: GATE_Alpha_{BUILD}.md PASS.",
-        f"Close packet: {close}.",
-        "Threshold: v1.",
-        "Carried: 1 added, 1 replaced, 1 deleted, 1 unchanged.",
-        "Records: none.",
-        "",
-        f"Plan-Source: {w.source}",
-        f"Promoted-Build: {BUILD}",
-    ]
-    fmt = "%(trailers:key={},valueonly)"
-    assert git(w.sat, "log", "-1", "--format=" + fmt.format("Promoted-Build")).stdout.strip() == BUILD
-    assert git(w.sat, "log", "-1", "--format=" + fmt.format("Plan-Source")).stdout.strip() == w.source
-
-
-def test_4_a_plan_commit_without_a_trailer_reads_not_recorded(tmp_path):
-    w = make_world(tmp_path, plans=())
-    trailer_commit(w.bd, "plan: Alpha")
-    p = plan(w)
-    assert p.planned_from == [("Alpha", None)]
-    assert p.plan_source is None
-    assert "Planned from: Alpha not recorded." in p.message()
-    assert "Plan-Source" not in p.message()
-    assert p.plan_source_why == "Alpha records no Source-Commit"
-
-
-def test_4_promotion_message_with_nothing_recorded():
-    text = promotion_message("b", "h" * 40, [], [], "c" * 40, "v1", "0 added", None)
-    lines = text.split("\n")
-    assert "Planned from: not recorded" in lines
-    assert "Gates: none recorded" in lines
-    assert not any(line.startswith("Records:") for line in lines)
-    assert lines[-3:] == ["", "Promoted-Build: b", ""]
-    assert "Plan-Source" not in text
-    with_records = promotion_message("b", "h", [], [], "c", "v1", "s", "S", records="none")
-    assert "Records: none." in with_records.split("\n")
-    assert with_records.rstrip("\n").endswith("Plan-Source: S\nPromoted-Build: b")
-
-
-def test_4_an_accepted_fail_reads_accepted_by_the_operator(tmp_path):
-    report = "**Overall Result:** FAIL\n**Accepted by the Operator:** known flake\n"
-    w = make_world(tmp_path, gates={"Alpha": report})
-    assert plan(w).gates == [(f"GATE_Alpha_{BUILD}.md", "FAIL (accepted by the Operator: known flake)")]
-
-
-def test_46_gates_sorted_by_report_name_not_plan_order(tmp_path):
-    ok = "**Overall Result:** PASS\n"
-    w = make_world(tmp_path, plans=("Beta", "Alpha"), gates={"Alpha": ok, "Beta": ok})
-    p = plan(w)
-    assert p.gates == [(f"GATE_Alpha_{BUILD}.md", "PASS"), (f"GATE_Beta_{BUILD}.md", "PASS")]
-    assert f"Gates: GATE_Alpha_{BUILD}.md PASS; GATE_Beta_{BUILD}.md PASS." in p.message()
-    assert [stem for stem, _ in p.planned_from] == ["Beta", "Alpha"]
-
-
-def test_53_unaccepted_fail_reads_plain_fail(tmp_path):
-    w = make_world(tmp_path, gates={"Alpha": "**Overall Result:** FAIL\n"})
-    p = plan(w)
-    assert p.gates == [(f"GATE_Alpha_{BUILD}.md", "FAIL")]
-    assert f"Gates: GATE_Alpha_{BUILD}.md FAIL." in p.message().split("\n")
-
-
-def test_5_executable_bit_and_link_travel(tmp_path):
-    w = make_world(
-        tmp_path,
-        sat_files={"pkg/mode.sh": "same\n"},
-        build_files={
-            "bin/run.sh": ("exec", "#!/bin/sh\n"),
-            "bin/link": ("link", "run.sh"),
-            "pkg/mode.sh": ("exec", "same\n"),
-        },
-    )
-    p = plan(w)
-    assert {c.path for c in p.added} == {"pkg/added.py", "bin/run.sh", "bin/link"}
-    assert {c.path for c in p.replaced} == {"pkg/mode.sh", "pkg/replace.py"}
-    apply_promotion(p)
-    modes = git(w.sat, "ls-files", "-s", "bin", "pkg/mode.sh").stdout
-    assert (w.sat / "bin/link").is_symlink() and os.readlink(w.sat / "bin/link") == "run.sh"
-    assert os.access(w.sat / "bin/run.sh", os.X_OK)
-    index = {line.split("\t")[1]: line.split()[0] for line in modes.strip().split("\n")}
-    assert index == {"bin/link": "120000", "bin/run.sh": "100755", "pkg/mode.sh": "100755"}
-    assert status(w.sat) == ""
-
-
-def test_56a_executable_in_repository_not_in_build_is_replaced(tmp_path):
-    w = make_world(
-        tmp_path,
-        sat_files={"pkg/x.sh": ("exec", "same\n")},
-        build_files={"pkg/x.sh": "same\n"},
-    )
-    p = plan(w)
-    assert "pkg/x.sh" in [c.path for c in p.replaced]
-    apply_promotion(p)
-    assert git(w.sat, "ls-files", "-s", "pkg/x.sh").stdout.split()[0] == "100644"
-
-
-def test_56b_mode_and_link_replace_each_way(tmp_path):
-    w = make_world(
-        tmp_path,
-        sat_files={"pkg/t": "t", "pkg/l": ("link", "t"), "pkg/t2": "t"},
-        build_files={"pkg/t": ("link", "t"), "pkg/l": "t", "pkg/t2": "t", "pkg/same_link": ("link", "q")},
-    )
-    p = plan(w)
-    assert {c.path for c in p.replaced} == {"pkg/t", "pkg/l", "pkg/replace.py"}
-    assert "pkg/t2" in p.unchanged
-    apply_promotion(p)
-    assert (w.sat / "pkg/t").is_symlink()
-    assert not (w.sat / "pkg/l").is_symlink() and (w.sat / "pkg/l").read_text() == "t"
-    assert status(w.sat) == ""
-
-
-def test_56_a_link_equals_a_link_with_the_same_target_only(tmp_path):
-    w = make_world(
-        tmp_path,
-        sat_files={"pkg/a": ("link", "t"), "pkg/b": ("link", "t")},
-        build_files={"pkg/a": ("link", "t"), "pkg/b": ("link", "other")},
-    )
-    p = plan(w)
-    assert "pkg/a" in p.unchanged
-    assert "pkg/b" in [c.path for c in p.replaced]
-
-
-def test_6_a_run_log_no_rule_classifies_is_neither_refused_nor_carried(tmp_path):
-    w = make_world(tmp_path)
-    assert ".claude/run1.jsonl" in git(w.bd, "ls-files").stdout
-    p = plan(w)
-    carried = {c.path for c in [*p.added, *p.replaced]} | set(p.deleted) | set(p.unchanged)
-    assert not [path for path in carried if path.startswith(".claude")]
-
-
-def test_7_an_identical_build_still_commits_with_the_trailer(tmp_path):
-    w = make_world(
-        tmp_path,
-        sat_files={"pkg/replace.py": "new\n", "pkg/added.py": "added\n", "pkg/gone.py": None},
-        build_files={},
-    )
-    put(w.sat, "scripts/loose.sh", "x\n")
-    p = plan(w)
-    assert (p.added, p.replaced, p.deleted) == ([], [], [])
-    sha = apply_promotion(p)
-    assert git(w.sat, "log", "-1", "--format=%(trailers:key=Promoted-Build,valueonly)").stdout.strip() == BUILD
-    assert head(w.sat) == sha
-    assert status_all(w.sat) == "?? scripts/loose.sh\n"
-    assert "scripts/loose.sh" not in tree_paths(w.sat)
-
-
-def test_55_deleted_paths_leave_no_empty_directory(tmp_path):
-    w = make_world(tmp_path, sat_files={"pkg/sub/deep/only.py": "x\n"})
-    p = plan(w)
-    assert "pkg/sub/deep/only.py" in p.deleted
-    apply_promotion(p)
-    assert not (w.sat / "pkg/sub").exists()
-    assert (w.sat / "pkg").is_dir()
-
-
-def test_65_untracked_scratch_in_the_build_does_not_refuse(tmp_path):
-    w = make_world(tmp_path)
-    put(w.bd, "scratch.txt", "x\n")
-    assert plan(w).build == BUILD
-
-
-def test_63_staging_is_one_literal_add_then_the_commit(tmp_path, monkeypatch):
-    w = make_world(tmp_path, build_files={"pkg/[ab]x.py": "g\n"})
-    p = plan(w)
-    calls = []
-    real = subprocess.run
-
-    def spy(argv, *args, **kwargs):
-        calls.append((list(argv), kwargs.get("input")))
-        return real(argv, *args, **kwargs)
-
-    monkeypatch.setattr(satellite.subprocess, "run", spy)
-    apply_promotion(p)
-    wanted = [c for c in calls if c[0][1] in ("add", "commit")]
-    assert [c[0] for c in wanted] == [
-        ["git", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
-        ["git", "commit", "--allow-empty", "-F", "-"],
-    ]
-    pathspecs = wanted[0][1].split(b"\0")
-    assert b":(literal)pkg/[ab]x.py" in pathspecs
-    assert all(spec.startswith(b":(literal)") for spec in pathspecs)
-
-
-def test_7_with_no_touched_path_there_is_no_git_add(tmp_path, monkeypatch):
-    w = make_world(tmp_path, sat_files={"pkg/replace.py": "new\n", "pkg/gone.py": None})
-    p = plan(w)
-    p.added, p.replaced, p.deleted = [], [], []
-    p.records = BuildRecords(BUILD, w.sat, f"{satellite.RECORDS_DIR}/{BUILD}")
-    calls = []
-    real = subprocess.run
-    monkeypatch.setattr(
-        satellite.subprocess, "run", lambda argv, *a, **k: (calls.append(list(argv)), real(argv, *a, **k))[1]
-    )
-    apply_promotion(p)
-    assert not [c for c in calls if c[1] == "add"]
-    assert [c for c in calls if c[1] == "commit"]
-
-
-def test_10_apply_promotion_works_with_the_build_deleted(tmp_path):
-    w = make_world(tmp_path)
-    p = plan(w)
-    shutil.rmtree(w.bd)
-    apply_promotion(p)
-    assert (w.sat / "pkg/replace.py").read_text() == "new\n"
-    assert status(w.sat) == ""
-
-
-# --- 8 and 50 to 52: the refusals ------------------------------------------------------------
-
-
-def test_8_no_source_record(tmp_path):
-    refused(make_world(tmp_path, source_root=False), "not a satellite build")
-
-
-def test_8_another_source(tmp_path):
-    w = make_world(tmp_path)
-    other = tmp_path / "elsewhere"
-    other.mkdir()
-    put(w.bd, ".ai/source_root", str(other))
-    commit_all(w.bd, "retarget")
-    refused(w, f"was built from {other}")
-
-
-def test_8_no_close_packet(tmp_path):
-    refused(make_world(tmp_path, close=False), f"no Close-Packet: {BUILD} commit")
-
-
-def test_8_a_superseded_build(tmp_path):
-    w = make_world(tmp_path)
-    trailer_commit(w.sat, "supersede", f"Close-Packet: {BUILD}\nSuperseded-By: b2")
-    message = refused(w, "b2")
-    assert BUILD in message
-
-
-def test_8_another_branch(tmp_path):
-    w = make_world(tmp_path)
-    git(w.sat, "checkout", "-q", "-b", "feature")
-    refused(w, "is on feature, not its working branch main")
-
-
-def test_8_a_modified_tracked_file(tmp_path):
-    w = make_world(tmp_path)
-    put(w.sat, "README.md", "edited\n")
-    refused(w, "is not clean:  M README.md")
-
-
-def test_8_a_staged_new_file_under_a_repository_owned_path(tmp_path):
-    w = make_world(tmp_path)
-    put(w.sat, "scripts/new.sh", "x\n")
-    git(w.sat, "add", "scripts/new.sh")
-    refused(w, "is not clean: A  scripts/new.sh")
-
-
-def test_8_an_untracked_file_under_a_build_owned_path(tmp_path):
-    w = make_world(tmp_path)
-    put(w.sat, "pkg/fresh.py", "x\n")
-    refused(w, "is not clean: untracked under build-owned paths: pkg/fresh.py")
-
-
-def test_8_an_untracked_file_no_rule_classifies(tmp_path):
-    w = make_world(tmp_path)
-    put(w.sat, "stray.txt", "x\n")
-    refused(w, "is not clean: untracked, and no rule of hard-assets.toml classifies: stray.txt")
-
-
-def test_8_refusal_4_lists_join_with_comma_space(tmp_path):
-    w = make_world(tmp_path)
-    put(w.sat, "README.md", "edited\n")
-    put(w.sat, "hard-assets.toml", MANIFEST + "# edit\n")
-    refused(w, "is not clean:  M README.md,  M hard-assets.toml")
-    git(w.sat, "checkout", "--", "README.md", "hard-assets.toml")
-    put(w.sat, "delta_console/loose_a.py", "x\n")
-    put(w.sat, "delta_console/loose_b.py", "x\n")
-    refused(w, "delta_console/loose_a.py, delta_console/loose_b.py")
-    shutil.rmtree(w.sat / "delta_console")
-    put(w.sat, "stray-a.txt", "x\n")
-    put(w.sat, "stray-b.txt", "x\n")
-    refused(w, "stray-a.txt, stray-b.txt")
-
-
-def test_50_status_columns(tmp_path):
-    w = make_world(tmp_path)
-    put(w.sat, "README.md", "edited\n")
-    refused(w, "is not clean:  M README.md")
-    git(w.sat, "add", "README.md")
-    message = refused(w, "is not clean: M  README.md")
-    assert "is not clean:  M" not in message
-
-
-def test_8_a_dirty_build(tmp_path):
-    w = make_world(tmp_path)
-    put(w.bd, "pkg/replace.py", "dirty\n")
-    refused(w, "uncommitted")
-
-
-def test_8_an_unclassified_path_in_the_build(tmp_path):
-    w = make_world(tmp_path, build_files={"loose.txt": "x\n"})
-    refused(w, "loose.txt (build)")
-
-
-def test_8_an_unclassified_path_in_the_repository(tmp_path):
-    w = make_world(tmp_path, sat_files={"loose.txt": "x\n"})
-    refused(w, "loose.txt (repository)")
-
-
-def test_51_refusal_5_counts_only_this_build(tmp_path):
-    w = make_world(tmp_path, close=False)
-    trailer_commit(w.sat, "close other", "Close-Packet: other")
-    refused(w, f"no Close-Packet: {BUILD} commit")
-
-
-def test_64_the_newest_close_packet_wins_over_a_superseded_older_one(tmp_path):
-    w = make_world(tmp_path)
-    trailer_commit(w.sat, "supersede", f"Close-Packet: {BUILD}\nSuperseded-By: b2")
-    git(w.sat, "commit", "--allow-empty", "-m", "close again", "-m", f"Close-Packet: {BUILD}")
-    newer = head(w.sat)
-    p = plan(w)
-    assert p.close_packet == newer
-
-
-def test_52a_another_branch_wins_over_no_close_packet(tmp_path):
-    w = make_world(tmp_path, close=False)
-    git(w.sat, "checkout", "-q", "-b", "feature")
-    message = refused(w, "is on feature, not its working branch main")
-    assert "Close-Packet" not in message
-
-
-def test_52b_the_manifests_branch_is_the_working_branch(tmp_path):
-    w = make_world(tmp_path, sat_files={"hard-assets.toml": MANIFEST.replace('threshold = "v1"', 'threshold = "v1"\nbranch = "trunk"')})
-    refused(w, "is on main, not its working branch trunk")
-
-
-def test_52c_no_close_packet_wins_over_classification(tmp_path):
-    w = make_world(tmp_path, close=False, build_files={"loose.txt": "x\n"})
-    message = refused(w, f"no Close-Packet: {BUILD} commit")
-    assert "classifies" not in message
-
-
-# --- 35, 42: the plan source -----------------------------------------------------------------
-
-
-def _side_commit(w: World) -> str:
-    git(w.sat, "checkout", "-q", "-b", "side")
-    sha = trailer_commit(w.sat, "off the branch")
-    git(w.sat, "checkout", "-q", "main")
-    return sha
-
-
-def test_35_a_hand_edit_off_the_working_branch(tmp_path):
-    w = make_world(tmp_path)
-    side = _side_commit(w)
-    edit = trailer_commit(w.bd, "plan: edit the Alpha rows", f"Source-Commit: {side}")
-    refused(
-        w,
-        f"the plan commit {edit[:12]} records Source-Commit: {side}, which is not an ancestor of {w.sat}'s HEAD",
-    )
-
-
-def test_35_a_synthesis_commit_off_the_working_branch(tmp_path):
-    w = make_world(tmp_path, plans=())
-    side = _side_commit(w)
-    trailer_commit(w.bd, "plan: Alpha", f"Source-Commit: {side}")
-    refused(w, f"the plan commit Alpha records Source-Commit: {side}, which is not an ancestor of {w.sat}'s HEAD")
-
-
-def test_42_the_plan_source_is_read_from_the_builds_log_alone(tmp_path):
-    w = make_world(tmp_path)
-    later = trailer_commit(w.sat, "plan: edit the Alpha rows", f"Source-Commit: {head(w.sat)}")
-    assert later != w.source
-    assert read_plan_source(w.sat, w.bd) == (w.source, "")
-    p = plan(w)
-    assert p.plan_source == w.source
-    assert f"Plan-Source: {w.source}" in p.message()
-    assert f"Plan-Source: {later}" not in p.message()
-
-
-def test_hand_edits_move_the_plan_source_in_turn(tmp_path):
-    w = make_world(tmp_path)
-    second = trailer_commit(w.sat, "more work")
-    third = trailer_commit(w.sat, "yet more")
-    trailer_commit(w.bd, "plan: Release, b1 plan review rows R1-R10", f"Source-Commit: {second}")
-    trailer_commit(w.bd, "plan: edit again", f"Source-Commit: {third}")
-    assert read_plan_source(w.sat, w.bd) == (third, "")
-
-
-def test_hand_edit_that_does_not_descend_gives_no_plan_source(tmp_path):
-    w = make_world(tmp_path)
-    second = trailer_commit(w.sat, "more work")
-    edit = trailer_commit(w.bd, "plan: edit one", f"Source-Commit: {second}")
-    git(w.sat, "checkout", "-q", "-b", "alt", w.source)
-    alt = trailer_commit(w.sat, "alt")
-    git(w.sat, "checkout", "-q", "main")
-    git(w.sat, "merge", "-q", "--no-edit", "alt")
-    trailer_commit(w.bd, "plan: edit two", f"Source-Commit: {alt}")
-    source, why = read_plan_source(w.sat, w.bd)
-    assert source is None
-    assert f"does not descend from {second[:12]}" in why
-    assert edit[:12] in why or "the hand-edit" in why
-
-
-def test_plan_source_reasons():
-    assert plan_source([]) == (None, "the build has no plan: commit")
-    assert plan_source([("A", None), ("B", "x" * 40)]) == (None, "A records no Source-Commit")
-    source, why = plan_source([("A", "a" * 40), ("B", "b" * 40)])
-    assert source is None and why.startswith("the plan commits read different commits (")
-    assert plan_source([("A", "s"), ("B", "s")]) == ("s", "")
-    assert plan_source([("A", "s")], [("c1", "t")], lambda a, b: (a, b) == ("s", "t")) == ("t", "")
-    assert plan_source([("A", "s")], [("c1", "t")], lambda a, b: False)[0] is None
-
-
-def test_two_differing_synthesis_commits_give_no_plan_source(tmp_path):
-    w = make_world(tmp_path, plans=("Alpha",))
-    other = trailer_commit(w.sat, "later")
-    trailer_commit(w.bd, "plan: Beta", f"Source-Commit: {other}")
-    p = plan(w)
-    assert p.plan_source is None
-    assert p.plan_source_why.startswith("the plan commits read different commits")
-    assert "Plan-Source" not in p.message()
-
-
-# --- 39: refusal 9 ---------------------------------------------------------------------------
-
-
-def test_39a_an_unowned_file_is_refused(tmp_path):
-    w = layout_world(tmp_path, build_extra={"delta_console/c.py": "z = 1\n"})
-    refused(w, "delta_console/c.py")
-
-
-IMPORT_A = {"delta_console/b.py": "from delta_console.a import f\n"}
-
-
-def test_39b_an_unlisted_import_is_refused(tmp_path):
-    w = layout_world(tmp_path, build_extra=IMPORT_A)
-    message = refused(w, "delta_console/b.py")
-    assert "delta_console.a" in message and "f" in message
-
-
-def test_39c_a_listed_import_promotes(tmp_path):
-    beta = contract(["delta_console/b.py"], ["from delta_console.a import f"])
-    w = layout_world(tmp_path, beta=beta, build_extra=IMPORT_A)
-    assert plan(w).build == BUILD
-
-
-def test_39d_the_layout_is_read_at_the_plan_source(tmp_path):
-    w = layout_world(tmp_path, build_extra=IMPORT_A)
-    put(w.sat, ".ai/_directives/Beta.contract.md", contract(["delta_console/b.py"], ["from delta_console.a import f"]))
-    commit_all(w.sat, "list the import after the plan source")
-    refused(w, "delta_console/b.py")
-
-
-def test_39e_directives_with_no_owned_block_check_nothing(tmp_path):
-    w = make_world(
-        tmp_path,
-        sat_files={".ai/_directives/Alpha.contract.md": "# Alpha\n\nno layout here\n"},
-        build_files={"delta_console/c.py": "z = 1\n"},
-    )
-    assert plan(w).build == BUILD
-
-
-def test_39f_findings_are_capped_at_eight(tmp_path):
-    extra = {f"delta_console/x{i}.py": "z = 1\n" for i in range(10)}
-    w = layout_world(tmp_path, build_extra=extra)
-    message = refused(w, "the layout check fails")
-    findings = "; ".join(f"delta_console/x{i}.py: no directive's §8.1 owns it" for i in range(8))
-    assert message == (
-        f"the layout check fails for {BUILD} against the directives at {w.source[:12]} "
-        f"(10 finding(s)): {findings}; … 2 more"
-    )
-    assert "x8.py" not in message and "x9.py" not in message
-
-
-def test_39g_with_no_plan_source_the_layout_is_read_at_head(tmp_path):
-    w = make_world(
-        tmp_path,
-        plans=(),
-        sat_files={".ai/_directives/Alpha.contract.md": ALPHA, ".ai/_directives/Beta.contract.md": BETA},
-        build_files={"delta_console/a.py": "x = 1\n", "delta_console/b.py": "x = 1\n", "delta_console/c.py": "x = 1\n", "tests/test_a.py": "x = 1\n", "tests/test_parent_only.py": None},
-    )
-    message = refused(w, f"against the directives at {head(w.sat)[:12]}")
-    assert "delta_console/c.py" in message
-
-
-# --- 40, 54: refusal 10 ----------------------------------------------------------------------
-
-
-CARRIED_FILES = {"pkg/c1.py": "one\n", "pkg/c2.py": "two\n"}
-
-
-def test_40a_an_edited_carried_file_is_refused(tmp_path):
-    w = make_world(tmp_path, build_files=CARRIED_FILES, carried=["pkg/c1.py", "pkg/c2.py"])
-    put(w.bd, "pkg/c1.py", "edited\n")
-    commit_all(w.bd, "edit after the seed")
-    refused(w, f"carried path(s) changed in {BUILD} since its seed: pkg/c1.py")
-
-
-def test_40b_a_deleted_carried_file_is_refused(tmp_path):
-    w = make_world(tmp_path, build_files=CARRIED_FILES, carried=["pkg/c1.py", "pkg/c2.py"])
-    (w.bd / "pkg/c2.py").unlink()
-    commit_all(w.bd, "delete")
-    refused(w, "pkg/c2.py (missing)")
-
-
-def test_40c_unchanged_carried_files_promote(tmp_path):
-    w = make_world(tmp_path, build_files=CARRIED_FILES, carried=["pkg/c1.py", "pkg/c2.py"])
-    assert plan(w).build == BUILD
-
-
-def test_40d_a_build_with_no_carried_listing_promotes(tmp_path):
-    w = make_world(tmp_path)
-    assert not (w.bd / ".ai/carried").exists()
-    assert plan(w).build == BUILD
-
-
-def test_54_refusal_10_joins_with_comma_space(tmp_path):
-    w = make_world(tmp_path, build_files=CARRIED_FILES, carried=["pkg/c1.py", "pkg/c2.py"])
-    put(w.bd, "pkg/c1.py", "edited\n")
-    put(w.bd, "pkg/c2.py", "edited\n")
-    commit_all(w.bd, "edit")
-    message = refused(w, "carried path(s) changed")
-    assert message == f"carried path(s) changed in {BUILD} since its seed: pkg/c1.py, pkg/c2.py"
-
-
-# --- 45: triage ------------------------------------------------------------------------------
-
-
-def test_45_triage_orders_by_path_alone():
-    p = SatellitePromotion(
-        build="b",
-        replaced=[CarryFile("m", b"", 0o100644), CarryFile("a", b"", 0o100644)],
-        deleted=["k", "b"],
-    )
-    assert p.triage() == ["replace a", "delete  b", "delete  k", "replace m"]
-
-
-def test_summary_and_message_without_records():
-    p = SatellitePromotion(build="b", manifest=SatelliteManifest([], "v9"), added=[1], unchanged=["x", "y"])
-    assert p.summary() == "1 added, 0 replaced, 0 deleted, 2 unchanged"
-    assert "Records:" not in p.message()
-
-
-# --- 80 and 81: the build's records ----------------------------------------------------------
-
-RECORD_FILES = {
-    ".ai/milestones/MILESTONE_1.md": "m1\n",
+MILESTONES = {
+    ".ai/milestones/MILESTONE_1.md": "one\n",
     ".ai/milestones/MILESTONE_PLAN_Alpha.md": "plan\n",
     ".ai/milestones/sub/deep.md": "deep\n",
     ".ai/milestones/notes.txt": "notes\n",
     ".ai/RETROSPECTIVE.md": "retro\n",
 }
-DIRECTORY = f".ai/reports/builds/{BUILD}"
-RECORD_PATHS = [f"{DIRECTORY}/MILESTONE_1.md", f"{DIRECTORY}/MILESTONE_PLAN_Alpha.md", f"{DIRECTORY}/RETROSPECTIVE.md"]
+
+RECORDS = [
+    f".ai/reports/builds/{BUILD}/MILESTONE_1.md",
+    f".ai/reports/builds/{BUILD}/MILESTONE_PLAN_Alpha.md",
+    f".ai/reports/builds/{BUILD}/RETROSPECTIVE.md",
+]
 
 
-def test_80a_the_records_are_added_and_carried(tmp_path):
-    w = make_world(tmp_path, build_files=RECORD_FILES)
-    p = plan(w)
-    assert [c.path for c in p.records.added] == RECORD_PATHS
-    assert all(c.mode == 0o100644 for c in p.records.added)
-    assert f"Records: 3 file(s) under {DIRECTORY}." in p.message()
-    apply_promotion(p)
-    assert sorted(path for path in tree_paths(w.sat) if path.startswith(".ai/")) == RECORD_PATHS
-    assert (w.sat / RECORD_PATHS[2]).read_bytes() == b"retro\n"
-    assert (w.sat / RECORD_PATHS[0]).read_bytes() == b"m1\n"
-    assert status(w.sat) == ""
+@pytest.fixture(autouse=True)
+def _git_is_the_only_process(monkeypatch):
+    """No suite, install, container or push: any process but `git`, and any push, fails at once."""
+    real = subprocess.run
+
+    def guarded(cmd, *args, **kwargs):
+        if cmd[0] != "git" or "push" in cmd:
+            raise AssertionError(f"a forbidden process was started: {cmd}")
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", guarded)
 
 
-def test_80b_a_published_records_rule_is_refused(tmp_path):
-    published = MANIFEST.replace(
-        'paths = [".ai/reports/builds/**"]\npromote = "carry"\nsource = "parent"\npublish = false',
-        'paths = [".ai/reports/builds/**"]\npromote = "carry"\nsource = "parent"\npublish = true',
+# --- Helpers -------------------------------------------------------------------------------------
+
+
+def write(root: Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
+def commit(repo: Path, message: str) -> str:
+    git(repo, "add", "-A")
+    git(repo, "commit", "--allow-empty", "-m", message)
+    return head(repo)
+
+
+def tree(repo: Path) -> dict[str, str]:
+    """`{path: mode}` of HEAD's tree."""
+    listing = git(repo, "ls-tree", "-r", "-z", "HEAD").stdout.split("\0")
+    return {line.split("\t", 1)[1]: line.split()[0] for line in listing if line}
+
+
+def committed(repo: Path, path: str) -> str:
+    return git(repo, "show", f"HEAD:{path}").stdout
+
+
+def message_of(repo: Path) -> str:
+    return git(repo, "log", "-1", "--format=%B").stdout.rstrip("\n")
+
+
+@dataclass
+class World:
+    root: Path  # the framework root
+    repo: Path  # the satellite
+    build: Path
+    source: str  # the commit the build was planned from
+    close: str | None
+
+    def plan(self, name: str | None = None):
+        return plan_promotion(self.root, name or self.build.name, self.repo)
+
+    def promote(self) -> str:
+        return apply_promotion(self.plan())
+
+
+def make_world(
+    tmp_path: Path,
+    *,
+    manifest: str = MANIFEST,
+    repo_files: dict[str, str] | None = None,
+    build_files: dict[str, str] | None = None,
+    stems: tuple[str, ...] = ("Alpha",),
+    close: bool = True,
+    name: str = BUILD,
+    repo: Path | None = None,
+) -> World:
+    repo = init_repo(repo or tmp_path / "sat", commit=False)
+    write(repo, {**(REPO_FILES if repo_files is None else repo_files), MANIFEST_FILENAME: manifest})
+    source = commit(repo, "seed the satellite")
+
+    root = tmp_path / "framework"
+    build = init_repo(root / "data" / name, commit=False)
+    write(build, BUILD_FILES if build_files is None else build_files)
+    write(build, {".ai/source_root": f"{repo}\n"})
+    commit(build, "chore: scaffold")
+    for stem in stems:
+        commit(build, f"plan: {stem}\n\nSource-Commit: {source}")
+
+    packet = commit(repo, f"close {name}\n\nClose-Packet: {name}") if close else None
+    return World(root, repo, build, source, packet)
+
+
+def refused(world: World, expected: str) -> None:
+    """The plan is refused with exactly `expected`, and the repository is untouched."""
+    before = snapshot(world.repo)
+    with pytest.raises(ValueError) as error:
+        world.plan()
+    assert str(error.value) == expected
+    assert snapshot(world.repo) == before
+
+
+def contract(owns: tuple[str, ...] = (), consumes: tuple[str, ...] = ()) -> str:
+    text = "# Contract\n\n## 8. Interface\n"
+    if owns:
+        text += "\n### 8.1 Owned\n\n```text\n" + "".join(f"{line}\n" for line in owns) + "```\n"
+    if consumes:
+        text += "\n### 8.2 Consumes\n\n```text\n"
+        text += "".join(f"{line}\n" for line in consumes) + "```\n"
+    return text
+
+
+# --- Consumed names ------------------------------------------------------------------------------
+
+
+def test_consumes_1_names_are_reused_not_redefined():
+    for name, value in (
+        ("AssetRule", AssetRule),
+        ("parse_rules", parse_rules),
+        ("classify", classify),
+        ("tracked_paths", tracked_paths),
+        ("CLOSE_PACKET_TRAILER", CLOSE_PACKET_TRAILER),
+        ("SUPERSEDED_BY_TRAILER", SUPERSEDED_BY_TRAILER),
+        ("accepted_fail", accepted_fail),
+        ("gate_result", gate_result),
+        ("satellite_root", satellite_root),
+        ("read_layout", read_layout),
+        ("read_contracts", read_contracts),
+        ("tracked_files", tracked_files),
+        ("coverage_violations", coverage_violations),
+        ("boundary_violations", boundary_violations),
+        ("carried_changes", carried_changes),
+        ("PROMOTED_BUILD_TRAILER", PROMOTED_BUILD_TRAILER),
+        ("is_build_run_state", is_build_run_state),
+    ):
+        assert getattr(satellite, name) is value, name
+
+
+def test_the_constants_by_value():
+    assert satellite.SATELLITE_TABLE == "satellite"
+    assert satellite._SATELLITE_KEYS == {
+        "threshold", "branch", "release", "claims", "published_branch", "name", "license",
+        "release_remote",
+    }
+    assert (satellite._DEFAULT_BRANCH, satellite._DEFAULT_RELEASE) == ("main", "release")
+    assert satellite._DEFAULT_CLAIMS == ("README.md",)
+    assert satellite.CLAIM_PATH == "unpublished path"
+    assert satellite.CLAIM_TAG == "tag not on the release branch"
+    assert satellite.CLAIM_HOME == "home path"
+    assert satellite.PROMOTION_COMMIT_TRAILER == "Promotion-Commit"
+    assert satellite.RELEASE_SOURCE_TRAILER == "Release-Source"
+    assert satellite.SOURCE_COMMIT_TRAILER == "Source-Commit"
+    assert satellite.PLAN_SOURCE_TRAILER == "Plan-Source"
+    assert (satellite._GIT_TIMEOUT, satellite._PUSH_TIMEOUT) == (60, 300)
+    assert satellite.RECORDS_DIR == ".ai/reports/builds"
+
+
+# --- The manifest --------------------------------------------------------------------------------
+
+
+def manifest_text(table: str = 'threshold = "v1"', rules: str = BUILT_RULE) -> str:
+    return f"[satellite]\n{table}\n{rules}"
+
+
+def rule_text(promote: str, source: str | None = None, publish: str | None = "false") -> str:
+    lines = ["[[rule]]", 'paths = ["x/**"]', f'promote = "{promote}"', 'reason = "r"']
+    if source:
+        lines.append(f'source = "{source}"')
+    if publish:
+        lines.append(f"publish = {publish}")
+    return "\n".join(lines) + "\n"
+
+
+def test_manifest_1_defaults_and_named_values():
+    manifest = parse_satellite_manifest(manifest_text())
+
+    assert (manifest.branch, manifest.release) == ("main", "release")
+    assert manifest.claims == ("README.md",)
+    assert manifest.published_branch == "release"
+    assert (manifest.name, manifest.license, manifest.release_remote) == ("", "", "")
+
+    named = parse_satellite_manifest(
+        manifest_text(
+            'threshold = "v2"\nbranch = "trunk"\nrelease = "ship"\nclaims = ["a.md", "d/b.md"]\n'
+            'published_branch = "public"\nrelease_remote = "origin"'
+        )
     )
-    assert published != MANIFEST
-    w = make_world(tmp_path, build_files=RECORD_FILES, sat_files={"hard-assets.toml": published})
-    message = refused(w, "would not stay private")
-    assert ", ".join(RECORD_PATHS) in message
+    assert (named.threshold, named.branch, named.release) == ("v2", "trunk", "ship")
+    assert named.claims == ("a.md", "d/b.md")
+    assert (named.published_branch, named.release_remote) == ("public", "origin")
 
 
-def test_80c_existing_other_bytes_are_never_rewritten(tmp_path):
-    w = make_world(tmp_path, build_files=RECORD_FILES, sat_files={RECORD_PATHS[0]: "other\n"})
-    assert refused(w, "already holds other bytes at").endswith(f"{RECORD_PATHS[0]}: a build's records are never rewritten")
+def test_manifest_1_published_branch_follows_the_release_branch():
+    manifest = parse_satellite_manifest(manifest_text('threshold = "v1"\nrelease = "stable"'))
+
+    assert manifest.published_branch == "stable"
 
 
-def test_80c_two_differing_records_are_named_in_order(tmp_path):
-    w = make_world(
-        tmp_path,
-        build_files=RECORD_FILES,
-        sat_files={RECORD_PATHS[0]: "other\n", RECORD_PATHS[2]: "other\n"},
-    )
-    refused(w, f"already holds other bytes at {RECORD_PATHS[0]}, {RECORD_PATHS[2]}:")
+def test_manifest_1_publish_may_be_plan():
+    manifest = parse_satellite_manifest(manifest_text(rules=rule_text("drop", publish='"plan"')))
+
+    assert manifest.rules[0].publish == "plan"
 
 
-def test_80d_a_tracked_identical_record_is_unchanged_an_untracked_one_is_added(tmp_path):
-    w = make_world(tmp_path, build_files=RECORD_FILES, sat_files={RECORD_PATHS[0]: "m1\n"})
-    put(w.sat, RECORD_PATHS[2], "retro\n")
-    p = plan(w)
-    assert p.records.unchanged == [RECORD_PATHS[0]]
-    assert [c.path for c in p.records.added] == RECORD_PATHS[1:]
-    assert RECORD_PATHS[2] not in p.untracked
-    assert f"Records: 2 file(s) under {DIRECTORY}, 1 already there." in p.message()
-    apply_promotion(p)
-    assert status(w.sat) == ""
-
-
-def test_80f_no_rule_over_the_records_directory_is_refused(tmp_path):
-    bare = MANIFEST.replace(".ai/reports/builds/**", "elsewhere/**").replace('".ai/**"', '".ai/source_root"')
-    w = make_world(tmp_path, build_files=RECORD_FILES, sat_files={"hard-assets.toml": bare})
-    message = refused(w, "would not stay private")
-    assert ", ".join(RECORD_PATHS) in message
-    manifest = load_satellite_manifest(w.sat)
-    with pytest.raises(ValueError, match="would not stay private"):
-        plan_records(BUILD, w.sat, w.bd, manifest)
-
-
-def test_records_summary():
-    assert BuildRecords("b", Path("."), "d").summary() == "none"
-    c = CarryFile("x", b"", 0o100644)
-    assert BuildRecords("b", Path("."), "d", [c], []).summary() == "1 file(s) under d"
-    assert BuildRecords("b", Path("."), "d", [], ["y"]).summary() == "0 file(s) under d, 1 already there"
-
-
-def test_records_read_committed_blobs_and_never_a_link(tmp_path):
-    w = make_world(tmp_path, build_files={**RECORD_FILES, ".ai/milestones/MILESTONE_9.md": ("link", "MILESTONE_1.md")})
-    put(w.bd, ".ai/RETROSPECTIVE.md", "uncommitted edit\n")
-    records = plan_records(BUILD, w.sat, w.bd, load_satellite_manifest(w.sat))
-    assert [c.path for c in records.added] == RECORD_PATHS
-    assert records.added[2].data == b"retro\n"
-
-
-def test_81a_promote_records_commits_exactly_the_records(tmp_path):
-    w = make_world(tmp_path, build_files=RECORD_FILES)
-    put(w.sat, "scripts/staged.sh", "x\n")
-    git(w.sat, "add", "scripts/staged.sh")
-    p = plan_records_commit(w.fw, BUILD, w.sat)
-    assert p.branch == "main"
-    sha = apply_records(p)
-    assert sha == head(w.sat)
-    assert git(w.sat, "log", "-1", "--format=%s").stdout.strip() == f"Add the milestones and retrospective of {BUILD}"
-    assert git(w.sat, "show", "--name-only", "--format=", "HEAD").stdout.split() == RECORD_PATHS
-    assert status(w.sat) == "A  scripts/staged.sh\n"
-
-
-def test_81b_a_rerun_is_refused(tmp_path):
-    w = make_world(tmp_path, build_files=RECORD_FILES)
-    apply_records(plan_records_commit(w.fw, BUILD, w.sat))
-    with pytest.raises(ValueError, match="nothing to add"):
-        plan_records_commit(w.fw, BUILD, w.sat)
-
-
-def test_81b_no_close_packet_and_another_branch(tmp_path):
-    w = make_world(tmp_path, build_files=RECORD_FILES, close=False)
-    with pytest.raises(ValueError, match=f"no Close-Packet: {BUILD} commit"):
-        plan_records_commit(w.fw, BUILD, w.sat)
-    git(w.sat, "checkout", "-q", "-b", "feature")
-    with pytest.raises(ValueError, match="is on feature, not its working branch main"):
-        plan_records_commit(w.fw, BUILD, w.sat)
-
-
-def test_81_a_build_with_no_records_has_nothing_to_add(tmp_path):
-    w = make_world(tmp_path)
-    with pytest.raises(ValueError, match=f"nothing to add: {BUILD} has no committed milestones or retrospective"):
-        plan_records_commit(w.fw, BUILD, w.sat)
-
-
-def test_81_refusals_1_to_3_come_first(tmp_path):
-    w = make_world(tmp_path, build_files=RECORD_FILES, source_root=False)
-    with pytest.raises(ValueError, match="no build ghost"):
-        plan_records_commit(w.fw, "ghost", w.sat)
-    with pytest.raises(ValueError, match="not a satellite build"):
-        plan_records_commit(w.fw, BUILD, w.sat)
-
-
-# =============================================================================================
-# promote release and the Claims List (Milestone 17)
-# =============================================================================================
-
-from delta_console.satellite import (  # noqa: E402
-    Claim,
-    DocsChange,
-    DocsRelease,
-    Release,
-    apply_docs_release,
-    apply_release,
-    claim_tokens,
-    plan_docs_release,
-    plan_release,
+@pytest.mark.parametrize(
+    "text, named",
+    [
+        (BUILT_RULE, "not a satellite's manifest"),
+        (manifest_text('branch = "main"'), "threshold"),
+        (manifest_text('threshold = " "'), "[satellite] threshold must be a non-blank string"),
+        (manifest_text('threshold = "v1"\ncolour = "red"'), "colour"),
+        (manifest_text('threshold = "v1"\nbranch = "release"'), "branch and release"),
+        (manifest_text('threshold = "v1"\nclaims = "README.md"'), "claims"),
+        (manifest_text('threshold = "v1"\nclaims = []'), "claims"),
+        (manifest_text('threshold = "v1"\nclaims = [" "]'), "claims"),
+        (manifest_text('threshold = "v1"\nclaims = ["/etc/x.md"]'), "claims"),
+        (manifest_text('threshold = "v1"\nclaims = ["a/../x.md"]'), "claims"),
+        (manifest_text('threshold = "v1"\npublished_branch = ""'), "published_branch"),
+        (
+            manifest_text('threshold = "v1"\nrelease_remote = " "'),
+            "[satellite] release_remote must be a non-blank string",
+        ),
+        (manifest_text(rules=rule_text("drop", publish=None)), "rule 1: a satellite rule must state publish"),
+        (manifest_text(rules=BUILT_RULE + rule_text("archive")), "rule 2"),
+        (manifest_text(rules=rule_text("exclude")), "rule 1"),
+        (manifest_text(rules=rule_text("drop", "parent")), "rule 1"),
+        (manifest_text(rules=rule_text("carry")), "rule 1"),
+        (manifest_text() + "[other]\nx = 1\n", "other"),
+        ("[satellite\n", ""),
+    ],
 )
+def test_manifest_1_refusals(text, named):
+    with pytest.raises(ValueError) as error:
+        parse_satellite_manifest(text)
 
-ZEROS = "0" * 40
-UNPUBLISHED = ["hard-assets.toml", ".ai/**", "docs/**", "private/**"]
-PUBLISHED = ["README.md", "LICENSE", "pages/**", "pyproject.toml"]
+    assert named in str(error.value)
 
 
-def _rrule(paths, publish, *, build=False, docs=False) -> str:
-    listed = ", ".join(f'"{p}"' for p in paths)
-    shown = {True: "true", False: "false"}.get(publish, f'"{publish}"')
+def test_manifest_47_name():
+    named = parse_satellite_manifest(manifest_text('threshold = "v1"\nname = "directive-loop"'))
+
+    assert named.name == "directive-loop"
+    assert parse_satellite_manifest(manifest_text()).name == ""
+    with pytest.raises(ValueError, match="name"):
+        parse_satellite_manifest(manifest_text('threshold = "v1"\nname = " "'))
+
+
+def test_manifest_77_license():
+    named = parse_satellite_manifest(manifest_text('threshold = "v1"\nlicense = "Apache-2.0"'))
+
+    assert named.license == "Apache-2.0"
+    assert parse_satellite_manifest(manifest_text()).license == ""
+    with pytest.raises(ValueError) as error:
+        parse_satellite_manifest(manifest_text('threshold = "v1"\nlicense = " "'))
+    assert str(error.value) == "[satellite] license must be a non-blank string"
+
+
+def test_manifest_57_manifest_at_a_commit_without_one(tmp_path):
+    repo = init_repo(tmp_path / "sat")
+
+    with pytest.raises(FileNotFoundError, match="no hard-assets.toml at"):
+        manifest_at(repo, head(repo))
+
+
+def test_manifest_at_reads_the_commit(tmp_path):
+    world = make_world(tmp_path)
+    (world.repo / MANIFEST_FILENAME).write_text("not toml [", encoding="utf-8")
+
+    assert manifest_at(world.repo, world.source).threshold == "v1"
+
+
+def test_manifest_66_the_working_tree_is_read_never_head(tmp_path):
+    world = make_world(tmp_path)
+    (world.repo / MANIFEST_FILENAME).unlink()
+
+    with pytest.raises(FileNotFoundError):
+        load_satellite_manifest(world.repo)
+    with pytest.raises(FileNotFoundError):
+        world.plan()
+
+
+# --- The carry -----------------------------------------------------------------------------------
+
+
+def test_promotion_3_the_files_carried(tmp_path):
+    world = make_world(
+        tmp_path,
+        build_files={**BUILD_FILES, "pkg/[ab]x.py": "glob\n"},
+    )
+    write(world.repo, {"pkg/ax.py": "beside\n", "scripts/two words.sh": "mine\n"})
+
+    sha = world.promote()
+
+    assert sha == head(world.repo)
+    assert committed(world.repo, "delta_console/a.py") == "A = 2\n"
+    assert committed(world.repo, "delta_console/new.py") == "NEW = 1\n"
+    assert committed(world.repo, "pkg/[ab]x.py") == "glob\n"
+    paths = tree(world.repo)
+    assert "delta_console/old.py" not in paths
+    assert not (world.repo / "delta_console/old.py").exists()
+    assert committed(world.repo, "README.md") == "repo readme\n"
+    assert committed(world.repo, "tests/test_parent_only.py") == "# the repository's\n"
+    assert not (world.repo / "scripts/build_only.sh").exists()
+    assert not (world.repo / ".claude").exists()
+    assert "pkg/ax.py" not in paths and "scripts/two words.sh" not in paths
+    assert (world.repo / "pkg/ax.py").read_text() == "beside\n"
+    assert status(world.repo).splitlines() == ["?? pkg/ax.py", "?? scripts/"]
+    assert (world.repo / "scripts/two words.sh").read_text() == "mine\n"
+    assert git(world.repo, "rev-parse", "HEAD^").stdout.strip() == world.close
+
+
+def test_promotion_4_the_message_line_for_line(tmp_path):
+    world = make_world(tmp_path)
+    write(
+        world.repo,
+        {
+            f".ai/reports/GATE_Alpha_{BUILD}.md": "**Overall Result:** PASS\n",
+            f".ai/reports/GATE_Beta_{BUILD}.md": (
+                "**Overall Result:** FAIL\n**Accepted by the Operator:** known gap\n"
+            ),
+        },
+    )
+    packet = commit(world.repo, f"reports\n\nClose-Packet: {BUILD}")
+
+    world.promote()
+
+    assert message_of(world.repo) == "\n".join(
+        [
+            f"promote: {BUILD}'s build-owned paths",
+            "",
+            f"Build: {BUILD}, HEAD {head(world.build)}.",
+            f"Planned from: Alpha {world.source}.",
+            f"Gates: GATE_Alpha_{BUILD}.md PASS; GATE_Beta_{BUILD}.md FAIL (accepted by the "
+            "Operator: known gap).",
+            f"Close packet: {packet}.",
+            "Threshold: v1.",
+            "Carried: 1 added, 1 replaced, 1 deleted, 1 unchanged.",
+            "Records: none.",
+            "",
+            f"Plan-Source: {world.source}",
+            f"Promoted-Build: {BUILD}",
+        ]
+    )
+    for key, value in (("Promoted-Build", BUILD), ("Plan-Source", world.source)):
+        read = git(world.repo, "log", "-1", f"--format=%(trailers:key={key},valueonly)")
+        assert read.stdout.strip() == value
+
+
+def test_promotion_4_a_plan_with_no_trailer_is_not_recorded(tmp_path):
+    world = make_world(tmp_path, stems=())
+    commit(world.build, "plan: Alpha")
+
+    plan = world.plan()
+
+    assert "Planned from: Alpha not recorded." in plan.message().splitlines()
+    assert "Gates: none recorded." in plan.message().splitlines()
+    assert "Plan-Source" not in plan.message()
+    assert (plan.plan_source, plan.plan_source_why) == (None, "Alpha records no Source-Commit")
+
+
+def test_promotion_4_no_plan_commit(tmp_path):
+    plan = make_world(tmp_path, stems=()).plan()
+
+    assert "Planned from: not recorded." in plan.message().splitlines()
+    assert plan.plan_source_why == "the build has no plan: commit"
+
+
+def test_promotion_5_modes_and_links_travel(tmp_path):
+    world = make_world(tmp_path, repo_files={**REPO_FILES, "delta_console/run.sh": "run\n"})
+    write(world.build, {"delta_console/run.sh": "run\n", "delta_console/tool.sh": "tool\n"})
+    (world.build / "delta_console/run.sh").chmod(0o755)
+    (world.build / "delta_console/tool.sh").chmod(0o755)
+    (world.build / "delta_console/link").symlink_to("a.py")
+    commit(world.build, "modes")
+
+    plan = world.plan()
+    apply_promotion(plan)
+
+    assert "delta_console/run.sh" in plan.replaced
+    paths = tree(world.repo)
+    assert paths["delta_console/run.sh"] == "100755"
+    assert paths["delta_console/tool.sh"] == "100755"
+    assert paths["delta_console/link"] == "120000"
+    assert os.readlink(world.repo / "delta_console/link") == "a.py"
+
+
+def test_promotion_6_run_state_is_neither_refused_nor_carried(tmp_path):
+    world = make_world(tmp_path)
+
+    plan = world.plan()
+    apply_promotion(plan)
+
+    assert ".claude/run.jsonl" in tracked_paths(world.build)
+    assert ".claude/run.jsonl" not in [*plan.added, *plan.replaced, *plan.deleted]
+    assert ".claude/run.jsonl" not in tree(world.repo)
+
+
+def test_promotion_7_an_empty_carry_commits_and_stages_nothing(tmp_path):
+    files = {"delta_console/a.py": "A = 1\n"}
+    world = make_world(tmp_path, repo_files=files, build_files=files)
+    write(world.repo, {"scripts/loose.sh": "mine\n"})
+
+    world.promote()
+
+    assert git(world.repo, "rev-parse", "HEAD^").stdout.strip() == world.close
+    assert git(world.repo, "diff", "--name-only", "HEAD^", "HEAD").stdout == ""
+    assert message_of(world.repo).endswith(f"Promoted-Build: {BUILD}")
+    assert status(world.repo) == "?? scripts/\n"
+
+
+# --- The refusals --------------------------------------------------------------------------------
+
+
+def test_refusal_8_a_path_given_for_a_name(tmp_path):
+    world = make_world(tmp_path)
+    before = snapshot(world.repo)
+
+    with pytest.raises(ValueError, match="named, not given by path"):
+        world.plan(f"data/{BUILD}")
+
+    assert snapshot(world.repo) == before
+
+
+@pytest.mark.parametrize("name", ["", ".", "..", "a/b"])
+def test_refusal_1_invalid_names(tmp_path, name):
+    with pytest.raises(ValueError, match="named, not given by path"):
+        build_dir_of(tmp_path, name)
+
+
+def test_refusal_62_no_build_directory(tmp_path):
+    with pytest.raises(ValueError) as error:
+        plan_promotion(tmp_path, "nope", tmp_path / "not-a-repo")
+
+    assert str(error.value) == f"no build nope under {tmp_path}/data/"
+
+
+def test_refusal_8_no_source_record(tmp_path):
+    world = make_world(tmp_path)
+    git(world.build, "rm", "-q", ".ai/source_root")
+    commit(world.build, "no record")
+
+    refused(world, "not a satellite build")
+
+
+def test_refusal_8_another_source(tmp_path):
+    world = make_world(tmp_path)
+    other = tmp_path / "elsewhere"
+    write(world.build, {".ai/source_root": f"{other}\n"})
+    commit(world.build, "another record")
+
+    refused(world, f"was built from {other}")
+
+
+def test_refusal_8_no_close_packet(tmp_path):
+    refused(make_world(tmp_path, close=False), f"no Close-Packet: {BUILD} commit")
+
+
+def test_refusal_8_a_superseded_build(tmp_path):
+    world = make_world(tmp_path, close=False)
+    packet = commit(world.repo, f"close\n\nClose-Packet: {BUILD}\nSuperseded-By: b2")
+
+    refused(world, f"the close packet {packet[:12]} of {BUILD} is superseded by b2")
+
+
+def test_refusal_8_another_branch(tmp_path):
+    world = make_world(tmp_path)
+    git(world.repo, "checkout", "-q", "-b", "feature")
+
+    refused(world, "is on feature, not its working branch main")
+
+
+def test_refusal_8_modified_tracked_files(tmp_path):
+    world = make_world(tmp_path)
+    for name in ("README.md", MANIFEST_FILENAME):
+        with (world.repo / name).open("a") as handle:
+            handle.write("# edit\n")
+
+    refused(world, "is not clean:  M README.md,  M hard-assets.toml")
+
+
+def test_refusal_50_a_work_tree_edit(tmp_path):
+    world = make_world(tmp_path)
+    write(world.repo, {"README.md": "edited\n"})
+
+    refused(world, "is not clean:  M README.md")
+
+
+def test_refusal_50_a_staged_edit(tmp_path):
+    world = make_world(tmp_path)
+    write(world.repo, {"README.md": "edited\n"})
+    git(world.repo, "add", "README.md")
+
+    refused(world, "is not clean: M  README.md")
+
+
+def test_refusal_50_a_staged_new_file(tmp_path):
+    world = make_world(tmp_path)
+    write(world.repo, {"scripts/new.sh": "new\n"})
+    git(world.repo, "add", "scripts/new.sh")
+
+    refused(world, "is not clean: A  scripts/new.sh")
+
+
+def test_refusal_8_a_staged_rename_is_named_once(tmp_path):
+    world = make_world(tmp_path)
+    git(world.repo, "mv", "docs/guide.md", "docs/manual.md")
+
+    refused(world, "is not clean: R  docs/manual.md")
+
+
+def test_refusal_8_untracked_under_build_owned_paths(tmp_path):
+    world = make_world(tmp_path)
+    write(world.repo, {"delta_console/loose_a.py": "", "delta_console/loose_b.py": ""})
+
+    refused(
+        world,
+        "is not clean: untracked under build-owned paths: "
+        "delta_console/loose_a.py, delta_console/loose_b.py",
+    )
+
+
+def test_refusal_8_untracked_under_no_rule(tmp_path):
+    world = make_world(tmp_path)
+    write(world.repo, {"stray-a.txt": "", "stray-b.txt": ""})
+
+    refused(
+        world,
+        "is not clean: untracked, and no rule of hard-assets.toml classifies: "
+        "stray-a.txt, stray-b.txt",
+    )
+
+
+def test_refusal_8_a_dirty_build(tmp_path):
+    world = make_world(tmp_path)
+    write(world.build, {"delta_console/a.py": "A = 3\n"})
+    before = snapshot(world.repo)
+
+    with pytest.raises(ValueError, match="uncommitted changes.*delta_console/a.py"):
+        world.plan()
+
+    assert snapshot(world.repo) == before
+
+
+def test_refusal_8_an_unclassified_build_path(tmp_path):
+    world = make_world(tmp_path, build_files={**BUILD_FILES, "odd.txt": ""})
+
+    refused(world, "no rule of hard-assets.toml classifies: odd.txt (build)")
+
+
+def test_refusal_8_an_unclassified_repository_path(tmp_path):
+    world = make_world(tmp_path, repo_files={**REPO_FILES, "odd.txt": ""})
+
+    refused(world, "no rule of hard-assets.toml classifies: odd.txt (repository)")
+
+
+def test_refusal_51_another_builds_close_packet_does_not_count(tmp_path):
+    world = make_world(tmp_path, close=False)
+    commit(world.repo, "close\n\nClose-Packet: other")
+
+    refused(world, f"no Close-Packet: {BUILD} commit")
+
+
+def test_refusal_52_the_branch_comes_before_the_close_packet(tmp_path):
+    world = make_world(tmp_path, close=False)
+    git(world.repo, "checkout", "-q", "-b", "feature")
+
+    refused(world, "is on feature, not its working branch main")
+
+
+def test_refusal_52_the_manifests_branch(tmp_path):
+    manifest = MANIFEST.replace('"v1"\n', '"v1"\nbranch = "trunk"\n')
+
+    refused(make_world(tmp_path, manifest=manifest), "is on main, not its working branch trunk")
+
+
+def test_refusal_52_the_close_packet_comes_before_classification(tmp_path):
+    world = make_world(tmp_path, build_files={**BUILD_FILES, "odd.txt": ""}, close=False)
+
+    refused(world, f"no Close-Packet: {BUILD} commit")
+
+
+def test_refusal_64_the_newest_close_packet_is_read(tmp_path):
+    world = make_world(tmp_path, close=False)
+    commit(world.repo, f"old\n\nClose-Packet: {BUILD}\nSuperseded-By: b2")
+    newest = commit(world.repo, f"new\n\nClose-Packet: {BUILD}")
+    commit(world.repo, "later work")
+
+    assert world.plan().close_packet == newest
+
+
+def test_refusal_5_a_close_packet_merged_from_a_side_branch(tmp_path):
+    world = make_world(tmp_path, close=False)
+    git(world.repo, "checkout", "-q", "-b", "side")
+    packet = commit(world.repo, f"close\n\nClose-Packet: {BUILD}")
+    git(world.repo, "checkout", "-q", "main")
+    git(world.repo, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+
+    assert world.plan().close_packet == packet
+
+
+def test_refusal_65_untracked_build_files_do_not_refuse(tmp_path):
+    world = make_world(tmp_path)
+    write(world.build, {"scratch.txt": "notes\n"})
+
+    plan = world.plan()
+
+    assert "scratch.txt" not in [*plan.added, *plan.replaced]
+
+
+def test_the_carry_seam_reads_through_read_and_runs_no_layout_check(tmp_path):
+    world = make_world(
+        tmp_path,
+        repo_files={**REPO_FILES, ".ai/_directives/Alpha.contract.md": contract(("delta_console/a.py",))},
+    )
+
+    def read(path):
+        return satellite.CarryFile(path, b"from read\n", 0o100644)
+
+    plan = plan_carry_into(
+        BUILD,
+        world.repo,
+        world.build,
+        load_satellite_manifest(world.repo),
+        ["delta_console/a.py", "delta_console/unowned.py", ".claude/run.jsonl"],
+        read,
+    )
+
+    assert plan.added == ["delta_console/unowned.py"]
+    assert plan.replaced == ["delta_console/a.py"]
+    assert plan.carried_files["delta_console/a.py"].data == b"from read\n"
+    assert (plan.plan_source, plan.plan_source_why, plan.records) == (None, "", None)
+    assert plan.planned_from == [("Alpha", world.source)]
+
+
+# --- The layout and the seed ---------------------------------------------------------------------
+
+ALPHA = contract(("delta_console/a.py", "tests/test_a.py"))
+BETA = contract(("delta_console/b.py",))
+BETA_LISTED = contract(("delta_console/b.py",), ("from delta_console.a import f",))
+LAYOUT_BUILD = {
+    "delta_console/a.py": "def f():\n    return 1\n",
+    "delta_console/b.py": "B = 1\n",
+    "tests/test_a.py": "A = 1\n",
+}
+IMPORTING = {**LAYOUT_BUILD, "delta_console/b.py": "from delta_console.a import f\n"}
+
+
+def layout_world(tmp_path, build_files=None, beta=BETA, alpha=ALPHA, **kwargs) -> World:
+    repo_files = {
+        ".ai/_directives/Alpha.contract.md": alpha,
+        ".ai/_directives/Beta.contract.md": beta,
+    }
+    return make_world(
+        tmp_path, repo_files=repo_files, build_files=build_files or LAYOUT_BUILD, **kwargs
+    )
+
+
+def test_layout_39a_an_unowned_file(tmp_path, capsys):
+    world = layout_world(tmp_path, {**LAYOUT_BUILD, "delta_console/c.py": "C = 1\n"})
+    before = snapshot(world.repo)
+    argv = ["promote", "satellite", "--build", BUILD, "--repo", str(world.repo), "--dry-run"]
+
+    assert main([*argv, "--framework-root", str(world.root)]) == 2
+
+    assert "delta_console/c.py" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="delta_console/c.py"):
+        world.plan()
+    assert snapshot(world.repo) == before
+
+
+def test_layout_39b_an_unlisted_import(tmp_path):
+    world = layout_world(tmp_path, IMPORTING)
+
+    with pytest.raises(ValueError) as error:
+        world.plan()
+
+    for named in ("delta_console/b.py", "delta_console.a", " f "):
+        assert named in str(error.value)
+
+
+def test_layout_39c_a_listed_import(tmp_path):
+    layout_world(tmp_path, IMPORTING, beta=BETA_LISTED).promote()
+
+
+def test_layout_39d_an_entry_added_after_the_plan_source_admits_nothing(tmp_path):
+    world = layout_world(tmp_path, IMPORTING)
+    write(world.repo, {".ai/_directives/Beta.contract.md": BETA_LISTED})
+    commit(world.repo, "amend Beta")
+
+    with pytest.raises(ValueError, match=f"directives at {world.source[:12]} "):
+        world.plan()
+
+
+def test_layout_39e_directives_with_no_owned_block(tmp_path):
+    world = layout_world(
+        tmp_path,
+        {**LAYOUT_BUILD, "delta_console/c.py": "C = 1\n"},
+        alpha=contract(),
+        beta=contract(),
+    )
+
+    world.promote()
+
+
+def test_layout_39f_only_eight_findings_are_named(tmp_path):
+    extra = {f"delta_console/x{n}.py": "X = 1\n" for n in range(10)}
+    world = layout_world(tmp_path, {**LAYOUT_BUILD, **extra})
+    findings = "; ".join(f"delta_console/x{n}.py: no directive's §8.1 owns it" for n in range(8))
+
+    refused(
+        world,
+        f"the layout check fails for {BUILD} against the directives at {world.source[:12]} "
+        f"(10 finding(s)): {findings}; … 2 more",
+    )
+
+
+def test_layout_39g_with_no_plan_source_head_is_read(tmp_path):
+    world = layout_world(tmp_path, {**LAYOUT_BUILD, "delta_console/c.py": "C = 1\n"}, stems=())
+
+    with pytest.raises(ValueError) as error:
+        world.plan()
+
+    assert f"against the directives at {head(world.repo)[:12]} " in str(error.value)
+    assert "delta_console/c.py" in str(error.value)
+
+
+def seeded_world(tmp_path) -> World:
+    world = make_world(
+        tmp_path, build_files={**BUILD_FILES, "pkg/c1.py": "one\n", "pkg/c2.py": "two\n"}
+    )
+    lines = "".join(
+        f"{git(world.build, 'rev-parse', f'HEAD:{path}').stdout.strip()}  {path}\n"
+        for path in ("pkg/c1.py", "pkg/c2.py")
+    )
+    write(world.build, {".ai/carried": lines})
+    commit(world.build, "seed: carry 2 file(s)")
+    return world
+
+
+def test_seed_40a_an_edited_carried_file(tmp_path, capsys):
+    world = seeded_world(tmp_path)
+    write(world.build, {"pkg/c1.py": "edited\n"})
+    commit(world.build, "edit")
+    message = f"carried path(s) changed in {BUILD} since its seed: pkg/c1.py"
+    argv = ["promote", "satellite", "--build", BUILD, "--repo", str(world.repo), "--dry-run"]
+
+    assert main([*argv, "--framework-root", str(world.root)]) == 2
+
+    assert capsys.readouterr().err == f"error: {message}\n"
+    refused(world, message)
+
+
+def test_seed_40b_a_deleted_carried_file(tmp_path):
+    world = seeded_world(tmp_path)
+    git(world.build, "rm", "-q", "pkg/c1.py")
+    commit(world.build, "delete")
+
+    refused(world, f"carried path(s) changed in {BUILD} since its seed: pkg/c1.py (missing)")
+
+
+def test_seed_40c_unchanged_carried_files(tmp_path):
+    seeded_world(tmp_path).promote()
+
+
+def test_seed_40d_no_listing(tmp_path):
+    world = make_world(tmp_path)
+
+    assert not (world.build / ".ai/carried").exists()
+    world.promote()
+
+
+def test_seed_54_several_changed_files(tmp_path):
+    world = seeded_world(tmp_path)
+    write(world.build, {"pkg/c1.py": "x\n", "pkg/c2.py": "y\n"})
+    commit(world.build, "edit both")
+
+    refused(world, f"carried path(s) changed in {BUILD} since its seed: pkg/c1.py, pkg/c2.py")
+
+
+# --- The plan source -----------------------------------------------------------------------------
+
+A, B, C = "a" * 40, "b" * 40, "c" * 40
+
+
+def test_plan_source_why_there_is_none():
+    assert plan_source([]) == (None, "the build has no plan: commit")
+    assert plan_source([("X", None), ("Y", A), ("Z", None)]) == (
+        None,
+        "X, Z records no Source-Commit",
+    )
+    assert plan_source([("X", A), ("Y", B)]) == (
+        None,
+        f"the plan commits read different commits (X {'a' * 12}, Y {'b' * 12})",
+    )
+
+
+def test_plan_source_moves_along_descending_hand_edits():
+    order = [A, B, C]
+
+    def is_ancestor(older, newer):
+        return order.index(older) <= order.index(newer)
+
+    assert plan_source([("X", A)], (("h1", B), ("h2", C)), is_ancestor) == (C, "")
+    assert plan_source([("X", A)], (("h1", C), ("h2", B)), is_ancestor) == (
+        None,
+        f"the hand-edit h2 records Source-Commit: {'b' * 12}, which does not descend from "
+        f"{'c' * 12}",
+    )
+
+
+def test_directives_33_a_hand_edit_with_no_trailer(tmp_path):
+    world = make_world(tmp_path)
+    commit(world.build, f"plan: Release, {BUILD} plan review rows R1-R10")
+
+    assert world.plan().plan_source == world.source
+
+
+def test_directives_a_hand_edit_moves_the_plan_source(tmp_path):
+    world = make_world(tmp_path)
+    later = commit(world.repo, "amend")
+    commit(world.build, f"plan: Release, {BUILD} plan review rows\n\nSource-Commit: {later}")
+
+    plan = world.plan()
+
+    assert plan.plan_source == later
+    assert plan.planned_from == [("Alpha", world.source)]
+
+
+def test_plan_source_42_the_repositorys_log_is_never_read(tmp_path):
+    world = make_world(tmp_path)
+    write(world.repo, {"docs/guide.md": "amended\n"})
+    later = commit(world.repo, "plan: edit the Alpha rows")
+    later = commit(world.repo, f"plan: edit the Alpha rows\n\nSource-Commit: {later}")
+
+    assert read_plan_source(world.repo, world.build) == (world.source, "")
+    plan = world.plan()
+    assert plan.plan_source == world.source
+    assert f"Plan-Source: {world.source}" in plan.message().splitlines()
+    assert later not in plan.message().split("Plan-Source: ")[1]
+
+
+def off_branch(world: World) -> str:
+    git(world.repo, "checkout", "-q", "-b", "side")
+    write(world.repo, {"docs/side.md": "side\n"})
+    sha = commit(world.repo, "side work")
+    git(world.repo, "checkout", "-q", "main")
+    return sha
+
+
+def test_directives_35_a_hand_edit_off_the_working_branch(tmp_path):
+    world = make_world(tmp_path)
+    side = off_branch(world)
+    edit = commit(world.build, f"plan: Release, rows\n\nSource-Commit: {side}")
+
+    refused(
+        world,
+        f"the plan commit {edit[:12]} records Source-Commit: {side}, which is not an ancestor "
+        f"of {world.repo}'s HEAD",
+    )
+
+
+def test_directives_35_a_synthesis_commit_off_the_working_branch(tmp_path):
+    world = make_world(tmp_path, stems=())
+    side = off_branch(world)
+    commit(world.build, f"plan: Alpha\n\nSource-Commit: {side}")
+
+    refused(
+        world,
+        f"the plan commit Alpha records Source-Commit: {side}, which is not an ancestor of "
+        f"{world.repo}'s HEAD",
+    )
+
+
+# --- Triage, gates and messages ------------------------------------------------------------------
+
+
+def test_triage_45_ordered_by_path(tmp_path):
+    repo_files = {f"delta_console/{n}.py": "1\n" for n in "abkm"}
+    build_files = {f"delta_console/{n}.py": "2\n" for n in "am"}
+    plan = make_world(tmp_path, repo_files=repo_files, build_files=build_files).plan()
+
+    assert plan.triage() == [
+        "replace delta_console/a.py",
+        "delete  delta_console/b.py",
+        "delete  delta_console/k.py",
+        "replace delta_console/m.py",
+    ]
+
+
+def gated(tmp_path, report: str, stems=("Alpha",)) -> World:
+    world = make_world(tmp_path, stems=stems)
+    write(world.repo, {f".ai/reports/GATE_{stem}_{BUILD}.md": report for stem in stems})
+    write(world.repo, {".ai/reports/GATE_Alpha_other.md": report})
+    commit(world.repo, "gate reports")
+    return world
+
+
+def test_gates_46_sorted_by_report_name(tmp_path):
+    plan = gated(tmp_path, "**Overall Result:** PASS\n", stems=("Beta", "Alpha")).plan()
+
+    assert plan.gates == [(f"GATE_Alpha_{BUILD}.md", "PASS"), (f"GATE_Beta_{BUILD}.md", "PASS")]
+    assert (
+        f"Gates: GATE_Alpha_{BUILD}.md PASS; GATE_Beta_{BUILD}.md PASS."
+        in plan.message().splitlines()
+    )
+
+
+def test_gates_53_an_unaccepted_fail(tmp_path):
+    plan = gated(tmp_path, "**Overall Result:** FAIL\n").plan()
+
+    assert plan.gates == [(f"GATE_Alpha_{BUILD}.md", "FAIL")]
+    assert f"Gates: GATE_Alpha_{BUILD}.md FAIL." in plan.message().splitlines()
+
+
+# --- Deletions and replacements ------------------------------------------------------------------
+
+
+def test_promotion_55_emptied_directories_are_removed(tmp_path):
+    world = make_world(
+        tmp_path,
+        repo_files={**REPO_FILES, "pkg/keep.py": "k\n", "pkg/sub/deep/only.py": "o\n"},
+        build_files={**BUILD_FILES, "pkg/keep.py": "k\n"},
+    )
+
+    world.promote()
+
+    assert not (world.repo / "pkg/sub").exists()
+    assert (world.repo / "pkg").is_dir()
+
+
+def test_promotion_56a_a_lost_executable_bit(tmp_path):
+    world = make_world(tmp_path)
+    (world.repo / "delta_console/same.py").chmod(0o755)
+    commit(world.repo, "executable")
+
+    plan = world.plan()
+    apply_promotion(plan)
+
+    assert "delta_console/same.py" in plan.replaced
+    listed = git(world.repo, "ls-files", "-s", "delta_console/same.py").stdout
+    assert listed.split()[0] == "100644"
+
+
+def linked(root: Path, target: str) -> None:
+    (root / "delta_console/same.py").unlink()
+    (root / "delta_console/same.py").symlink_to(target)
+    commit(root, "a link")
+
+
+def test_promotion_56b_a_file_replaced_by_a_link(tmp_path):
+    world = make_world(tmp_path, repo_files={**REPO_FILES, "delta_console/same.py": "t"})
+    linked(world.build, "t")
+
+    plan = world.plan()
+    apply_promotion(plan)
+
+    assert "delta_console/same.py" in plan.replaced
+    assert tree(world.repo)["delta_console/same.py"] == "120000"
+    assert os.readlink(world.repo / "delta_console/same.py") == "t"
+
+
+def test_promotion_56b_a_link_replaced_by_a_file(tmp_path):
+    world = make_world(tmp_path, build_files={**BUILD_FILES, "delta_console/same.py": "t"})
+    linked(world.repo, "t")
+    commit(world.repo, f"close again\n\nClose-Packet: {BUILD}")
+
+    plan = world.plan()
+    apply_promotion(plan)
+
+    assert "delta_console/same.py" in plan.replaced
+    assert tree(world.repo)["delta_console/same.py"] == "100644"
+    assert not (world.repo / "delta_console/same.py").is_symlink()
+    assert not (world.repo / "delta_console/t").exists()
+
+
+def test_nothing_is_written_through_a_linked_directory(tmp_path):
+    # `docs` is the repository's own link; the build holds a build-owned path beneath it.
+    linked_rules = """
+[[rule]]
+paths = ["docs/x/**"]
+promote = "drop"
+publish = true
+reason = "built"
+
+[[rule]]
+paths = ["docs"]
+promote = "carry"
+source = "parent"
+publish = false
+reason = "the repository's own"
+"""
+    manifest = '[satellite]\nthreshold = "v1"\n' + linked_rules + OWN_RULE + BUILT_RULE
+    world = make_world(
+        tmp_path, manifest=manifest, build_files={**BUILD_FILES, "docs/x/new.py": "n\n"}
+    )
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    shutil.rmtree(world.repo / "docs")
+    (world.repo / "docs").symlink_to(outside)
+    commit(world.repo, "docs is a link")
+    plan = world.plan()
+    before = snapshot(world.repo)
+
+    with pytest.raises(RuntimeError, match="is a symlink"):
+        apply_promotion(plan)
+
+    assert list(outside.iterdir()) == []
+    assert snapshot(world.repo) == before
+    assert (world.repo / "delta_console/old.py").exists()
+
+
+def test_promotion_63_one_add_then_the_commit(tmp_path, monkeypatch):
+    world = make_world(tmp_path, build_files={**BUILD_FILES, "pkg/[ab]x.py": "glob\n"})
+    plan = world.plan()
+    calls = []
+    real = subprocess.run
+
+    def spy(cmd, *args, **kwargs):
+        calls.append((cmd, kwargs.get("input")))
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", spy)
+
+    apply_promotion(plan)
+
+    add = ["git", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]
+    commit_argv = ["git", "commit", "--allow-empty", "-F", "-"]
+    argvs = [cmd for cmd, _ in calls]
+    assert [cmd for cmd in argvs if cmd[1] in ("add", "commit")] == [add, commit_argv]
+    assert sorted(calls[argvs.index(add)][1].split(b"\0")) == [
+        b":(literal)delta_console/a.py",
+        b":(literal)delta_console/new.py",
+        b":(literal)delta_console/old.py",
+        b":(literal)pkg/[ab]x.py",
+    ]
+
+
+def test_promotion_10_with_the_build_deleted_after_planning(tmp_path):
+    world = make_world(tmp_path)
+    plan = world.plan()
+    shutil.rmtree(world.build)
+
+    apply_promotion(plan)
+
+    assert committed(world.repo, "delta_console/new.py") == "NEW = 1\n"
+
+
+# --- The records ---------------------------------------------------------------------------------
+
+RECORD_REPO = {"README.md": "r\n", "delta_console/a.py": "A = 1\n"}
+RECORD_BUILD = {"delta_console/a.py": "A = 1\n", **MILESTONES}
+
+
+def records_world(tmp_path, *, build_files=None, **kwargs) -> World:
+    return make_world(
+        tmp_path, repo_files=RECORD_REPO, build_files=build_files or RECORD_BUILD, **kwargs
+    )
+
+
+@pytest.mark.parametrize(
+    ("old", "new"), [("pkg/Thing.py", "pkg/thing.py"), ("pkg/Sub/a.py", "pkg/sub/a.py")]
+)
+def test_a_move_that_changes_only_the_case_is_committed_under_the_new_name(tmp_path, old, new):
+    world = make_world(
+        tmp_path,
+        repo_files={**REPO_FILES, old: "OLD = 1\n"},
+        build_files={**BUILD_FILES, new: "NEW = 1\n"},
+    )
+
+    world.promote()
+
+    held = tree(world.repo)
+    assert new in held and old not in held
+    assert committed(world.repo, new) == "NEW = 1\n"
+    assert status(world.repo) == ""
+
+
+def test_records_80a_the_records_carried(tmp_path):
+    world = records_world(tmp_path)
+
+    plan = world.plan()
+    apply_promotion(plan)
+
+    assert [file.path for file in plan.records.added] == RECORDS
+    assert [path for path in tree(world.repo) if path.startswith(".ai/")] == RECORDS
+    for path, source in zip(
+        RECORDS,
+        (
+            ".ai/milestones/MILESTONE_1.md",
+            ".ai/milestones/MILESTONE_PLAN_Alpha.md",
+            ".ai/RETROSPECTIVE.md",
+        ),
+    ):
+        assert committed(world.repo, path) == MILESTONES[source]
+    assert f"Records: 3 file(s) under .ai/reports/builds/{BUILD}." in message_of(world.repo)
+
+
+def test_records_80a_the_bytes_are_the_committed_ones(tmp_path):
+    world = records_world(tmp_path)
+    write(world.build, {".ai/RETROSPECTIVE.md": "an uncommitted edit\n"})
+
+    records = plan_records(BUILD, world.repo, world.build, load_satellite_manifest(world.repo))
+
+    assert [(file.path, file.data) for file in records.added][-1] == (RECORDS[2], b"retro\n")
+
+
+def test_a_file_under_data_is_no_build(tmp_path):
+    write(tmp_path, {"data/f": "x"})
+    with pytest.raises(ValueError, match="no build f under"):
+        build_dir_of(tmp_path, "f")
+
+
+def test_records_80b_a_published_destination(tmp_path):
+    published = RECORDS_RULE.replace("publish = false", "publish = true")
+    manifest = '[satellite]\nthreshold = "v1"\n' + published + OWN_RULE + BUILT_RULE
+    world = records_world(tmp_path, manifest=manifest)
+
+    refused(
+        world,
+        f"the records of {BUILD} would not stay private: the first rule of hard-assets.toml for "
+        f'{", ".join(RECORDS)} is not promote = "carry", source = "parent", publish = false',
+    )
+
+
+def test_records_80c_other_bytes_are_never_rewritten(tmp_path):
+    world = records_world(tmp_path)
+    write(world.repo, {RECORDS[0]: "other\n"})
+    suffix = ": a build's records are never rewritten"
+
+    refused(world, f"{world.repo} already holds other bytes at {RECORDS[0]}{suffix}")
+
+    write(world.repo, {RECORDS[2]: "other\n"})
+    refused(
+        world, f"{world.repo} already holds other bytes at {RECORDS[0]}, {RECORDS[2]}{suffix}"
+    )
+
+
+def test_records_80d_one_already_there(tmp_path):
+    world = records_world(tmp_path)
+    write(world.repo, {RECORDS[0]: "one\n"})
+    commit(world.repo, "the first record")
+    write(world.repo, {RECORDS[2]: "retro\n"})
+
+    plan = world.plan()
+
+    assert plan.records.unchanged == [RECORDS[0]]
+    assert [file.path for file in plan.records.added] == RECORDS[1:]
+    assert plan.untracked == []
+    assert (
+        f"Records: 2 file(s) under .ai/reports/builds/{BUILD}, 1 already there."
+        in plan.message().splitlines()
+    )
+    apply_promotion(plan)
+    assert status(world.repo) == ""
+
+
+def test_records_80f_no_rule_over_the_records(tmp_path):
+    own = OWN_RULE.replace('".ai/**"', '".ai/source_root"')
+    manifest = '[satellite]\nthreshold = "v1"\n' + own + BUILT_RULE
+    world = records_world(tmp_path, manifest=manifest)
+    before = snapshot(world.repo)
+
+    with pytest.raises(ValueError, match="would not stay private") as planned:
+        world.plan()
+    with pytest.raises(ValueError, match="would not stay private") as recorded:
+        plan_records(BUILD, world.repo, world.build, load_satellite_manifest(world.repo))
+
+    for path in RECORDS:
+        assert path in str(planned.value)
+        assert path in str(recorded.value)
+    assert snapshot(world.repo) == before
+
+
+def test_records_80g_an_executable_is_a_record_and_a_link_is_none(tmp_path):
+    world = records_world(tmp_path)
+    (world.build / ".ai/milestones/MILESTONE_1.md").chmod(0o755)
+    (world.build / ".ai/milestones/MILESTONE_2.md").symlink_to("MILESTONE_1.md")
+    commit(world.build, "modes")
+
+    plan = world.plan()
+    apply_promotion(plan)
+
+    assert [file.path for file in plan.records.added] == RECORDS
+    assert tree(world.repo)[RECORDS[0]] == "100644"
+
+
+def test_records_summary_with_none():
+    assert satellite.BuildRecords(BUILD, Path("."), "d", [], []).summary() == "none"
+
+
+def test_records_81a_committed_alone(tmp_path):
+    world = records_world(tmp_path)
+    write(world.repo, {"scripts/other.sh": "other\n"})
+    git(world.repo, "add", "scripts/other.sh")
+
+    sha = apply_records(plan_records_commit(world.root, BUILD, world.repo))
+
+    assert sha == head(world.repo)
+    assert git(world.repo, "rev-parse", "HEAD^").stdout.strip() == world.close
+    changed = git(world.repo, "diff", "--name-only", "HEAD^", "HEAD").stdout.splitlines()
+    assert changed == RECORDS
+    assert message_of(world.repo) == f"Add the milestones and retrospective of {BUILD}"
+    assert status(world.repo) == "A  scripts/other.sh\n"
+
+
+def test_records_81b_a_rerun_adds_nothing(tmp_path):
+    world = records_world(tmp_path)
+    apply_records(plan_records_commit(world.root, BUILD, world.repo))
+
+    with pytest.raises(ValueError, match="nothing to add"):
+        plan_records_commit(world.root, BUILD, world.repo)
+
+
+def test_records_81b_a_build_with_nothing_to_record(tmp_path):
+    world = make_world(tmp_path)
+
+    with pytest.raises(ValueError) as error:
+        plan_records_commit(world.root, BUILD, world.repo)
+
+    assert str(error.value) == (
+        f"nothing to add: {BUILD} has no committed milestones or retrospective"
+    )
+
+
+def test_records_81b_no_close_packet(tmp_path):
+    world = records_world(tmp_path, close=False)
+
+    with pytest.raises(ValueError) as error:
+        plan_records_commit(world.root, BUILD, world.repo)
+
+    assert str(error.value) == f"no Close-Packet: {BUILD} commit"
+
+
+def test_records_81b_another_branch(tmp_path):
+    world = records_world(tmp_path)
+    git(world.repo, "checkout", "-q", "-b", "feature")
+
+    with pytest.raises(ValueError) as error:
+        plan_records_commit(world.root, BUILD, world.repo)
+
+    assert str(error.value) == "is on feature, not its working branch main"
+
+
+# --- Releases: helpers ---------------------------------------------------------------------------
+
+
+def rule(paths: str, publish: str, *, promote: str = "carry", docs: bool = False) -> str:
+    source = "" if promote == "drop" else 'source = "parent"\n'
     return (
-        f'\n[[rule]]\npaths = [{listed}]\npromote = "{"drop" if build else "carry"}"\n'
-        f'source = "{"build" if build else "parent"}"\npublish = {shown}\n'
+        f'\n[[rule]]\npaths = [{paths}]\npromote = "{promote}"\n{source}publish = {publish}\n'
         + ("docs = true\n" if docs else "")
         + 'reason = "r"\n'
     )
 
 
-def rel_manifest(*, first="", unpublished=UNPUBLISHED, published=PUBLISHED, satellite="") -> str:
-    return (
-        '[satellite]\nthreshold = "v1"\n'
-        + satellite
-        + first
-        + _rrule(unpublished, False)
-        + _rrule(published, True)
-        + _rrule(["pkg/**"], True, build=True)
-    )
-
-
-PROMOTION = "promote: b1's build-owned paths\n\nPromoted-Build: b1"
-
-
-def rel_sat(tmp_path, *, manifest=None, files=None, name="sat", message=PROMOTION):
-    """A satellite and its promotion commit `P`."""
-    repo = init_repo(tmp_path / name, commit=False)
-    base = {
-        "hard-assets.toml": manifest or rel_manifest(),
-        "README.md": "readme\n",
-        "LICENSE": "mit\n",
-        "docs/x.md": "x\n",
-        "private/secret.txt": "s\n",
-    }
-    for rel, value in {**base, **(files or {})}.items():
-        if value is not None:
-            put(repo, rel, value)
-    commit_all(repo, "satellite base")
-    put(repo, "pkg/a.py", "a1\n")
-    put(repo, "pkg/b.py", "b1\n")
-    return repo, commit_all(repo, message)
-
-
-def edit(repo: Path, files: dict, message: str = "edit") -> str:
-    for rel, value in files.items():
-        if value is None:
-            (repo / rel).unlink()
-        else:
-            put(repo, rel, value)
-    return commit_all(repo, message)
-
-
-def refs_of(repo: Path) -> str:
-    return git(repo, "for-each-ref", "--format=%(refname) %(objectname)").stdout
-
-
-def untouched(repo: Path) -> tuple:
-    return (head(repo), status(repo), git(repo, "ls-files", "-s").stdout, refs_of(repo))
-
-
-def message_of(repo: Path, rev: str) -> str:
-    return git(repo, "log", "-1", "--format=%B", rev).stdout.rstrip("\n") + "\n"
-
-
-def release_refused(repo: Path, tag: str, text: str, commit: str | None = None) -> str:
-    before = untouched(repo)
-    with pytest.raises(ValueError) as caught:
-        plan_release(repo, tag, commit)
-    assert text in str(caught.value)
-    assert untouched(repo) == before
-    return str(caught.value)
-
-
-def docs_refused(repo: Path, text: str, commit: str | None = None) -> str:
-    before = untouched(repo)
-    with pytest.raises(ValueError) as caught:
-        plan_docs_release(repo, commit)
-    assert text in str(caught.value)
-    assert untouched(repo) == before
-    return str(caught.value)
-
-
-def release_as(repo: Path, tag: str = "v1", commit: str | None = None) -> str:
-    return apply_release(plan_release(repo, tag, commit))
-
-
-def names(repo: Path, rev: str) -> list[str]:
-    return sorted(git(repo, "-c", "core.quotepath=off", "ls-tree", "-r", "--name-only", rev).stdout.splitlines())
-
-
-def blob(repo: Path, rev: str, path: str) -> bytes:
-    return subprocess.run(
-        ["git", "show", f"{rev}:{path}"], cwd=repo, capture_output=True, check=True, timeout=10
-    ).stdout
-
-
-# --- the data ----------------------------------------------------------------------------------
-
-
-def test_17_kinds_are_defined_once_by_value():
-    assert satellite.CLAIM_PATH == "unpublished path"
-    assert satellite.CLAIM_TAG == "tag not on the release branch"
-    assert satellite.CLAIM_HOME == "home path"
-    assert satellite._DEFAULT_CLAIMS == ("README.md",)
-    text = Path(satellite.__file__).read_text(encoding="utf-8")
-    for name in ("CLAIM_PATH", "CLAIM_TAG", "CLAIM_HOME", "_DEFAULT_CLAIMS"):
-        assert text.count(f"\n{name} = ") == 1
-    assert (satellite.DOCS_SOURCE_TRAILER, satellite.DOCS_ADDED) == ("Docs-Source", "added")
-    assert (satellite.DOCS_CHANGED, satellite.DOCS_DELETED) == ("changed", "deleted")
-
-
-def test_claim_render_and_frozen():
-    claim = Claim("README.md", 3, "docs/x.md", "unpublished path")
-    assert claim.render() == "README.md:3: docs/x.md (unpublished path)"
-    with pytest.raises(Exception):
-        claim.line = 4
-
-
-@pytest.mark.parametrize(
-    "line, tokens",
-    [
-        ("plain docs/x.md prose", []),
-        ("# docs/x.md", []),
-        ("see `docs/x.md` and `a b`", ["docs/x.md", "a", "b"]),
-        ("`./docs/` and `docs/`", ["docs"]),
-        ("[t](./docs/x.md#frag)", ["docs/x.md"]),
-        ("[t](<docs/x.md> \"title\")", ["docs/x.md"]),
-        ("[ref]: ./././docs/x.md", ["docs/x.md"]),
-        ("[a](https://example.com/a) `https://example.com/b` `mailto:a@b.c`", []),
-        ("[a](#only-a-fragment) `#x`", []),
-        ("`x` `x` [y](x)", ["x"]),
-        ("[`b`](a) `c`", ["b", "a", "c"]),
-    ],
+PRIVATE_RULE = rule('".ai/**", "docs/**", "private/**", "pages/draft.md"', "false")
+PUBLIC_RULE = rule(
+    '"README.md", "hard-assets.toml", "LICENSE", "pyproject.toml", "pages/**"', "true"
 )
-def test_17_claim_tokens(line, tokens):
-    assert claim_tokens(line) == tokens
+CODE_RULE = rule('"pkg/**", "delta_console/**"', "true", promote="drop")
+PLAN_RULE = rule('".ai/_directives/**"', '"plan"')
 
 
-def test_release_message_and_summary(tmp_path):
-    plan = Release(
-        repo=tmp_path, tag="v1", branch="main", release="release", commit="c" * 40,
-        promotion="p" * 40, build="b1", entries=[], tip=None,
+def release_manifest(*first: str, table: str = "") -> str:
+    """The base manifest, with `first` ahead of its rules and `table` added to [satellite]."""
+    head_ = f'[satellite]\nthreshold = "v1"\n{table}'
+    return head_ + "".join(first) + RECORDS_RULE + PRIVATE_RULE + PUBLIC_RULE + CODE_RULE
+
+
+RELEASE_REPO = {
+    "README.md": "readme\n",
+    "LICENSE": "license v1\n",
+    "docs/x.md": "x\n",
+    "delta_console/a.py": "A = 1\n",
+    ".ai/_directives/Alpha.md": "alpha v1\n",
+}
+RELEASE_BUILD = {"delta_console/a.py": "A = 2\n"}
+ALPHA_MD = ".ai/_directives/Alpha.md"
+
+
+def unpromoted(tmp_path, *, manifest=None, files=None, **kwargs) -> World:
+    return make_world(
+        tmp_path,
+        manifest=manifest or release_manifest(),
+        repo_files={**RELEASE_REPO, **(files or {})},
+        build_files=RELEASE_BUILD,
+        **kwargs,
     )
+
+
+def promoted(tmp_path, **kwargs) -> tuple[World, str]:
+    """A satellite with the build promoted into it, and the promotion."""
+    world = unpromoted(tmp_path, **kwargs)
+    return world, world.promote()
+
+
+def change(world: World, files: dict[str, str], message: str = "repository work") -> str:
+    write(world.repo, files)
+    return commit(world.repo, message)
+
+
+def release(world: World, tag: str, commit_: str | None = None) -> str:
+    return apply_release(plan_release(world.repo, tag, commit_))
+
+
+def refs(repo: Path) -> str:
+    listing = git(repo, "for-each-ref", "--format=%(refname) %(objectname)").stdout
+    return listing + head(repo) + status(repo)
+
+
+def rev(repo: Path, name: str) -> str:
+    return git(repo, "rev-parse", name).stdout.strip()
+
+
+def has_ref(repo: Path, name: str) -> bool:
+    return git(repo, "rev-parse", "--verify", "-q", name, check=False).returncode == 0
+
+
+def parents(repo: Path, sha: str) -> list[str]:
+    return git(repo, "log", "-1", "--format=%P", sha).stdout.split()
+
+
+def trailer(repo: Path, sha: str, key: str) -> str:
+    return git(repo, "log", "-1", f"--format=%(trailers:key={key},valueonly)", sha).stdout.strip()
+
+
+def files_at(repo: Path, sha: str) -> dict[str, str]:
+    """`{path: blob}` of a commit's tree."""
+    listing = git(repo, "ls-tree", "-r", "-z", "--full-tree", sha).stdout.split("\0")
+    return {line.split("\t", 1)[1]: line.split()[2] for line in listing if line}
+
+
+def show(repo: Path, sha: str, path: str) -> str:
+    return git(repo, "show", f"{sha}:{path}").stdout
+
+
+def index_of(repo: Path) -> str:
+    return git(repo, "ls-files", "-s").stdout
+
+
+def release_refused(world: World, *expected: str, tag: str = "v9", commit_=None) -> str:
+    """`plan_release` is refused naming every one of `expected`, with every ref unchanged."""
+    before = refs(world.repo)
+    with pytest.raises(ValueError) as error:
+        plan_release(world.repo, tag, commit_)
+    for part in expected:
+        assert part in str(error.value)
+    assert refs(world.repo) == before
+    return str(error.value)
+
+
+def docs_refused(world: World, *expected: str, commit_=None) -> str:
+    before = refs(world.repo)
+    with pytest.raises(ValueError) as error:
+        plan_docs_release(world.repo, commit_)
+    for part in expected:
+        assert part in str(error.value)
+    assert refs(world.repo) == before
+    return str(error.value)
+
+
+def release_argv(world: World, *argv: str) -> list[str]:
+    return ["promote", "release", "--repo", str(world.repo), *argv]
+
+
+def push(world: World, tmp_path: Path, remote: str, *refspecs: str) -> None:
+    bare = tmp_path / f"{remote}.git"
+    git(tmp_path, "init", "-q", "--bare", str(bare))
+    git(world.repo, "remote", "add", remote, str(bare))
+    _REAL_RUN(
+        ["git", "push", "-q", remote, *refspecs],
+        cwd=world.repo, check=True, capture_output=True, timeout=10,
+    )
+
+
+# --- Releases: the data --------------------------------------------------------------------------
+
+
+def test_release_data_renders():
+    assert Claim("R.md", 3, "a/b", "home path").render() == "R.md:3: a/b (home path)"
+    assert DocsChange("a", "changed", 2, 0).render() == "changed a (+2 -0)"
+    assert DocsChange("a", "added").render() == "added a (binary)"
+    assert (satellite.DOCS_SOURCE_TRAILER, satellite.RELEASE_SOURCE_TRAILER) == (
+        "Docs-Source", "Release-Source",
+    )
+    assert satellite.PROMOTION_COMMIT_TRAILER == "Promotion-Commit"
+    assert (satellite.DOCS_ADDED, satellite.DOCS_CHANGED, satellite.DOCS_DELETED) == (
+        "added", "changed", "deleted",
+    )
+
+
+def test_release_messages():
+    plan = Release(Path("."), "v1", "main", "release", A, B, "b1", [], None)
+
     assert plan.message() == (
-        "release: v1\n\nThe promotion of b1, released from " + "c" * 12 + ".\n\n"
-        + "Promotion-Commit: " + "p" * 40 + "\nRelease-Source: " + "c" * 40 + "\n"
+        f"release: v1\n\nThe promotion of b1, released from {'a' * 12}.\n\n"
+        f"Promotion-Commit: {B}\nRelease-Source: {A}"
     )
-    plan.plan_source = "s" * 40
-    assert plan.message().endswith("Release-Source: " + "c" * 40 + "\nPlan-Source: " + "s" * 40 + "\n")
     assert plan.claims_summary() == "no references outside the published tree"
-    plan.claims = [Claim("README.md", 1, "x", "home path")] * 2
+    plan.plan_source, plan.claims = C, [Claim("R", 1, "t", "home path")] * 2
+    assert plan.message().endswith(f"Release-Source: {A}\nPlan-Source: {C}")
     assert plan.claims_summary() == "2 reference(s) outside the published tree"
-    assert (plan.plan_entries, plan.plan_note, plan.claims_unread) == (0, "", [])
 
-
-def test_70_docs_data():
-    assert DocsChange("a.md", "changed", 1, 0).render() == "changed a.md (+1 -0)"
-    assert DocsChange("a.png", "deleted").render() == "deleted a.png (binary)"
-    plan = DocsRelease(Path("."), "main", "release", "c" * 40, "t" * 40, [], [])
-    assert plan.message() == (
-        f"release: the docs of {'c' * 12}\n\nThe docs paths of {'c' * 12} on {'t' * 12}; no tag.\n\n"
-        f"Docs-Source: {'c' * 40}\n"
-    )
-    assert (plan.held, plan.claims_unread) == ([], [])
-
-
-# --- 11 to 16 ----------------------------------------------------------------------------------
-
-
-def test_11_first_release_is_a_root_of_the_published_paths(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    before = untouched(repo)[:3]
-    plan = plan_release(repo, "v1")
-    sha = apply_release(plan)
-    assert untouched(repo)[:3] == before
-    assert git(repo, "rev-parse", "refs/heads/release").stdout.strip() == sha
-    assert git(repo, "rev-list", "--parents", "-n1", sha).stdout.split() == [sha]
-    assert names(repo, sha) == ["LICENSE", "README.md", "pkg/a.py", "pkg/b.py"]
-    assert message_of(repo, sha) == plan.message()
-    assert f"Promotion-Commit: {p}\nRelease-Source: {p}\n" in message_of(repo, sha)
-    assert git(repo, "cat-file", "-t", "v1").stdout.strip() == "tag"
-    assert git(repo, "rev-parse", "v1^{commit}").stdout.strip() == sha
-    assert (plan.promotion, plan.build, plan.commit, plan.tip) == (p, "b1", p, None)
-
-
-def test_11_a_carry_commit_layout_is_found_as_p_naming_its_build(tmp_path):
-    carry = "promote: b1's build-owned paths\n\nCarried: 2 added.\n\n- pkg/a.py\n- pkg/b.py\n\nPromoted-Build: b1"
-    repo, p = rel_sat(tmp_path, message=carry)
-    plan = plan_release(repo, "v1")
-    assert (plan.promotion, plan.build) == (p, "b1")
-
-
-def test_11_p_is_found_by_its_trailer_never_its_subject(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    edit(repo, {"README.md": "more\n"}, "promote: b2's build-owned paths")
-    assert plan_release(repo, "v1").promotion == p
-    bare, _ = rel_sat(tmp_path, name="bare", message="promote: b2's build-owned paths")
-    release_refused(bare, "v1", "no promotion behind")
-
-
-def test_12_a_repository_owned_change_is_the_second_release(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    first = release_as(repo, "v1")
-    c = edit(repo, {"README.md": "newer\n"})
-    second = release_as(repo, "v2")
-    assert git(repo, "rev-parse", f"{second}^").stdout.strip() == first
-    assert blob(repo, second, "README.md") == b"newer\n"
-    assert f"Promotion-Commit: {p}\nRelease-Source: {c}\n" in message_of(repo, second)
-
-
-def test_13a_a_build_owned_change_after_p_is_refused(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    edit(repo, {"pkg/a.py": "a2\n", "README.md": "r2\n"})
-    text = release_refused(repo, "v1", f"build-owned path(s) changed since the promotion {p} (b1): pkg/a.py")
-    assert "README.md" not in text
-
-
-def test_13b_a_later_manifest_that_reclassifies_it_does_not_release_it(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    reclassified = rel_manifest(first=_rrule(["pkg/**"], True))
-    edit(repo, {"pkg/a.py": "a2\n", "hard-assets.toml": reclassified, "README.md": "r2\n"})
-    text = release_refused(repo, "v1", "build-owned path(s) changed since the promotion")
-    assert "pkg/a.py" in text and "README.md" not in text
-
-
-def test_13c_only_the_later_manifest_owns_it(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    owned = rel_manifest(first=_rrule(["docs/**"], True, build=True))
-    edit(repo, {"docs/x.md": "x2\n", "hard-assets.toml": owned, "README.md": "r2\n"})
-    text = release_refused(repo, "v1", "build-owned path(s) changed since the promotion")
-    assert "docs/x.md" in text and "README.md" not in text
-
-
-def test_14_a_release_behind_the_last_one_and_an_unpublished_only_change(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    later = edit(repo, {"README.md": "later\n"})
-    release_as(repo, "v1", later)
-    release_refused(repo, "v2", "a release only moves forward", p)
-    edit(repo, {"docs/x.md": "unpublished change\n"})
-    release_refused(repo, "v2", "nothing to release")
-
-
-def test_15_no_promotion(tmp_path):
-    repo, _ = rel_sat(tmp_path, message="no trailer here")
-    release_refused(repo, "v1", "no promotion behind")
-
-
-def test_15_a_commit_off_the_working_branch(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    git(repo, "checkout", "-q", "-b", "side")
-    side = edit(repo, {"README.md": "side\n"})
-    git(repo, "checkout", "-q", "main")
-    release_refused(repo, "v1", "not on the working branch", side)
-    release_refused(repo, "v1", "does not name a commit", "no-such-commit")
-
-
-def test_15_an_already_released_commit(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    release_as(repo, "v1")
-    release_refused(repo, "v2", f"already released: ")
-
-
-def test_15_an_existing_tag(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    git(repo, "tag", "v1", p)
-    release_refused(repo, "v1", "already exists")
-
-
-@pytest.mark.parametrize("tag", ["-v1", "a b", "v1..2", "", "v1~"])
-def test_15_a_bad_tag_name(tmp_path, tag):
-    repo, _ = rel_sat(tmp_path)
-    release_refused(repo, tag, "not a tag name")
-
-
-def test_15_the_promotion_trailer_on_a_merged_side_branch_only(tmp_path):
-    repo, _ = rel_sat(tmp_path, message="plain")
-    git(repo, "checkout", "-q", "-b", "side")
-    edit(repo, {"README.md": "side\n"}, "promote\n\nPromoted-Build: b9")
-    git(repo, "checkout", "-q", "main")
-    edit(repo, {"LICENSE": "mit2\n"})
-    git(repo, "merge", "--no-ff", "-q", "-m", "merge side", "side")
-    release_refused(repo, "v1", "no promotion behind")
-
-
-def test_15_the_release_branch_checked_out(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    git(repo, "branch", "release", p)
-    wt = tmp_path / "wt"
-    git(repo, "worktree", "add", "-q", str(wt), "release")
-    release_refused(repo, "v1", "has release checked out")
-    git(repo, "worktree", "remove", "--force", str(wt))
-
-
-def test_15_the_tip_that_is_no_release(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    git(repo, "branch", "release", p)
-    edit(repo, {"README.md": "x\n"})
-    release_refused(repo, "v1", "carries no Release-Source or Docs-Source: it was not made by promote release")
-
-
-def test_15_an_unclassified_path(tmp_path):
-    repo, _ = rel_sat(tmp_path, files={"loose/file.txt": "x\n"})
-    release_refused(repo, "v1", "classifies: loose/file.txt")
-
-
-def test_16a_a_dry_run_writes_no_ref(tmp_path):
-    repo, _ = rel_sat(tmp_path)
-    before = untouched(repo)
-    plan_release(repo, "v1")
-    assert untouched(repo) == before
-    assert git(repo, "tag").stdout == ""
-
-
-def test_16b_a_release_needs_no_framework_root(tmp_path, monkeypatch):
-    monkeypatch.delenv("DELTA_FRAMEWORK_ROOT", raising=False)
-    repo, _ = rel_sat(tmp_path)
-    assert len(release_as(repo)) == 40
-
-
-def test_16c_a_release_ref_made_after_the_plan_fails_a_first_release(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    plan = plan_release(repo, "v1")
-    git(repo, "branch", "release", p)
-    with pytest.raises(RuntimeError):
-        apply_release(plan)
-    assert git(repo, "rev-parse", "refs/heads/release").stdout.strip() == p
-    assert git(repo, "tag").stdout == ""
-
-
-def test_16d_a_release_ref_moved_after_the_plan_fails_a_later_release(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    first = release_as(repo, "v1")
-    edit(repo, {"README.md": "two\n"})
-    plan = plan_release(repo, "v2")
-    git(repo, "update-ref", "refs/heads/release", p)
-    with pytest.raises(RuntimeError):
-        apply_release(plan)
-    assert git(repo, "rev-parse", "refs/heads/release").stdout.strip() == p != first
-    assert git(repo, "tag").stdout.split() == ["v1"]
-
-
-def test_16e_the_default_commit_is_the_working_branch_tip_never_head(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    c = edit(repo, {"README.md": "later\n"})
-    git(repo, "checkout", "-q", "--detach", p)
-    sha = release_as(repo, "v1")
-    assert f"Release-Source: {c}\n" in message_of(repo, sha)
-    assert head(repo) == p
-
-
-def test_16f_a_tag_made_after_the_plan_removes_a_first_release_ref(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    plan = plan_release(repo, "v1")
-    git(repo, "tag", "v1", p)
-    with pytest.raises(RuntimeError) as caught:
-        apply_release(plan)
-    assert str(caught.value).startswith("tag v1 failed; refs/heads/release removed: ")
-    assert git(repo, "rev-parse", "--verify", "-q", "refs/heads/release", check=False).returncode != 0
-    assert git(repo, "rev-parse", "v1").stdout.strip() == p
-    git(repo, "tag", "-d", "v1")
-    assert len(release_as(repo, "v1")) == 40
-
-
-def test_16g_a_tag_made_after_the_plan_moves_a_later_release_ref_back(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    first = release_as(repo, "v1")
-    edit(repo, {"README.md": "two\n"})
-    plan = plan_release(repo, "v2")
-    git(repo, "tag", "v2", p)
-    with pytest.raises(RuntimeError) as caught:
-        apply_release(plan)
-    assert str(caught.value).startswith(f"tag v2 failed; refs/heads/release moved back to {first[:12]}: ")
-    assert git(repo, "rev-parse", "refs/heads/release").stdout.strip() == first
-    assert git(repo, "rev-parse", "v2").stdout.strip() == p
-    git(repo, "tag", "-d", "v2")
-    second = release_as(repo, "v2")
-    assert git(repo, "rev-parse", f"{second}^").stdout.strip() == first
-
-
-def test_apply_uses_a_temporary_index_and_leaves_none_behind(tmp_path, monkeypatch):
-    seen = []
-    real = satellite.subprocess.run
-
-    def spy(cmd, *a, **k):
-        env = k.get("env")
-        if env and "GIT_INDEX_FILE" in env:
-            seen.append((cmd[1], env["GIT_INDEX_FILE"]))
-        return real(cmd, *a, **k)
-
-    monkeypatch.setattr(satellite.subprocess, "run", spy)
-    repo, _ = rel_sat(tmp_path)
-    plan = plan_release(repo, "v1")
-    apply_release(plan)
-    assert [c for c, _ in seen] == ["read-tree", "update-index", "write-tree", "commit-tree"]
-    assert len({f for _, f in seen}) == 1
-    assert not Path(seen[0][1]).exists()
-    assert not Path(seen[0][1]).is_relative_to(repo)
-
-
-def test_apply_passes_zeros_for_a_first_release_and_the_tip_for_a_later_one(tmp_path, monkeypatch):
-    calls = []
-    real = satellite.subprocess.run
-
-    def spy(cmd, *a, **k):
-        if cmd[1:3] == ["update-ref", "refs/heads/release"]:
-            calls.append(cmd[3:])
-        return real(cmd, *a, **k)
-
-    monkeypatch.setattr(satellite.subprocess, "run", spy)
-    repo, _ = rel_sat(tmp_path)
-    first = release_as(repo, "v1")
-    edit(repo, {"README.md": "two\n"})
-    second = release_as(repo, "v2")
-    assert calls == [[first, ZEROS], [second, first]]
-
-
-# --- 17: the claims list -----------------------------------------------------------------------
-
-CLAIMS_RULES = rel_manifest(first=_rrule(["pages/private.md"], False))
-
-
-def claims_of(repo: Path, tag: str = "v1", commit=None) -> list[str]:
-    return [c.render() for c in plan_release(repo, tag, commit).claims]
-
-
-def test_17_unpublished_paths_are_listed_and_published_ones_are_not(tmp_path):
-    readme = (
-        "see `private/secret.txt`\n"
-        "dir `./private/`\n"
-        "[x](./docs/x.md#sec)\n"
-        "[y]: ./docs/x.md\n"
-        "published `pages/pub.md` and `pages`\n"
-        "dir `pages/` beside `pages/private.md`\n"
-        "plain private/secret.txt prose\n"
-        "link [z](https://example.com/docs/x.md) `https://example.com/docs/x.md`\n"
-    )
-    repo, _ = rel_sat(
-        tmp_path,
-        manifest=CLAIMS_RULES,
-        files={"README.md": readme, "pages/pub.md": "p\n", "pages/private.md": "q\n"},
-    )
-    plan = plan_release(repo, "v1")
-    assert [c.render() for c in plan.claims] == [
-        "README.md:1: private/secret.txt (unpublished path)",
-        "README.md:2: private (unpublished path)",
-        "README.md:3: docs/x.md (unpublished path)",
-        "README.md:4: docs/x.md (unpublished path)",
-        "README.md:6: pages/private.md (unpublished path)",
-    ]
-    assert plan.claims_summary() == "5 reference(s) outside the published tree"
-    sha = apply_release(plan)  # a claim never refuses a release
-    assert len(sha) == 40
-
-
-def test_17_a_clean_readme_has_no_claim(tmp_path):
-    repo, _ = rel_sat(tmp_path)
-    plan = plan_release(repo, "v1")
-    assert plan.claims == [] and plan.claims_unread == []
-    assert plan.claims_summary() == "no references outside the published tree"
-
-
-def test_17_tags_not_on_the_release_branch_are_listed(tmp_path):
-    repo, _ = rel_sat(tmp_path, files={"README.md": "`v1` is out; `wip-light` `wip-ann`\n"})
-    first = release_as(repo, "v1")
-    c = edit(repo, {"README.md": "`v1` is out; `wip-light` `wip-ann`\nmore\n"})
-    git(repo, "tag", "wip-light", c)
-    git(repo, "tag", "-a", "wip-ann", "-m", "x", c)
-    assert claims_of(repo, "v2") == [
-        "README.md:1: wip-light (tag not on the release branch)",
-        "README.md:1: wip-ann (tag not on the release branch)",
-    ]
-
-
-def test_17_with_no_release_every_existing_tag_is_listed(tmp_path):
-    repo, p = rel_sat(tmp_path, files={"README.md": "`old`\n"})
-    git(repo, "tag", "old", p)
-    assert claims_of(repo) == ["README.md:1: old (tag not on the release branch)"]
-
-
-def test_17_a_token_that_is_both_lists_its_path_first(tmp_path):
-    repo, p = rel_sat(tmp_path, files={"README.md": "`docs`\n"})
-    git(repo, "tag", "docs", p)
-    assert claims_of(repo) == [
-        "README.md:1: docs (unpublished path)",
-        "README.md:1: docs (tag not on the release branch)",
-    ]
-
-
-def test_17_home_paths_from_anywhere_in_a_line(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    monkeypatch.setenv("HOME", str(home))
-    text = (
-        f"see {home}/proj/a.txt, then\n"
-        f"sibling {home}2/x and {home}_x and {home}-x\n"
-        "tilde ~/proj and /Users/<you>/proj\n"
-        f"(\"{home}/quoted\") `{home}/ticked`.\n"
-        f"{home}/first `older` {home}/last\n"
-    )
-    repo, p = rel_sat(tmp_path, files={"README.md": text})
-    git(repo, "tag", "older", p)
-    assert claims_of(repo) == [
-        f"README.md:1: {home}/proj/a.txt (home path)",
-        f"README.md:4: {home}/quoted (home path)",
-        f"README.md:4: {home}/ticked (home path)",
-        f"README.md:5: {home}/first (home path)",
-        "README.md:5: older (tag not on the release branch)",
-        f"README.md:5: {home}/last (home path)",
-    ]
-
-
-def test_17_an_explicit_claims_file_unpublished_at_c_refuses(tmp_path):
-    manifest = rel_manifest(satellite='claims = ["docs/x.md"]\n')
-    repo, c = rel_sat(tmp_path, manifest=manifest)
-    release_refused(repo, "v1", f"claims file(s) not published at {c[:12]}: docs/x.md")
-
-
-def test_17_an_explicit_readme_absent_refuses_and_a_default_one_is_one_line(tmp_path):
-    repo, c = rel_sat(tmp_path, files={"README.md": None})
-    plan = plan_release(repo, "v1")
-    assert plan.claims == []
-    assert plan.claims_unread == [f"README.md: not in the published tree of {c[:12]}; no claims read"]
-    explicit = rel_manifest(satellite='claims = ["README.md"]\n')
-    repo2, c2 = rel_sat(tmp_path, name="sat2", manifest=explicit, files={"README.md": None})
-    release_refused(repo2, "v1", f"claims file(s) not published at {c2[:12]}: README.md")
-
-
-def test_17_claims_files_are_read_from_the_commit_not_the_working_tree(tmp_path):
-    repo, _ = rel_sat(tmp_path, files={"README.md": "`docs/x.md`\n"})
-    put(repo, "README.md", "clean\n")  # an uncommitted edit
-    assert claims_of(repo) == ["README.md:1: docs/x.md (unpublished path)"]
-
-
-# --- 18: published tracking refs ---------------------------------------------------------------
-
-
-def _bare(tmp_path: Path, repo: Path) -> Path:
-    bare = tmp_path / "bare.git"
-    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True, timeout=10)
-    git(repo, "remote", "add", "origin", str(bare))
-    return bare
-
-
-def test_18a_a_pushed_release_blocks_a_re_release(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    _bare(tmp_path, repo)
-    sha = release_as(repo, "v1")
-    git(repo, "push", "-q", "origin", "release:release", "v1")
-    git(repo, "branch", "-D", "release")
-    git(repo, "tag", "-d", "v1")
-    edit(repo, {"README.md": "fix\n"})
-    text = release_refused(repo, "v2", "refs/remotes/origin/release")
-    assert f"is at {sha}" in text and "git branch release refs/remotes/origin/release" in text
-
-
-def test_18b_the_fix_is_the_pushed_releases_child(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    _bare(tmp_path, repo)
-    pushed = release_as(repo, "v1")
-    git(repo, "push", "-q", "origin", "release:release", "v1")
-    git(repo, "branch", "-D", "release")
-    git(repo, "tag", "-d", "v1")
-    git(repo, "branch", "release", "refs/remotes/origin/release")
-    edit(repo, {"README.md": "fix\n"})
-    second = release_as(repo, "v2")
-    assert git(repo, "rev-parse", f"{second}^").stdout.strip() == pushed
-
-
-def test_18c_the_published_branch_names_the_checked_ref(tmp_path):
-    repo, _ = rel_sat(tmp_path, manifest=rel_manifest(satellite='published_branch = "main"\n'))
-    _bare(tmp_path, repo)
-    release_as(repo, "v1")
-    git(repo, "push", "-q", "origin", "release:main")
-    git(repo, "branch", "-D", "release")
-    git(repo, "tag", "-d", "v1")
-    edit(repo, {"README.md": "fix\n"})
-    release_refused(repo, "v2", "refs/remotes/origin/main")
-
-
-def test_18d_a_backup_of_the_working_branch_blocks_nothing(tmp_path):
-    repo, _ = rel_sat(tmp_path, manifest=rel_manifest(satellite='published_branch = "main"\n'))
-    _bare(tmp_path, repo)
-    git(repo, "push", "-q", "origin", "main")
-    assert len(release_as(repo, "v1")) == 40
-
-
-# --- 59, 60, 79 --------------------------------------------------------------------------------
-
-
-def test_59_a_plan_source_that_names_no_commit_is_refused(tmp_path):
-    bogus = "ab" * 20
-    repo, p = rel_sat(tmp_path, message=f"promote\n\nPlan-Source: {bogus}\nPromoted-Build: b1")
-    text = release_refused(
-        repo, "v1",
-        f"the promotion {p[:12]} records Plan-Source: {bogus}, which is not an ancestor of it: "
-        "its directives cannot be published",
-    )
-    assert text == (
-        f"the promotion {p[:12]} records Plan-Source: {bogus}, which is not an ancestor of it: "
-        "its directives cannot be published"
+    docs = DocsRelease(Path("."), "main", "release", A, B, [], [])
+    assert docs.message() == (
+        f"release: the docs of {'a' * 12}\n\nThe docs paths of {'a' * 12} on {'b' * 12}; no tag."
+        f"\n\nDocs-Source: {A}"
     )
 
 
-def test_60_a_path_with_a_space_and_a_non_ascii_character(tmp_path):
-    data = "bé bytes\n".encode()
-    repo, _ = rel_sat(tmp_path, files={"pages/a bé.md": data})
-    sha = release_as(repo)
-    assert "pages/a bé.md" in names(repo, sha)
-    assert blob(repo, sha, "pages/a bé.md") == data
-
-
-def test_79_a_mismatched_version_is_refused(tmp_path):
-    repo, c = rel_sat(tmp_path, files={"pyproject.toml": '[project]\nname = "x"\nversion = "0.2.0"\n'})
-    text = release_refused(
-        repo, "v0.3.0",
-        f"the tag v0.3.0 releases version 0.3.0, but pyproject.toml at {c[:12]} says "
-        "[project].version = '0.2.0': bump one of them",
+def test_claim_tokens():
+    line = (
+        "See `./docs/a.md# x` and `pkg/ b` then [t](./docs/b.md#frag \"Title\") or "
+        "[u](<c d.md>), `https://x.org/p` [m](mailto:a@b.c) `docs/a.md` docs/prose.md `./` `#top`"
     )
-    assert text
+
+    assert claim_tokens(line) == ["docs/a.md", "x", "pkg", "b", "docs/b.md", "c d.md"]
+    assert claim_tokens("[ref]: ././docs/ref.md#part") == ["docs/ref.md"]
+    for no_token in ("```", "```bash", "~~~", "# docs/x.md", "[^1]: note", "see docs/x.md"):
+        assert claim_tokens(no_token) == [], no_token
 
 
-def test_79_a_matching_version_is_released_with_or_without_the_v(tmp_path):
-    repo, _ = rel_sat(tmp_path, files={"pyproject.toml": '[project]\nname = "x"\nversion = "0.3.0"\n'})
-    assert plan_release(repo, "0.3.0").tag == "0.3.0"
-    assert len(release_as(repo, "v0.3.0")) == 40
+# --- Releases: the tagged release ----------------------------------------------------------------
 
 
-def test_79_no_pyproject_and_a_poetry_only_version_are_not_checked(tmp_path):
-    repo, _ = rel_sat(tmp_path)
-    assert plan_release(repo, "v9.9.9").tag == "v9.9.9"
-    poetry, _ = rel_sat(
-        tmp_path, name="poetry", files={"pyproject.toml": '[tool.poetry]\nversion = "0.1.0"\n'}
-    )
-    assert plan_release(poetry, "v9.9.9").tag == "v9.9.9"
+def test_release_11_the_first_release(tmp_path):
+    world, promotion = promoted(tmp_path)
+    before = (head(world.repo), status(world.repo), index_of(world.repo))
 
+    sha = release(world, "v1")
 
-def test_79_an_invalid_pyproject_names_itself(tmp_path):
-    repo, _ = rel_sat(tmp_path, files={"pyproject.toml": "[project\n"})
-    release_refused(repo, "v1", "pyproject.toml")
-
-
-# --- 26 to 29: the plan source -----------------------------------------------------------------
-
-PLAN_RULE = _rrule([".ai/_directives/**"], "plan")
-
-
-def plan_world(tmp_path, *, plan_source: bool = True, extra_c: dict | None = None, manifest_c=None):
-    repo = init_repo(tmp_path / "psat", commit=False)
-    for rel, value in {
-        "hard-assets.toml": rel_manifest(),
-        "README.md": "readme\n",
-        "docs/x.md": "x\n",
-        "private/secret.txt": "s\n",
-        ".ai/_directives/Alpha.md": "alpha v1\n",
-    }.items():
-        put(repo, rel, value)
-    s = commit_all(repo, "satellite base")
-    put(repo, "pkg/a.py", "a1\n")
-    put(repo, ".ai/_directives/Alpha.md", "alpha v2\n")
-    trailers = (f"Plan-Source: {s}\n" if plan_source else "") + "Promoted-Build: b1"
-    p = commit_all(repo, f"promote: b1's build-owned paths\n\n{trailers}")
-    files = {
-        "hard-assets.toml": manifest_c or rel_manifest(first=PLAN_RULE),
-        ".ai/_directives/Alpha.md": "alpha v3\n",
-        ".ai/_directives/Beta.md": "beta, written after the plan\n",
-        **(extra_c or {}),
+    assert parents(world.repo, sha) == []
+    tracked = files_at(world.repo, promotion)
+    assert files_at(world.repo, sha) == {
+        path: tracked[path]
+        for path in ("LICENSE", "README.md", "delta_console/a.py", "hard-assets.toml")
     }
-    c = edit(repo, files, "manifest, amended directive and a new one")
-    return repo, s, p, c
+    assert trailer(world.repo, sha, "Promotion-Commit") == promotion
+    assert trailer(world.repo, sha, "Release-Source") == promotion
+    assert trailer(world.repo, sha, "Plan-Source") == world.source
+    assert rev(world.repo, "refs/heads/release") == sha
+    assert git(world.repo, "cat-file", "-t", "refs/tags/v1").stdout == "tag\n"
+    assert rev(world.repo, "v1^{commit}") == sha
+    assert (head(world.repo), status(world.repo), index_of(world.repo)) == before
 
 
-def test_27_the_plan_rule_in_cs_manifest_alone_and_the_plan_source_s_directive(tmp_path):
-    repo, s, p, c = plan_world(tmp_path)
-    assert "plan" not in blob(repo, s, "hard-assets.toml").decode()
-    plan = plan_release(repo, "v1")
-    paths = [line.partition("\t")[2] for line in plan.entries]
-    assert ".ai/_directives/Alpha.md" in paths  # (a)
-    assert ".ai/_directives/Beta.md" not in paths  # (c)
-    assert len(paths) == len(set(paths))  # (d)
-    assert (plan.plan_source, plan.plan_entries, plan.plan_note) == (s, 1, "")
-    sha = apply_release(plan)
-    assert blob(repo, sha, ".ai/_directives/Alpha.md") == b"alpha v1\n"  # (b), (g)
-    assert f"Plan-Source: {s}\n" in message_of(repo, sha)  # (e)
-    assert f"Promotion-Commit: {p}\nRelease-Source: {c}\n" in message_of(repo, sha)
-
-
-def test_27h_claims_are_read_as_the_plan_source_holds_them(tmp_path):
-    manifest = rel_manifest(first=PLAN_RULE, satellite='claims = [".ai/_directives/Alpha.md"]\n')
-    repo = init_repo(tmp_path / "hsat", commit=False)
-    files = {
-        "hard-assets.toml": rel_manifest(),
-        "docs/x.md": "x\n",
-        "private/secret.txt": "s\n",
-        ".ai/_directives/Alpha.md": "cites `docs/x.md`\n",
-    }
-    for rel, value in files.items():
-        put(repo, rel, value)
-    s = commit_all(repo, "base")
-    put(repo, "pkg/a.py", "a\n")
-    commit_all(repo, f"promote\n\nPlan-Source: {s}\nPromoted-Build: b1")
-    edit(repo, {"hard-assets.toml": manifest, ".ai/_directives/Alpha.md": "cites `private/secret.txt`\n"})
-    assert claims_of(repo) == [".ai/_directives/Alpha.md:1: docs/x.md (unpublished path)"]
-
-
-def test_28_a_plan_source_off_the_working_branch_is_refused(tmp_path):
-    repo, s, _, _ = plan_world(tmp_path)
-    git(repo, "checkout", "-q", "-b", "side", s)
-    off = edit(repo, {"README.md": "side\n"})
-    git(repo, "checkout", "-q", "main")
-    bad, _ = rel_sat(tmp_path, name="bad", message=f"promote\n\nPlan-Source: {off}\nPromoted-Build: b1")
-    git(bad, "fetch", "-q", str(repo), "side")  # the object is there, off the branch
-    release_refused(bad, "v1", f"records Plan-Source: {off}, which is not an ancestor of it")
-
-
-def test_29_no_plan_source_publishes_the_directive_as_the_promotion_holds_it(tmp_path):
-    repo, s, p, c = plan_world(tmp_path, plan_source=False)
-    plan = plan_release(repo, "v1")
-    assert plan.plan_source is None
-    assert plan.plan_note == (
-        f'the promotion {p[:12]} records no Plan-Source: the publish = "plan" paths are '
-        "published as it holds them"
+def test_release_11_a_carry_commit_is_a_promotion_found_by_its_trailer(tmp_path):
+    world, _ = promoted(tmp_path)
+    carry = change(
+        world,
+        {"LICENSE": "carried\n"},
+        "chore: carry the hard assets\n\nManifest: 1 carried.\n\n"
+        "Parent wins (overwrote the build's copy):\n- LICENSE\n\nPromoted-Build: b7",
     )
-    sha = apply_release(plan)
-    assert blob(repo, sha, ".ai/_directives/Alpha.md") == b"alpha v2\n"
-    assert "Plan-Source" not in message_of(repo, sha)
+
+    plan = plan_release(world.repo, "v1")
+
+    assert (plan.promotion, plan.build) == (carry, "b7")
 
 
-def test_29_a_promotion_with_no_plan_entries_has_no_note(tmp_path):
-    repo, _ = rel_sat(tmp_path)
-    assert plan_release(repo, "v1").plan_note == ""
+def test_release_11_a_subject_is_never_a_promotion(tmp_path):
+    world, promotion = promoted(tmp_path)
+    change(world, {"LICENSE": "x\n"}, "promote: b2's build-owned paths")
+
+    assert plan_release(world.repo, "v1").promotion == promotion
 
 
-# --- 70 to 73: the docs release ----------------------------------------------------------------
+def test_release_11_a_subject_alone_is_refused(tmp_path):
+    world = unpromoted(tmp_path)
+    change(world, {"LICENSE": "x\n"}, "promote: b2's build-owned paths")
 
-PNG = b"\x89PNG\x00\x01\xff\x00"
-DOCS_FIRST = _rrule(["README.md", "assets/**"], True, docs=True)
-DOCS_MANIFEST = rel_manifest(
-    first=DOCS_FIRST, published=["LICENSE", "pages/**", "pyproject.toml"]
-)
+    release_refused(world, "no promotion behind")
 
 
-def docs_world_v1(tmp_path, **kw):
-    repo, p = rel_sat(
+def test_release_12_a_second_release(tmp_path):
+    world, promotion = promoted(tmp_path)
+    first = release(world, "v1")
+    tip = change(world, {"LICENSE": "license v2\n"})
+
+    second = release(world, "v2")
+
+    assert parents(world.repo, second) == [first]
+    assert show(world.repo, second, "LICENSE") == "license v2\n"
+    assert trailer(world.repo, second, "Promotion-Commit") == promotion
+    assert trailer(world.repo, second, "Release-Source") == tip
+
+
+def build_change_refused(world: World, promotion: str, owned: str, beside: str) -> None:
+    message = release_refused(world, f"since the promotion {promotion} ({BUILD}): {owned}")
+    assert beside not in message
+
+
+def test_release_13a_a_build_owned_change(tmp_path):
+    world, promotion = promoted(tmp_path)
+    change(world, {"delta_console/a.py": "A = 3\n", "LICENSE": "new\n"})
+
+    build_change_refused(world, promotion, "delta_console/a.py", "LICENSE")
+
+
+def test_release_13b_reclassified_as_repository_owned(tmp_path):
+    world, promotion = promoted(tmp_path)
+    change(world, {"delta_console/a.py": "A = 3\n", "LICENSE": "new\n"})
+    change(
+        world,
+        {MANIFEST_FILENAME: release_manifest(rule('"delta_console/**"', "true"))},
+        "reclassify",
+    )
+
+    build_change_refused(world, promotion, "delta_console/a.py", "LICENSE")
+
+
+def test_release_13c_build_owned_under_the_released_manifest_only(tmp_path):
+    world, promotion = promoted(tmp_path)
+    change(world, {"docs/x.md": "edited\n", "LICENSE": "new\n"})
+    change(
+        world,
+        {MANIFEST_FILENAME: release_manifest(rule('"docs/**"', "true", promote="drop"))},
+        "reclassify",
+    )
+
+    build_change_refused(world, promotion, "docs/x.md", "LICENSE")
+
+
+def test_release_14_a_commit_behind_the_tip(tmp_path):
+    world, promotion = promoted(tmp_path)
+    change(world, {"LICENSE": "later\n"})
+    release(world, "v1")
+
+    assert release_refused(world, commit_=promotion) == "a release only moves forward"
+
+
+def test_release_14_only_an_unpublished_change(tmp_path):
+    world, _ = promoted(tmp_path)
+    release(world, "v1")
+    change(world, {"docs/x.md": "changed\n"})
+
+    assert release_refused(world) == "nothing to release"
+
+
+def test_release_15_no_promotion(tmp_path):
+    release_refused(unpromoted(tmp_path), "no promotion behind")
+
+
+def test_release_15_a_commit_off_the_working_branch(tmp_path):
+    world, _ = promoted(tmp_path)
+    side = off_branch(world)
+
+    release_refused(world, side, "not an ancestor of refs/heads/main", commit_=side)
+
+
+def test_release_15_a_commit_that_does_not_resolve(tmp_path):
+    world, _ = promoted(tmp_path)
+
+    release_refused(world, "does not resolve", commit_="nothing-here")
+
+
+def test_release_15_an_already_released_commit(tmp_path):
+    world, _ = promoted(tmp_path)
+    release(world, "v1")
+
+    release_refused(world, "already released")
+
+
+def test_release_15_an_existing_tag(tmp_path):
+    world, _ = promoted(tmp_path)
+    git(world.repo, "tag", "v1")
+
+    release_refused(world, "v1 already exists", tag="v1")
+
+
+@pytest.mark.parametrize("tag", ["-v1", "v 1", "a..b", ""])
+def test_release_15_an_invalid_tag(tmp_path, tag):
+    world, _ = promoted(tmp_path)
+
+    release_refused(world, "not a valid tag name", tag=tag)
+
+
+def test_release_15_a_promotion_on_a_merged_side_branch(tmp_path):
+    world = unpromoted(tmp_path)
+    git(world.repo, "checkout", "-q", "-b", "side")
+    change(world, {"LICENSE": "side\n"}, f"side\n\nPromoted-Build: {BUILD}")
+    git(world.repo, "checkout", "-q", "main")
+    git(world.repo, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+
+    release_refused(world, "no promotion behind")
+
+
+def test_release_15_the_release_branch_checked_out(tmp_path):
+    world, _ = promoted(tmp_path)
+    git(world.repo, "checkout", "-q", "-b", "release")
+
+    release_refused(world, "has release checked out")
+
+
+def test_release_15_an_unclassified_path(tmp_path):
+    world, _ = promoted(tmp_path)
+    change(world, {"stray.txt": "x\n"})
+
+    release_refused(world, "classifies: stray.txt")
+
+
+def test_release_16a_a_dry_run_writes_no_ref(tmp_path, capsys):
+    world, _ = promoted(tmp_path)
+    before = refs(world.repo)
+
+    assert main(release_argv(world, "--tag", "v1", "--dry-run")) == 0
+
+    assert "dry run — nothing written" in capsys.readouterr().out.splitlines()
+    assert refs(world.repo) == before
+
+
+def test_release_16b_no_framework_root(tmp_path, capsys):
+    world, _ = promoted(tmp_path)
+    assert "DELTA_FRAMEWORK_ROOT" not in os.environ
+
+    assert main(release_argv(world, "--tag", "v1")) == 0
+
+    sha = rev(world.repo, "refs/heads/release")
+    assert f"released v1 as {sha} on release; nothing pushed" in capsys.readouterr().out
+
+
+def test_release_16c_a_release_branch_made_after_the_plan(tmp_path):
+    world, promotion = promoted(tmp_path)
+    plan = plan_release(world.repo, "v1")
+    git(world.repo, "branch", "release", promotion)
+
+    with pytest.raises(RuntimeError, match="update-ref"):
+        apply_release(plan)
+
+    assert rev(world.repo, "refs/heads/release") == promotion
+    assert not has_ref(world.repo, "refs/tags/v1")
+
+
+def test_release_16d_a_release_branch_moved_after_the_plan(tmp_path):
+    world, promotion = promoted(tmp_path)
+    release(world, "v1")
+    change(world, {"LICENSE": "two\n"})
+    plan = plan_release(world.repo, "v2")
+    git(world.repo, "update-ref", "refs/heads/release", promotion)
+
+    with pytest.raises(RuntimeError, match="update-ref"):
+        apply_release(plan)
+
+    assert rev(world.repo, "refs/heads/release") == promotion
+    assert not has_ref(world.repo, "refs/tags/v2")
+
+
+def test_release_16e_the_working_branch_never_head(tmp_path):
+    world, promotion = promoted(tmp_path)
+    tip = change(world, {"LICENSE": "after\n"})
+    git(world.repo, "checkout", "-q", "--detach", promotion)
+
+    sha = release(world, "v1")
+
+    assert trailer(world.repo, sha, "Release-Source") == tip
+
+
+def test_release_16f_a_failed_tag_on_a_first_release(tmp_path):
+    world, promotion = promoted(tmp_path)
+    plan = plan_release(world.repo, "v1")
+    git(world.repo, "tag", "v1", promotion)
+
+    with pytest.raises(RuntimeError) as error:
+        apply_release(plan)
+
+    assert str(error.value).startswith("tag v1 failed; refs/heads/release removed: ")
+    assert not has_ref(world.repo, "refs/heads/release")
+    assert rev(world.repo, "refs/tags/v1") == promotion
+    git(world.repo, "tag", "-d", "v1")
+    sha = release(world, "v1")
+    assert rev(world.repo, "v1^{commit}") == sha
+
+
+def test_release_16g_a_failed_tag_on_a_later_release(tmp_path):
+    world, promotion = promoted(tmp_path)
+    first = release(world, "v1")
+    change(world, {"LICENSE": "two\n"})
+    plan = plan_release(world.repo, "v2")
+    git(world.repo, "tag", "v2", promotion)
+
+    with pytest.raises(RuntimeError) as error:
+        apply_release(plan)
+
+    assert str(error.value).startswith(
+        f"tag v2 failed; refs/heads/release moved back to {first[:12]}: "
+    )
+    assert rev(world.repo, "refs/heads/release") == first
+    git(world.repo, "tag", "-d", "v2")
+    assert parents(world.repo, release(world, "v2")) == [first]
+
+
+# --- Releases: the claims list -------------------------------------------------------------------
+
+
+def test_claims_17_paths(tmp_path):
+    readme = "\n".join(
+        [
+            "`docs/x.md` `LICENSE`",
+            "`./private/` and `pages/`",
+            "[t](./docs/y.md#frag)",
+            "[ref]: docs/z.md",
+            "`pages/draft.md` `pages/shown.md` docs/prose.md",
+            "`docs/absent.md`",
+        ]
+    )
+    world, _ = promoted(
         tmp_path,
-        name=kw.get("name", "dsat"),
-        manifest=kw.get("manifest", DOCS_MANIFEST),
-        files={"assets/old.png": PNG, "assets/keep.svg": "<svg/>\n"},
-    )
-    put(repo, "pkg/keep.py", "keep1\n")
-    amend_promotion(repo)
-    v1 = release_as(repo, "v1")
-    return repo, v1
-
-
-def amend_promotion(repo: Path) -> None:
-    git(repo, "add", "-A")
-    git(repo, "commit", "-q", "--amend", "--no-edit")
-
-
-def docs_change(repo: Path) -> str:
-    return edit(
-        repo,
-        {
-            "pkg/keep.py": "keep2\n",
-            "LICENSE": "mit2\n",
-            "docs/x.md": "x2\n",
-            "README.md": "readme\nmore\n",
-            "assets/new.svg": "<svg new/>\n",
-            "assets/old.png": None,
+        files={
+            "README.md": readme + "\n",
+            "private/secret.txt": "s\n",
+            "docs/y.md": "y\n",
+            "docs/z.md": "z\n",
+            "docs/prose.md": "p\n",
+            "pages/draft.md": "d\n",
+            "pages/shown.md": "s\n",
         },
-        "docs and others",
+    )
+
+    assert [claim.render() for claim in plan_release(world.repo, "v1").claims] == [
+        "README.md:1: docs/x.md (unpublished path)",
+        "README.md:2: private (unpublished path)",
+        "README.md:3: docs/y.md (unpublished path)",
+        "README.md:4: docs/z.md (unpublished path)",
+        "README.md:5: pages/draft.md (unpublished path)",
+    ]
+
+
+def test_claims_17_tags(tmp_path):
+    world, _ = promoted(tmp_path, files={"README.md": "`light` `heavy` `v1`\n"})
+    release(world, "v1")
+    git(world.repo, "tag", "light")
+    git(world.repo, "tag", "-a", "heavy", "-m", "heavy")
+    change(world, {"LICENSE": "two\n"})
+
+    assert [claim.render() for claim in plan_release(world.repo, "v2").claims] == [
+        "README.md:1: light (tag not on the release branch)",
+        "README.md:1: heavy (tag not on the release branch)",
+    ]
+
+
+def test_claims_17_every_tag_before_the_first_release_but_its_own(tmp_path):
+    world, _ = promoted(tmp_path, files={"README.md": "`v1` `older`\n"})
+    git(world.repo, "tag", "older")
+
+    plan = plan_release(world.repo, "v1")
+
+    assert [(claim.token, claim.kind) for claim in plan.claims] == [
+        ("older", "tag not on the release branch")
+    ]
+
+
+def test_claims_17_a_token_that_is_a_path_and_a_tag(tmp_path):
+    world, _ = promoted(tmp_path, files={"README.md": "`docs`\n"})
+    git(world.repo, "tag", "docs")
+
+    assert [claim.kind for claim in plan_release(world.repo, "v1").claims] == [
+        "unpublished path", "tag not on the release branch",
+    ]
+
+
+def test_claims_17_home_paths(tmp_path, monkeypatch):
+    home = str(tmp_path / "home")
+    monkeypatch.setenv("HOME", home)
+    readme = f"run at={home}/notes.txt, then\n{home}x {home}_x ~/notes /Users/<you>/ \n"
+    world, _ = promoted(tmp_path, files={"README.md": readme})
+
+    assert [claim.render() for claim in plan_release(world.repo, "v1").claims] == [
+        f"README.md:1: {home}/notes.txt (home path)"
+    ]
+
+
+def test_claims_17_ordered_by_start(tmp_path, monkeypatch):
+    home = str(tmp_path / "home")
+    monkeypatch.setenv("HOME", home)
+    world, _ = promoted(tmp_path, files={"README.md": f"{home}/first `older` {home}/last\n"})
+    git(world.repo, "tag", "older")
+
+    assert [claim.render() for claim in plan_release(world.repo, "v1").claims] == [
+        f"README.md:1: {home}/first (home path)",
+        "README.md:1: older (tag not on the release branch)",
+        f"README.md:1: {home}/last (home path)",
+    ]
+
+
+def test_claims_17_read_from_the_commit_and_never_refusing(tmp_path, capsys):
+    world, _ = promoted(tmp_path, files={"README.md": "`docs/x.md`\n"})
+    write(world.repo, {"README.md": "clean\n"})
+
+    assert main(release_argv(world, "--tag", "v1")) == 0
+
+    out = capsys.readouterr().out.splitlines()
+    claim = out.index("README.md:1: docs/x.md (unpublished path)")
+    count = out.index("1 reference(s) outside the published tree")
+    released = next(i for i, line in enumerate(out) if line.startswith("released v1 as "))
+    assert claim < count < released
+
+
+def test_claims_17_a_clean_readme(tmp_path, capsys):
+    world, _ = promoted(tmp_path)
+
+    assert main(release_argv(world, "--tag", "v1", "--dry-run")) == 0
+
+    assert "no references outside the published tree" in capsys.readouterr().out.splitlines()
+
+
+def test_claims_17_a_named_claims_file_unpublished(tmp_path):
+    manifest = release_manifest(table='claims = ["LICENSE", "docs/x.md"]\n')
+    world, promotion = promoted(tmp_path, manifest=manifest)
+
+    message = release_refused(world)
+
+    assert message == f"claims file(s) not published at {promotion[:12]}: docs/x.md"
+
+
+def test_claims_17_no_default_readme(tmp_path):
+    manifest = release_manifest(rule('"README.md"', "false"))
+    world, promotion = promoted(tmp_path, manifest=manifest)
+
+    plan = plan_release(world.repo, "v1")
+
+    assert plan.claims == []
+    assert plan.claims_unread == [
+        f"README.md: not in the published tree of {promotion[:12]}; no claims read"
+    ]
+
+
+# --- Releases: the remote-tracking refs ----------------------------------------------------------
+
+
+def published(tmp_path, *, table: str = "", target: str = "release") -> tuple[World, str]:
+    """v1 pushed to `origin` as `target`, then its tag and local release branch deleted."""
+    world, _ = promoted(tmp_path, manifest=release_manifest(table=table))
+    first = release(world, "v1")
+    push(world, tmp_path, "origin", f"release:{target}", "refs/tags/v1")
+    git(world.repo, "tag", "-d", "v1")
+    git(world.repo, "branch", "-q", "-D", "release")
+    change(world, {"LICENSE": "fixed\n"})
+    return world, first
+
+
+def test_release_18a_a_published_release_without_its_branch(tmp_path, capsys):
+    world, first = published(tmp_path)
+    before = refs(world.repo)
+
+    release_refused(
+        world,
+        f"refs/remotes/origin/release is at {first}",
+        "git branch release refs/remotes/origin/release",
+    )
+    assert main(release_argv(world, "--tag", "v2", "--dry-run")) == 2
+
+    assert "git branch release refs/remotes/origin/release" in capsys.readouterr().err
+    assert refs(world.repo) == before
+
+
+def test_release_18b_restored_from_the_tracking_ref(tmp_path):
+    world, first = published(tmp_path)
+    git(world.repo, "branch", "release", "refs/remotes/origin/release")
+
+    assert parents(world.repo, release(world, "v2")) == [first]
+
+
+def test_release_18c_the_published_branch(tmp_path):
+    world, _ = published(tmp_path, table='published_branch = "main"\n', target="main")
+
+    release_refused(world, "refs/remotes/origin/main")
+
+
+def test_release_18d_a_backup_of_the_working_branch(tmp_path):
+    manifest = release_manifest(table='published_branch = "main"\n')
+    world, _ = promoted(tmp_path, manifest=manifest)
+    push(world, tmp_path, "backup", "main")
+    assert has_ref(world.repo, "refs/remotes/backup/main")
+
+    assert parents(world.repo, release(world, "v1")) == []
+
+
+def test_release_59_a_plan_source_naming_no_commit(tmp_path):
+    world, _ = promoted(tmp_path)
+    bogus = "ab" * 20
+    promotion = amend_plan_source(world, bogus)
+
+    assert release_refused(world) == (
+        f"the promotion {promotion[:12]} records Plan-Source: {bogus}, which is not an ancestor "
+        "of it: its directives cannot be published"
     )
 
 
-def test_70a_the_docs_release_tree(tmp_path):
-    repo, v1 = docs_world_v1(tmp_path)
-    c = docs_change(repo)
-    sha = apply_docs_release(plan_docs_release(repo))
-    assert names(repo, sha) == ["LICENSE", "README.md", "assets/keep.svg", "assets/new.svg", "pkg/a.py", "pkg/b.py", "pkg/keep.py"]
-    assert blob(repo, sha, "README.md") == b"readme\nmore\n"
-    assert blob(repo, sha, "LICENSE") == blob(repo, v1, "LICENSE") == b"mit\n"
-    assert blob(repo, sha, "pkg/keep.py") == b"keep1\n"
-    assert blob(repo, sha, "assets/new.svg") == b"<svg new/>\n"
+def test_release_60_a_path_with_a_space_and_an_accent(tmp_path):
+    world, _ = promoted(tmp_path, files={"pages/a bé.md": "accented\n"})
+
+    sha = release(world, "v1")
+
+    assert "pages/a bé.md" in files_at(world.repo, sha)
+    assert show(world.repo, sha, "pages/a bé.md") == "accented\n"
 
 
-def test_70b_parent_trailer_no_tag_and_nothing_else_moves(tmp_path):
-    repo, v1 = docs_world_v1(tmp_path)
-    c = docs_change(repo)
-    before = untouched(repo)[:3]
-    plan = plan_docs_release(repo)
-    sha = apply_docs_release(plan)
-    assert untouched(repo)[:3] == before
-    assert git(repo, "rev-parse", f"{sha}^").stdout.strip() == v1
-    assert git(repo, "rev-parse", "refs/heads/release").stdout.strip() == sha
-    body = message_of(repo, sha)
-    assert body == plan.message() and f"Docs-Source: {c}\n" in body
-    assert "Release-Source" not in body and "Promotion-Commit" not in body
-    assert git(repo, "tag").stdout.split() == ["v1"]
+# --- Releases: the version -----------------------------------------------------------------------
 
 
-def test_70c_changes_and_held(tmp_path):
-    repo, _ = docs_world_v1(tmp_path)
-    docs_change(repo)
-    plan = plan_docs_release(repo)
-    assert [c.render() for c in plan.changes] == [
+def versioned(tmp_path, pyproject: str) -> World:
+    return promoted(tmp_path, files={"pyproject.toml": pyproject})[0]
+
+
+def test_release_79_a_version_that_differs(tmp_path):
+    world = versioned(tmp_path, '[project]\nversion = "0.2.0"\n')
+
+    release_refused(
+        world,
+        "the tag v0.3.0 releases version 0.3.0",
+        "[project].version = '0.2.0': bump one of them",
+        tag="v0.3.0",
+    )
+
+
+def test_release_79_a_version_that_agrees(tmp_path):
+    world = versioned(tmp_path, '[project]\nversion = "0.3.0"\n')
+
+    assert plan_release(world.repo, "0.3.0").tag == "0.3.0"
+    release(world, "v0.3.0")
+    assert has_ref(world.repo, "refs/tags/v0.3.0")
+
+
+def test_release_79_no_pyproject(tmp_path):
+    world, _ = promoted(tmp_path)
+
+    assert plan_release(world.repo, "v9.9.9").tag == "v9.9.9"
+
+
+def test_release_79_a_poetry_version_is_not_checked(tmp_path):
+    world = versioned(tmp_path, '[tool.poetry]\nversion = "0.2.0"\n')
+
+    assert plan_release(world.repo, "v9.9.9").tag == "v9.9.9"
+
+
+def test_release_79_invalid_toml_names_the_file(tmp_path):
+    world = versioned(tmp_path, "[project\n")
+
+    release_refused(world, "pyproject.toml")
+
+
+# --- Releases: the plan paths --------------------------------------------------------------------
+
+
+def amend_plan_source(world: World, source: str) -> str:
+    """Rewrite the promotion's Plan-Source; the promotion must be HEAD."""
+    message = message_of(world.repo).replace(
+        f"Plan-Source: {world.source}", f"Plan-Source: {source}"
+    )
+    git(world.repo, "commit", "-q", "--amend", "--allow-empty", "-m", message)
+    return head(world.repo)
+
+
+def test_directives_26_the_one_commit_every_plan_read():
+    assert plan_source([("X", A), ("Y", A)]) == (A, "")
+    for planned in ([("X", A), ("Y", B)], [("X", A), ("Y", None)], []):
+        source, why = plan_source(planned)
+        assert source is None and why
+
+
+def planned_release(
+    tmp_path, *, files=None, between=None, after=None, table: str = ""
+) -> tuple[World, str]:
+    """Promoted, then the plan rule and `after` (by default an amended Alpha) committed."""
+    world = unpromoted(tmp_path, files=files)
+    if between:
+        change(world, between, "between the plan and the promotion")
+    promotion = world.promote()
+    change(
+        world,
+        {
+            MANIFEST_FILENAME: release_manifest(PLAN_RULE, table=table),
+            **({ALPHA_MD: "alpha v3\n"} if after is None else after),
+        },
+        "the plan rule",
+    )
+    return world, promotion
+
+
+def test_directives_27a_classified_by_the_released_manifest(tmp_path):
+    world, _ = planned_release(tmp_path)
+
+    assert "publish = \"plan\"" not in show(world.repo, world.source, MANIFEST_FILENAME)
+    assert ALPHA_MD in files_at(world.repo, release(world, "v1"))
+
+
+def test_directives_27b_published_as_the_plan_read_it(tmp_path):
+    world, _ = planned_release(tmp_path)
+
+    assert show(world.repo, release(world, "v1"), ALPHA_MD) == "alpha v1\n"
+
+
+def test_directives_27c_a_directive_written_after_the_plan(tmp_path):
+    world, _ = planned_release(tmp_path, after={".ai/_directives/Beta.md": "beta\n"})
+
+    tree_ = files_at(world.repo, release(world, "v1"))
+
+    assert ALPHA_MD in tree_
+    assert ".ai/_directives/Beta.md" not in tree_
+
+
+def test_directives_27d_one_entry_for_each_path(tmp_path):
+    world, _ = planned_release(tmp_path)
+
+    paths = [entry[3] for entry in plan_release(world.repo, "v1").entries]
+
+    assert paths == sorted(set(paths))
+    assert ALPHA_MD in paths
+
+
+def test_directives_27e_the_release_carries_the_plan_source(tmp_path):
+    world, _ = planned_release(tmp_path)
+
+    assert trailer(world.repo, release(world, "v1"), "Plan-Source") == world.source
+
+
+def test_directives_27f_the_dry_run_says_how_many(tmp_path, capsys):
+    world, _ = planned_release(tmp_path)
+
+    assert main(release_argv(world, "--tag", "v1", "--dry-run")) == 0
+
+    assert (
+        f"1 of them from Plan-Source {world.source}, the commit the build was planned from"
+        in capsys.readouterr().out.splitlines()
+    )
+
+
+def test_directives_27g_amended_before_the_promotion(tmp_path):
+    world, promotion = planned_release(tmp_path, between={ALPHA_MD: "alpha v2\n"})
+
+    assert show(world.repo, promotion, ALPHA_MD) == "alpha v2\n"
+    assert show(world.repo, release(world, "v1"), ALPHA_MD) == "alpha v1\n"
+
+
+def test_directives_27h_claims_read_from_the_plan_source(tmp_path):
+    world, _ = planned_release(
+        tmp_path,
+        files={ALPHA_MD: "`docs/x.md`\n", "private/secret.txt": "s\n"},
+        after={ALPHA_MD: "`private/secret.txt`\n"},
+        table=f'claims = ["{ALPHA_MD}"]\n',
+    )
+
+    assert plan_release(world.repo, "v1").claims == [
+        Claim(ALPHA_MD, 1, "docs/x.md", "unpublished path")
+    ]
+
+
+def test_directives_27i_the_count_of_plan_entries(tmp_path):
+    world, _ = planned_release(
+        tmp_path,
+        files={".ai/_directives/Beta.md": "b\n", ".ai/_directives/Gamma.md": "g\n"},
+    )
+
+    assert plan_release(world.repo, "v1").plan_entries == 3
+
+
+def test_directives_28_a_plan_source_off_the_working_branch(tmp_path):
+    world, _ = promoted(tmp_path)
+    side = off_branch(world)
+    amend_plan_source(world, side)
+
+    release_refused(world, f"records Plan-Source: {side}, which is not an ancestor")
+
+
+def test_directives_29_no_plan_source(tmp_path, capsys):
+    world = unpromoted(tmp_path)
+    commit(world.build, "plan: Beta")
+    change(world, {ALPHA_MD: "alpha v2\n"})
+    promotion = world.promote()
+    change(
+        world,
+        {MANIFEST_FILENAME: release_manifest(PLAN_RULE), ALPHA_MD: "alpha v3\n"},
+        "the plan rule",
+    )
+
+    assert main(release_argv(world, "--tag", "v1")) == 0
+
+    assert (
+        f'the promotion {promotion[:12]} records no Plan-Source: the publish = "plan" paths are '
+        "published as it holds them"
+    ) in capsys.readouterr().out.splitlines()
+    sha = rev(world.repo, "refs/heads/release")
+    assert show(world.repo, sha, ALPHA_MD) == "alpha v2\n"
+    assert trailer(world.repo, sha, "Plan-Source") == ""
+
+
+def test_directives_31_hand_edits_on_one_line_and_off_it():
+    order = {(A, B), (B, C), (A, C)}
+
+    def is_ancestor(older, newer):
+        return older == newer or (older, newer) in order
+
+    assert plan_source([("X", A)], (("h1", B), ("h2", C)), is_ancestor) == (C, "")
+    source, why = plan_source([("X", B)], (("h1", A),), is_ancestor)
+    assert source is None and "does not descend" in why
+
+
+def hand_edited(tmp_path, subject: str = "plan: edit the Alpha rows") -> tuple[World, str]:
+    """A synthesis commit at the seed, and a hand-edit recording its descendant."""
+    world = unpromoted(tmp_path)
+    later = change(world, {ALPHA_MD: "alpha at B\n"}, "amend")
+    commit(world.build, f"{subject}\n\nSource-Commit: {later}")
+    return world, later
+
+
+def satellite_dry_run(world: World, capsys) -> list[str]:
+    argv = ["promote", "satellite", "--build", BUILD, "--repo", str(world.repo), "--dry-run"]
+    assert main([*argv, "--framework-root", str(world.root)]) == 0
+    return capsys.readouterr().out.splitlines()
+
+
+def test_directives_32a_the_dry_run_names_the_hand_edits_source(tmp_path, capsys):
+    world, later = hand_edited(tmp_path)
+
+    assert f"plan source {later} (Plan-Source)" in satellite_dry_run(world, capsys)
+
+
+def test_directives_32b_the_promotion_carries_it(tmp_path):
+    world, later = hand_edited(tmp_path)
+
+    assert trailer(world.repo, world.promote(), "Plan-Source") == later
+
+
+def test_directives_32c_released_as_it_stood_there(tmp_path):
+    world, _ = hand_edited(tmp_path)
+    world.promote()
+    change(
+        world,
+        {MANIFEST_FILENAME: release_manifest(PLAN_RULE), ALPHA_MD: "alpha v3\n"},
+        "the plan rule",
+    )
+
+    assert show(world.repo, release(world, "v1"), ALPHA_MD) == "alpha at B\n"
+
+
+def test_directives_32d_a_subject_naming_no_planned_stem(tmp_path, capsys):
+    world, later = hand_edited(tmp_path, f"plan: Release, {BUILD} plan review rows R1-R10")
+
+    assert f"plan source {later} (Plan-Source)" in satellite_dry_run(world, capsys)
+    assert trailer(world.repo, world.promote(), "Plan-Source") == later
+
+
+def test_directives_34_a_hand_edit_that_does_not_descend(tmp_path, capsys):
+    world = unpromoted(tmp_path, stems=())
+    later = change(world, {ALPHA_MD: "later\n"})
+    commit(world.build, f"plan: Alpha\n\nSource-Commit: {later}")
+    commit(world.build, f"plan: Release, rows\n\nSource-Commit: {world.source}")
+
+    lines = satellite_dry_run(world, capsys)
+
+    assert any(
+        line.startswith("no Plan-Source: ") and "does not descend" in line for line in lines
+    )
+    assert "Plan-Source:" not in world.plan().message()
+
+
+# --- Releases: the docs release ------------------------------------------------------------------
+
+
+DOCS_RULE = rule('"README.md", "assets/**"', "true", docs=True)
+OLD_PNG = b"\x89PNG\r\n\x1a\n\x00\x01\x02"
+
+
+def docs_world(tmp_path, *, manifest=None, released: bool = True, first=None) -> World:
+    """A satellite with a docs rule, released once as v1."""
+    world = unpromoted(
+        tmp_path,
+        manifest=manifest or release_manifest(DOCS_RULE),
+        files={"assets/keep.svg": "<svg/>\n", "pkg/keep.py": "keep = 1\n", **(first or {})},
+    )
+    write(world.build, {"pkg/keep.py": "keep = 1\n"})
+    commit(world.build, "pkg")
+    (world.repo / "assets/old.png").write_bytes(OLD_PNG)
+    commit(world.repo, "a binary asset")
+    commit(world.repo, f"close again\n\nClose-Packet: {BUILD}")
+    world.promote()
+    if released:
+        release(world, "v1")
+    return world
+
+
+def docs_commit(world: World, **extra: str) -> str:
+    (world.repo / "assets/old.png").unlink()
+    return change(
+        world,
+        {
+            "pkg/keep.py": "keep = 2\n",
+            "LICENSE": "license v2\n",
+            "docs/x.md": "changed\n",
+            "README.md": "readme\nmore\n",
+            "assets/new.svg": "<svg/>\n",
+            **extra,
+        },
+        "docs and more",
+    )
+
+
+def test_docs_70a_the_tree(tmp_path):
+    world = docs_world(tmp_path)
+    first = rev(world.repo, "refs/heads/release")
+    source = docs_commit(world)
+
+    sha = apply_docs_release(plan_docs_release(world.repo))
+
+    expected = files_at(world.repo, first)
+    del expected["assets/old.png"]
+    for path in ("assets/new.svg", "README.md"):
+        expected[path] = files_at(world.repo, source)[path]
+    assert files_at(world.repo, sha) == expected
+
+
+def test_docs_70b_an_untagged_child_of_the_tip(tmp_path):
+    world = docs_world(tmp_path)
+    first = rev(world.repo, "refs/heads/release")
+    source = docs_commit(world)
+    before = (head(world.repo), status(world.repo), index_of(world.repo))
+
+    sha = apply_docs_release(plan_docs_release(world.repo))
+
+    assert rev(world.repo, "refs/heads/release") == sha
+    assert parents(world.repo, sha) == [first]
+    assert trailer(world.repo, sha, "Docs-Source") == source
+    assert trailer(world.repo, sha, "Release-Source") == ""
+    assert trailer(world.repo, sha, "Promotion-Commit") == ""
+    assert git(world.repo, "tag").stdout == "v1\n"
+    assert (head(world.repo), status(world.repo), index_of(world.repo)) == before
+
+
+def test_docs_70c_the_changes_and_the_held_paths(tmp_path):
+    world = docs_world(tmp_path)
+    docs_commit(world)
+
+    plan = plan_docs_release(world.repo)
+
+    assert [change_.render() for change_ in plan.changes] == [
         "changed README.md (+1 -0)",
         "added assets/new.svg (+1 -0)",
         "deleted assets/old.png (binary)",
     ]
     assert plan.held == ["LICENSE", "pkg/keep.py"]
-    assert plan.claims_unread == []
 
 
-def test_70d_a_plan_path_is_never_held(tmp_path):
-    manifest = rel_manifest(
-        first=DOCS_FIRST + _rrule(["LICENSE"], "plan"), published=["pages/**", "pyproject.toml"]
+def test_docs_70d_a_plan_path_is_never_held(tmp_path):
+    manifest = release_manifest(DOCS_RULE, rule('"LICENSE"', '"plan"'))
+    world = docs_world(tmp_path, manifest=manifest)
+    source = docs_commit(world)
+
+    plan = plan_docs_release(world.repo)
+
+    tip = files_at(world.repo, plan.tip)
+    assert tip["LICENSE"] != files_at(world.repo, source)["LICENSE"]
+    assert plan.held == ["pkg/keep.py"]
+
+
+@pytest.mark.parametrize(
+    "license_rule",
+    [(rule('"LICENSE"', "false"),), ()],
+    ids=["publish-false", "no-rule"],
+)
+def test_docs_a_path_no_longer_published_is_held_though_unchanged(tmp_path, license_rule):
+    manifest = release_manifest(DOCS_RULE, rule('"LICENSE"', "true"))
+    world = docs_world(tmp_path, manifest=manifest)
+    later = release_manifest(DOCS_RULE, *license_rule)
+    if not license_rule:
+        later = later.replace('"LICENSE", ', "").replace(', "LICENSE"', "")
+    change(world, {"README.md": "two\n", MANIFEST_FILENAME: later})
+
+    plan = plan_docs_release(world.repo)
+
+    assert "LICENSE" in files_at(world.repo, plan.tip)
+    assert "LICENSE" in plan.held
+
+
+def test_docs_71a_no_release_branch(tmp_path):
+    world = docs_world(tmp_path, released=False)
+
+    docs_refused(world, "has no release branch release", "promote release --tag <tag> first")
+
+
+def test_docs_71b_a_tip_that_is_no_release(tmp_path):
+    world = docs_world(tmp_path, released=False)
+    git(world.repo, "branch", "release")
+
+    docs_refused(world, "carries no Release-Source or Docs-Source")
+
+
+def test_docs_71c_a_commit_behind_the_tips_source(tmp_path):
+    world = docs_world(tmp_path)
+    behind = head(world.repo)
+    change(world, {"LICENSE": "two\n"})
+    release(world, "v2")
+
+    docs_refused(world, "a release only moves forward", commit_=behind)
+
+
+def test_docs_71d_no_docs_rule(tmp_path):
+    world = docs_world(tmp_path, manifest=release_manifest(rule('"assets/**"', "true")))
+
+    docs_refused(world, "sets docs = true: nothing is a docs path")
+
+
+def test_docs_71e_nothing_to_release(tmp_path):
+    world = docs_world(tmp_path)
+    tip = rev(world.repo, "refs/heads/release")
+    source = change(world, {"LICENSE": "two\n"})
+
+    assert docs_refused(world) == (
+        f"nothing to release: no docs path differs between release's tip {tip[:12]} and "
+        f"{source[:12]}"
     )
-    repo, _ = docs_world_v1(tmp_path, manifest=manifest)
-    docs_change(repo)
-    assert plan_docs_release(repo).held == ["pkg/keep.py"]
 
 
-def test_71a_no_release_branch(tmp_path):
-    repo, _ = rel_sat(tmp_path, manifest=DOCS_MANIFEST)
-    docs_refused(repo, "has no release branch release: a docs release goes on top of a release (promote release --tag <tag> first)")
+def test_docs_71f_a_claim_refuses(tmp_path):
+    world = docs_world(tmp_path)
+    change(world, {"README.md": "readme\nsee `docs/x.md`\n"})
+
+    docs_refused(world, "1 reference(s)", "README.md:2: docs/x.md (unpublished path)")
 
 
-def test_71b_a_tip_with_neither_trailer(tmp_path):
-    repo, p = rel_sat(tmp_path, manifest=DOCS_MANIFEST)
-    git(repo, "branch", "release", p)
-    edit(repo, {"README.md": "more\n"})
-    docs_refused(repo, "carries no Release-Source or Docs-Source")
+def test_docs_71g_the_release_branch_in_a_worktree(tmp_path):
+    world = docs_world(tmp_path)
+    change(world, {"README.md": "two\n"})
+    git(world.repo, "worktree", "add", "-q", str(tmp_path / "wt"), "release")
+
+    docs_refused(world, "has release checked out")
 
 
-def test_71c_a_commit_behind_a_later_release(tmp_path):
-    repo, _ = docs_world_v1(tmp_path)
-    mid = edit(repo, {"README.md": "mid\n"})
-    later = edit(repo, {"LICENSE": "later\n"})
-    release_as(repo, "v2", later)
-    docs_refused(repo, "a release only moves forward", mid)
+def test_docs_71h_a_commit_on_a_side_branch(tmp_path):
+    world = docs_world(tmp_path)
+    side = off_branch(world)
+
+    docs_refused(world, "not an ancestor of refs/heads/main", commit_=side)
 
 
-def test_71d_a_manifest_with_no_docs_rule(tmp_path):
-    repo, _ = docs_world_v1(tmp_path)
-    c = edit(repo, {"hard-assets.toml": rel_manifest(), "README.md": "more\n"})
-    docs_refused(repo, f"no rule of hard-assets.toml at {c[:12]} sets docs = true: nothing is a docs path")
+def docs_released(tmp_path) -> tuple[World, str, str, str]:
+    """v1, a LICENSE change B, a README change C, and the docs release of C."""
+    world = docs_world(tmp_path)
+    behind = change(world, {"LICENSE": "license B\n"})
+    source = change(world, {"README.md": "readme C\n"})
+    docs = apply_docs_release(plan_docs_release(world.repo))
+    return world, behind, source, docs
 
 
-def test_71e_no_docs_path_differs(tmp_path):
-    repo, v1 = docs_world_v1(tmp_path)
-    c = edit(repo, {"LICENSE": "mit2\n"})
-    docs_refused(
-        repo,
-        f"nothing to release: no docs path differs between release's tip {v1[:12]} and {c[:12]}",
-    )
+def test_docs_72a_a_tagged_release_after_it(tmp_path):
+    world, _, source, docs = docs_released(tmp_path)
+
+    sha = release(world, "v2")
+
+    assert parents(world.repo, sha) == [docs]
+    assert trailer(world.repo, sha, "Release-Source") == source
+    assert show(world.repo, sha, "LICENSE") == "license B\n"
 
 
-def test_71f_a_docs_claim_refuses(tmp_path):
-    repo, _ = docs_world_v1(tmp_path)
-    edit(repo, {"README.md": "readme\nsee `docs/x.md`\n"})
-    docs_refused(repo, "README.md:2: docs/x.md (unpublished path)")
-    docs_refused(repo, "would publish 1 reference(s) outside the published tree: ")
+def test_docs_72b_an_older_commit(tmp_path):
+    world, behind, _, _ = docs_released(tmp_path)
+
+    assert release_refused(world, commit_=behind) == "a release only moves forward"
 
 
-def test_71g_the_release_branch_checked_out(tmp_path):
-    repo, _ = docs_world_v1(tmp_path)
-    docs_change(repo)
-    wt = tmp_path / "wt"
-    git(repo, "worktree", "add", "-q", str(wt), "release")
-    docs_refused(repo, "has release checked out")
-    git(repo, "worktree", "remove", "--force", str(wt))
+def test_docs_72c_a_second_docs_release(tmp_path):
+    world, _, _, docs = docs_released(tmp_path)
+    change(world, {"README.md": "readme D\n"})
+
+    assert parents(world.repo, apply_docs_release(plan_docs_release(world.repo))) == [docs]
 
 
-def test_71h_a_commit_on_a_side_branch(tmp_path):
-    repo, _ = docs_world_v1(tmp_path)
-    git(repo, "checkout", "-q", "-b", "side")
-    side = edit(repo, {"README.md": "side\n"})
-    git(repo, "checkout", "-q", "main")
-    docs_refused(repo, "not on the working branch", side)
+def test_docs_72d_published_without_its_branch(tmp_path):
+    world, _, _, _ = docs_released(tmp_path)
+    push(world, tmp_path, "origin", "release")
+    git(world.repo, "fetch", "-q", "origin")
+    git(world.repo, "branch", "-q", "-D", "release")
+    git(world.repo, "tag", "-d", "v1")
+
+    release_refused(world, "refs/remotes/origin/release")
 
 
-def test_71_a_claims_file_the_docs_release_lacks_refuses(tmp_path):
-    repo, _ = docs_world_v1(tmp_path, manifest=rel_manifest(first=DOCS_FIRST, satellite='claims = ["LICENSE", "README.md"]\n', published=["LICENSE"]))
-    edit(repo, {"README.md": "more\n", "hard-assets.toml": rel_manifest(first=DOCS_FIRST, satellite='claims = ["docs/x.md"]\n')})
-    docs_refused(repo, "claims file(s) not in the docs release of")
+def test_docs_73_the_manifest_is_never_a_docs_path(tmp_path):
+    manifest = release_manifest(rule('"README.md", "hard-assets.toml", "assets/**"', "true", docs=True))
+    world = docs_world(tmp_path, manifest=manifest)
+    first = rev(world.repo, "refs/heads/release")
+    change(world, {"README.md": "two\n", MANIFEST_FILENAME: manifest + "\n# edited\n"})
 
-
-def _docs_then_b_and_c(tmp_path):
-    repo, v1 = docs_world_v1(tmp_path)
-    b = edit(repo, {"LICENSE": "mit-b\n"}, "B")
-    c = edit(repo, {"README.md": "readme\nc\n"}, "C")
-    d = apply_docs_release(plan_docs_release(repo))
-    return repo, v1, b, c, d
-
-
-def test_72a_a_tagged_release_of_c_follows_the_docs_commit(tmp_path):
-    repo, v1, b, c, d = _docs_then_b_and_c(tmp_path)
-    sha = release_as(repo, "v2")
-    assert git(repo, "rev-parse", f"{sha}^").stdout.strip() == d
-    assert f"Release-Source: {c}\n" in message_of(repo, sha)
-    assert blob(repo, sha, "LICENSE") == b"mit-b\n"
-
-
-def test_72b_a_tagged_release_of_b_is_refused(tmp_path):
-    repo, v1, b, c, d = _docs_then_b_and_c(tmp_path)
-    release_refused(repo, "v2", "a release only moves forward", b)
-
-
-def test_72c_a_second_docs_release_goes_on_the_docs_commit(tmp_path):
-    repo, v1, b, c, d = _docs_then_b_and_c(tmp_path)
-    edit(repo, {"README.md": "readme\nc\nd\n"})
-    second = apply_docs_release(plan_docs_release(repo))
-    assert git(repo, "rev-parse", f"{second}^").stdout.strip() == d
-
-
-def test_72d_a_pushed_docs_commit_blocks_a_release(tmp_path):
-    repo, v1, b, c, d = _docs_then_b_and_c(tmp_path)
-    _bare(tmp_path, repo)
-    git(repo, "push", "-q", "origin", "release:release")
-    git(repo, "fetch", "-q", "origin")
-    git(repo, "branch", "-D", "release")
-    git(repo, "tag", "-d", "v1")
-    release_refused(repo, "v2", "refs/remotes/origin/release")
-
-
-def test_73_hard_assets_is_never_a_docs_path(tmp_path):
-    first = _rrule(["README.md", "hard-assets.toml", "assets/**"], True, docs=True)
-    manifest = rel_manifest(first=first, unpublished=[".ai/**", "docs/**", "private/**"], published=["LICENSE"])
-    repo, v1 = docs_world_v1(tmp_path, manifest=manifest)
-    edit(repo, {"hard-assets.toml": manifest + "# edited\n", "README.md": "readme\nmore\n"})
-    plan = plan_docs_release(repo)
-    assert [c.path for c in plan.changes] == ["README.md"]
-    assert plan.held == ["hard-assets.toml"]
+    plan = plan_docs_release(world.repo)
     sha = apply_docs_release(plan)
-    assert blob(repo, sha, "hard-assets.toml") == blob(repo, v1, "hard-assets.toml")
+
+    assert [change_.path for change_ in plan.changes] == ["README.md"]
+    assert plan.held == ["hard-assets.toml"]
+    assert show(world.repo, sha, MANIFEST_FILENAME) == show(world.repo, first, MANIFEST_FILENAME)
 
 
-# =============================================================================================
-# promote publish (Milestone 18)
-# =============================================================================================
+def test_docs_a_named_claims_file_absent_from_the_new_tree(tmp_path):
+    manifest = release_manifest(DOCS_RULE, table='claims = ["assets/keep.svg"]\n')
+    world = docs_world(tmp_path, manifest=manifest)
+    git(world.repo, "rm", "-q", "assets/keep.svg")
+    commit(world.repo, "drop it")
 
-from delta_console.satellite import Publish, apply_publish, plan_publish  # noqa: E402
+    docs_refused(world, "claims file(s) not in the docs release of", "assets/keep.svg")
 
 
-@pytest.fixture(autouse=True)
-def _no_follow_tags_config(monkeypatch, tmp_path):
-    """Every publish test starts from a git configuration of its own, never the machine's."""
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig-empty"))
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+def test_docs_a_branch_moved_after_the_plan(tmp_path):
+    world = docs_world(tmp_path)
+    change(world, {"README.md": "two\n"})
+    plan = plan_docs_release(world.repo)
+    git(world.repo, "update-ref", "refs/heads/release", head(world.repo))
+
+    with pytest.raises(RuntimeError, match="update-ref"):
+        apply_docs_release(plan)
+
+    assert rev(world.repo, "refs/heads/release") == head(world.repo)
+
+
+# --- Publication: helpers ------------------------------------------------------------------------
+
+
+@pytest.fixture
+def may_push(monkeypatch, _git_is_the_only_process):
+    """A publication's tests push, to a local bare repository; git is still the only process."""
+
+    def git_only(cmd, *args, **kwargs):
+        if cmd[0] != "git":
+            raise AssertionError(f"a forbidden process was started: {cmd}")
+        return _REAL_RUN(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", git_only)
+
+
+def bare_repo(path: Path) -> Path:
+    git(path.parent, "init", "-q", "--bare", str(path))
+    return path
+
+
+def add_remote(world: World, tmp_path: Path, name: str = "origin") -> Path:
+    bare = bare_repo(tmp_path / f"{name}.git")
+    git(world.repo, "remote", "add", name, str(bare))
+    return bare
+
+
+def send(world: World, *refspecs: str, remote: str = "origin") -> None:
+    """A push made outside the console."""
+    _REAL_RUN(
+        ["git", "push", "-q", remote, *refspecs],
+        cwd=world.repo, check=True, capture_output=True, timeout=10,
+    )
 
 
 def remote_refs(bare: Path) -> dict[str, str]:
-    out = git(bare, "for-each-ref", "--format=%(refname) %(objectname)").stdout
-    return dict(line.split(" ") for line in out.splitlines())
+    listing = git(bare, "for-each-ref", "--format=%(refname) %(objectname)").stdout
+    return dict(line.split() for line in listing.splitlines())
 
 
-def pub_sat(tmp_path, *, tags=("v1",), manifest=None, name="psat"):
-    """A satellite with a bare `origin`, released under each of `tags` (nothing pushed)."""
-    repo, p = rel_sat(tmp_path, name=name, manifest=manifest)
-    bare = _bare(tmp_path, repo)
-    shas = {}
-    for at, tag in enumerate(tags):
-        if at:
-            edit(repo, {"LICENSE": f"mit{at}\n"})
-        shas[tag] = release_as(repo, tag)
-    return repo, bare, shas
+def released_world(tmp_path: Path, **kwargs) -> tuple[World, Path]:
+    """v1 released, and an empty `origin`."""
+    world, _ = promoted(tmp_path, **kwargs)
+    release(world, "v1")
+    return world, add_remote(world, tmp_path)
 
 
-def tag_object(repo: Path, tag: str) -> str:
-    return git(repo, "rev-parse", f"refs/tags/{tag}").stdout.strip()
+def docs_published(tmp_path: Path) -> tuple[World, Path, str, str]:
+    """v1 published with its tag, and a docs release on top of it, unpublished."""
+    world = docs_world(tmp_path)
+    bare = add_remote(world, tmp_path)
+    send(world, "release", "refs/tags/v1")
+    first = rev(world.repo, "refs/heads/release")
+    docs_commit(world)
+    docs = apply_docs_release(plan_docs_release(world.repo))
+    return world, bare, first, docs
 
 
-def publish_refused(repo: Path, bare: Path, tag, text: str, remote: str = "origin") -> str:
-    before = (untouched(repo), remote_refs(bare))
-    with pytest.raises(ValueError) as caught:
-        plan_publish(repo, tag, remote)
-    assert text in str(caught.value)
-    assert (untouched(repo), remote_refs(bare)) == before
-    return str(caught.value)
+def publish_refused(world: World, bare: Path, tag: str | None, *expected: str) -> str:
+    """`plan_publish` is refused naming every one of `expected`, with no ref moved anywhere."""
+    before = (refs(world.repo), remote_refs(bare))
+    with pytest.raises(ValueError) as error:
+        plan_publish(world.repo, tag, "origin")
+    for part in expected:
+        assert part in str(error.value)
+    assert (refs(world.repo), remote_refs(bare)) == before
+    return str(error.value)
 
 
-def _publish(repo: Path, tag, remote: str = "origin"):
-    return apply_publish(plan_publish(repo, tag, remote))
+def recorded(monkeypatch) -> list[tuple[list[str], dict]]:
+    """Every process started from here on."""
+    calls = []
+    current = subprocess.run
+
+    def spy(cmd, *args, **kwargs):
+        calls.append((list(cmd), kwargs))
+        return current(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", spy)
+    return calls
 
 
-# --- the data ----------------------------------------------------------------------------------
+# --- Publication: the tagged release -------------------------------------------------------------
 
 
-def _manual(tag="v1", **kw):
-    fields = dict(
-        repo=Path("/r"), tag=tag, remote="origin", release="release", published_branch="release",
-        tip="a" * 40, tag_object="b" * 40, remote_branch=None, remote_tag=None,
-    )
-    fields.update(kw)
-    return Publish(**fields)
+def test_publish_19_exactly_the_branch_and_the_tag(tmp_path, may_push):
+    world, bare = released_world(tmp_path)
+    tip = rev(world.repo, "refs/heads/release")
+    tag_object = rev(world.repo, "refs/tags/v1")
+    git(world.repo, "tag", "-a", "wip", "-m", "wip", "main")
+    git(world.repo, "tag", "-a", "extra", "-m", "extra", tip)
+    git(world.repo, "config", "push.followTags", "true")
+
+    results = apply_publish(plan_publish(world.repo, "v1", "origin"))
+
+    assert tag_object != tip
+    assert remote_refs(bare) == {"refs/heads/release": tip, "refs/tags/v1": tag_object}
+    assert results == [("refs/heads/release", None, tip), ("refs/tags/v1", None, tag_object)]
 
 
-def test_19_publish_by_value():
-    plan = _manual(published_branch="main")
-    assert plan.refspecs() == ["refs/heads/release:refs/heads/main", "refs/tags/v1:refs/tags/v1"]
-    assert plan.argv() == [
-        "git", "push", "--atomic", "--no-follow-tags", "origin",
-        "refs/heads/release:refs/heads/main", "refs/tags/v1:refs/tags/v1",
-    ]
-    assert plan.remote_url == ""
-    assert not plan.published
-    assert not _manual(remote_branch="a" * 40).published
-    assert not _manual(remote_tag="b" * 40).published
-    assert not _manual(remote_branch="c" * 40, remote_tag="b" * 40).published
-    assert not _manual(remote_branch="a" * 40, remote_tag="c" * 40).published
-    assert _manual(remote_branch="a" * 40, remote_tag="b" * 40).published
-    with pytest.raises(Exception):
-        plan.tip = "x"
+def test_publish_19_the_published_branch_and_never_the_working_branch(tmp_path, may_push):
+    manifest = release_manifest(table='published_branch = "main"\n')
+    world, bare = released_world(tmp_path, manifest=manifest)
+    tip = rev(world.repo, "refs/heads/release")
 
+    apply_publish(plan_publish(world.repo, "v1", "origin"))
 
-def test_75_branch_only_publish_by_value():
-    plan = _manual(tag=None, tag_object=None)
-    assert plan.refspecs() == ["refs/heads/release:refs/heads/release"]
-    assert plan.argv() == ["git", "push", "--atomic", "--no-follow-tags", "origin", "refs/heads/release:refs/heads/release"]
-    assert not plan.published
-    assert _manual(tag=None, tag_object=None, remote_branch="a" * 40).published
-    assert not _manual(tag=None, tag_object=None, remote_branch="c" * 40).published
-
-
-# --- 19: the publish ---------------------------------------------------------------------------
-
-
-def test_19_a_release_arrives_as_the_branch_and_the_tag_alone(tmp_path):
-    repo, bare, shas = pub_sat(tmp_path)
-    git(repo, "config", "push.followTags", "true")
-    git(repo, "tag", "-a", "other", "-m", "other", shas["v1"])
-    git(repo, "tag", "wip", git(repo, "rev-parse", "main").stdout.strip())
-    plan = plan_publish(repo, "v1", "origin")
-    assert (plan.tip, plan.tag_object, plan.remote_branch, plan.remote_tag) == (
-        shas["v1"], tag_object(repo, "v1"), None, None,
-    )
-    assert plan.remote_url == str(bare)
-    changes = apply_publish(plan)
+    assert tip != head(world.repo)
     assert remote_refs(bare) == {
-        "refs/heads/release": shas["v1"],
-        "refs/tags/v1": tag_object(repo, "v1"),
+        "refs/heads/main": tip,
+        "refs/tags/v1": rev(world.repo, "refs/tags/v1"),
     }
-    assert changes == [
-        ("refs/heads/release", "(none)", shas["v1"]),
-        ("refs/tags/v1", "(none)", tag_object(repo, "v1")),
-    ]
-    assert tag_object(repo, "v1") != shas["v1"]
-    assert plan_publish(repo, "v1", "origin").published
 
 
-def test_19_a_second_publish_of_the_same_tag_changes_nothing(tmp_path):
-    repo, bare, shas = pub_sat(tmp_path)
-    _publish(repo, "v1")
+def test_publish_19_a_second_publish_is_already_published(tmp_path, may_push):
+    world, _ = released_world(tmp_path)
+    assert plan_publish(world.repo, "v1", "origin").published is False
+    apply_publish(plan_publish(world.repo, "v1", "origin"))
+
+    assert plan_publish(world.repo, "v1", "origin").published is True
+
+
+def test_publish_19_an_older_releases_tag_is_pushed_alone(tmp_path, may_push):
+    world, bare = released_world(tmp_path)
+    change(world, {"LICENSE": "license v2\n"})
+    release(world, "v2")
+    apply_publish(plan_publish(world.repo, "v2", "origin"))
+    tip = rev(world.repo, "refs/heads/release")
+
+    plan = plan_publish(world.repo, "v1", "origin")
+    results = apply_publish(plan)
+
+    tag_object = rev(world.repo, "refs/tags/v1")
+    assert results == [("refs/heads/release", tip, tip), ("refs/tags/v1", None, tag_object)]
+    assert remote_refs(bare)["refs/tags/v1"] == tag_object
+    assert remote_refs(bare)["refs/heads/release"] == tip
+
+
+def test_publish_19_a_hook_that_rejects_tags_leaves_neither_ref(tmp_path, may_push):
+    world, bare = released_world(tmp_path)
+    hook = bare / "hooks" / "update"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text('#!/bin/sh\ncase "$1" in refs/tags/*) exit 1 ;; esac\n', encoding="utf-8")
+    hook.chmod(0o755)
+    plan = plan_publish(world.repo, "v1", "origin")
+
+    with pytest.raises(RuntimeError) as error:
+        apply_publish(plan)
+
+    assert str(error.value) == "nothing published (the push is atomic)"
+    assert remote_refs(bare) == {}
+
+
+def test_publish_19_a_manifest_the_release_does_not_hold(tmp_path, may_push):
+    manifest = release_manifest(rule('"hard-assets.toml"', "false"), table='published_branch = "main"\n')
+    world, bare = released_world(tmp_path, manifest=manifest)
+    tip = rev(world.repo, "refs/heads/release")
+    assert MANIFEST_FILENAME not in files_at(world.repo, tip)
+
+    apply_publish(plan_publish(world.repo, "v1", "origin"))
+
+    assert remote_refs(bare)["refs/heads/main"] == tip
+
+
+# --- Publication: the refusals -------------------------------------------------------------------
+
+
+def test_publish_refusal_a_published_branch_that_is_no_name(tmp_path):
+    manifest = release_manifest(table='published_branch = "a..b"\n')
+    world, bare = released_world(tmp_path, manifest=manifest)
+
+    publish_refused(world, bare, "v1", "a..b")
+
+
+def test_publish_refusal_no_remote(tmp_path):
+    world, _ = promoted(tmp_path)
+    release(world, "v1")
+
+    with pytest.raises(ValueError) as error:
+        plan_publish(world.repo, "v1", "origin")
+
+    assert "has no remote: the Operator adds the release remote" in str(error.value)
+    assert "the console never does" in str(error.value)
+    assert git(world.repo, "remote").stdout == ""
+
+
+def test_publish_refusal_an_unknown_remote(tmp_path):
+    world, bare = released_world(tmp_path)
+    add_remote(world, tmp_path, "backup")
     before = remote_refs(bare)
-    again = plan_publish(repo, "v1", "origin")
-    assert again.published
-    assert (again.remote_branch, again.remote_tag) == (shas["v1"], tag_object(repo, "v1"))
+
+    with pytest.raises(ValueError) as error:
+        plan_publish(world.repo, "v1", "upstream")
+
+    assert "upstream" in str(error.value)
+    assert "backup, origin" in str(error.value)
     assert remote_refs(bare) == before
 
 
-def test_19_a_published_branch_of_main_puts_the_release_tip_at_the_remotes_main(tmp_path):
-    manifest = rel_manifest(satellite='published_branch = "main"\n')
-    repo, bare, shas = pub_sat(tmp_path, manifest=manifest)
-    plan = plan_publish(repo, "v1", "origin")
-    assert plan.refspecs()[0] == "refs/heads/release:refs/heads/main"
-    changes = apply_publish(plan)
-    refs = remote_refs(bare)
-    assert refs["refs/heads/main"] == shas["v1"]
-    assert "refs/heads/release" not in refs
-    assert refs["refs/heads/main"] != git(repo, "rev-parse", "main").stdout.strip()
-    assert changes[0] == ("refs/heads/main", "(none)", shas["v1"])
+def test_publish_refusal_no_release_branch(tmp_path):
+    world, _ = promoted(tmp_path)
+    bare = add_remote(world, tmp_path)
+
+    publish_refused(world, bare, None, "no release branch release")
 
 
-def test_19_an_older_releases_tag_is_pushed_alone_to_a_branch_already_at_the_tip(tmp_path):
-    repo, bare, shas = pub_sat(tmp_path, tags=("v1", "v2"))
-    _publish(repo, "v2")
-    before = remote_refs(bare)
-    plan = plan_publish(repo, "v1", "origin")
-    assert (plan.remote_branch, plan.remote_tag) == (shas["v2"], None)
-    changes = apply_publish(plan)
-    assert remote_refs(bare) == {**before, "refs/tags/v1": tag_object(repo, "v1")}
-    assert ("refs/tags/v1", "(none)", tag_object(repo, "v1")) in changes
-    assert ("refs/heads/release", shas["v2"], shas["v2"]) in changes
+def test_publish_refusal_no_such_tag(tmp_path):
+    world, bare = released_world(tmp_path)
+
+    publish_refused(world, bare, "v9", "no tag v9")
 
 
-def test_19_old_and_new_values_are_returned_for_a_moved_branch(tmp_path):
-    repo, bare, shas = pub_sat(tmp_path, tags=("v1", "v2"))
-    git(repo, "push", "-q", "origin", f"{shas['v1']}:refs/heads/release")
-    plan = plan_publish(repo, "v2", "origin")
-    assert apply_publish(plan) == [
-        ("refs/heads/release", shas["v1"], shas["v2"]),
-        ("refs/tags/v2", "(none)", tag_object(repo, "v2")),
-    ]
+def test_publish_refusal_a_tag_off_the_release_branch(tmp_path):
+    world, bare = released_world(tmp_path)
+    git(world.repo, "tag", "-a", "stray", "-m", "stray", "main")
+
+    publish_refused(world, bare, "stray", "is not on release")
 
 
-def test_19_a_remote_whose_update_hook_rejects_tags_receives_neither_ref(tmp_path):
-    repo, bare, shas = pub_sat(tmp_path)
-    hook = bare / "hooks" / "update"
-    hook.write_text('#!/bin/sh\ncase "$1" in refs/tags/*) exit 1;; esac\nexit 0\n')
-    hook.chmod(0o755)
-    plan = plan_publish(repo, "v1", "origin")
-    with pytest.raises(RuntimeError, match=r"nothing published \(the push is atomic\)"):
-        apply_publish(plan)
-    assert remote_refs(bare) == {}
+def test_publish_refusal_a_tag_on_a_commit_merged_into_the_release_branch(tmp_path):
+    world, bare = released_world(tmp_path)
+    tip = rev(world.repo, "refs/heads/release")
+    merged = git(
+        world.repo, "commit-tree", f"{tip}^{{tree}}", "-p", tip, "-p", head(world.repo), "-m", "m"
+    ).stdout.strip()
+    git(world.repo, "update-ref", "refs/heads/release", merged)
+    git(world.repo, "tag", "-a", "side", "-m", "side", head(world.repo))
+
+    publish_refused(world, bare, "side", "is not on release")
 
 
-def test_19_a_publish_flag_free_manifest_publishes_as_any_other(tmp_path):
-    repo, bare, shas = pub_sat(tmp_path)
-    assert "hard-assets.toml" not in names(repo, "release")
-    assert plan_publish(repo, "v1", "origin").published_branch == "release"
+def test_publish_refusal_the_remotes_tag_at_another_commit(tmp_path):
+    world, bare = released_world(tmp_path)
+    git(world.repo, "tag", "-a", "elsewhere", "-m", "elsewhere", "main")
+    send(world, "refs/tags/elsewhere:refs/tags/v1")
+    held = rev(world.repo, "refs/tags/elsewhere")
+
+    publish_refused(world, bare, "v1", f"already has the tag v1 at {held}: a published tag is never moved")
 
 
-def test_19_no_remote_at_all_is_refused(tmp_path):
-    repo, p = rel_sat(tmp_path)
-    release_as(repo, "v1")
-    before = untouched(repo)
-    with pytest.raises(ValueError, match="has no remote") as caught:
-        plan_publish(repo, "v1", "origin")
-    assert str(repo) in str(caught.value) and "the console never does" in str(caught.value)
-    assert untouched(repo) == before
-    assert git(repo, "remote").stdout == ""
+def test_publish_refusal_another_tag_object_on_the_same_commit(tmp_path):
+    world, bare = released_world(tmp_path)
+    git(world.repo, "tag", "-a", "again", "-m", "again", "v1^{commit}")
+    send(world, "release", "refs/tags/again:refs/tags/v1")
+    held = rev(world.repo, "refs/tags/again")
+
+    assert rev(world.repo, "again^{commit}") == rev(world.repo, "v1^{commit}")
+    publish_refused(world, bare, "v1", f"already has the tag v1 at {held}: a published tag is never moved")
 
 
-def test_19_an_unknown_remote_is_refused_naming_the_remotes_it_has(tmp_path):
-    repo, bare, _ = pub_sat(tmp_path)
-    text = publish_refused(repo, bare, "v1", "origin", remote="nowhere")
-    assert "nowhere" in text
+def test_publish_refusal_a_non_fast_forward(tmp_path):
+    world, bare = released_world(tmp_path)
+    send(world, "main:release")
+
+    publish_refused(world, bare, "v1", "is not an ancestor of release")
 
 
-def test_19_a_missing_release_branch_or_tag_is_refused(tmp_path):
-    repo, bare, shas = pub_sat(tmp_path)
-    publish_refused(repo, bare, "v9", "v9")
-    git(repo, "branch", "-m", "release", "elsewhere")
-    publish_refused(repo, bare, "v1", "release")
+def test_publish_refusal_a_remote_tip_the_repository_lacks(tmp_path):
+    world, bare = released_world(tmp_path)
+    send(world, "release")
+    identity = ("-c", "user.name=Other", "-c", "user.email=other@example.invalid")
+    theirs = git(
+        bare, *identity, "commit-tree", "release^{tree}", "-p", "release", "-m", "theirs"
+    ).stdout.strip()
+    git(bare, "update-ref", "refs/heads/release", theirs)
+
+    publish_refused(world, bare, "v1", f"which {world.repo} does not hold", "fetch origin and look first")
 
 
-def test_19_a_tag_off_the_release_branch_is_refused(tmp_path):
-    repo, bare, shas = pub_sat(tmp_path)
-    git(repo, "tag", "-a", "v9", "-m", "v9", "main")
-    text = publish_refused(repo, bare, "v9", "tag v9 is not on release")
-    assert text == "tag v9 is not on release"
+def test_publish_refusal_the_tag_without_the_branch(tmp_path):
+    world, bare = released_world(tmp_path)
+    send(world, "refs/tags/v1")
+
+    publish_refused(world, bare, "v1", "publish the newest release's tag")
 
 
-def test_19_the_remotes_tag_at_another_commit_is_refused(tmp_path):
-    repo, bare, shas = pub_sat(tmp_path, tags=("v1", "v2"))
-    git(repo, "push", "-q", "origin", f"{shas['v2']}:refs/tags/v1")
-    text = publish_refused(
-        repo, bare, "v1",
-        f"remote origin already has the tag v1 at {shas['v2']}: a published tag is never moved",
-    )
-    assert text.endswith("a published tag is never moved")
+def test_publish_refusal_the_tag_with_the_branch_behind_the_tip(tmp_path):
+    world, bare = released_world(tmp_path)
+    send(world, "release")
+    change(world, {"LICENSE": "license v2\n"})
+    release(world, "v2")
+    send(world, "refs/tags/v2")
+
+    publish_refused(world, bare, "v2", "publish the newest release's tag")
 
 
-def test_19_another_annotated_tag_object_on_the_same_commit_is_refused(tmp_path):
-    repo, bare, shas = pub_sat(tmp_path)
-    git(repo, "tag", "-a", "twin", "-m", "twin", shas["v1"])
-    twin = tag_object(repo, "twin")
-    assert twin != tag_object(repo, "v1")
-    git(repo, "push", "-q", "origin", "refs/tags/twin:refs/tags/v1")
-    publish_refused(
-        repo, bare, "v1",
-        f"remote origin already has the tag v1 at {twin}: a published tag is never moved",
-    )
+def test_publish_refusal_the_branch_without_the_tag(tmp_path):
+    world, bare = released_world(tmp_path)
+    send(world, "release")
+
+    publish_refused(world, bare, "v1", "changed outside promote publish")
 
 
-def test_19_a_non_fast_forward_is_refused(tmp_path):
-    repo, bare, shas = pub_sat(tmp_path)
-    git(repo, "push", "-q", "--force", "origin", "main:release")
-    publish_refused(repo, bare, "v1", "is not an ancestor of release")
+# --- Publication: the module and the processes ---------------------------------------------------
 
 
-def test_19_a_remote_tip_this_repository_lacks_is_refused(tmp_path):
-    repo, bare, shas = pub_sat(tmp_path)
-    other = init_repo(tmp_path / "other", commit=False)
-    put(other, "x.txt", "x\n")
-    foreign = commit_all(other, "foreign")
-    git(other, "push", "-q", str(bare), f"{foreign}:refs/heads/release")
-    text = publish_refused(
-        repo, bare, "v1",
-        f"remote origin is at {foreign} which {repo} does not hold: fetch origin and look first",
-    )
-    assert text.endswith("fetch origin and look first")
+def test_publish_67_the_source_renders_nothing_and_pushes_in_one_place():
+    source = Path(satellite.__file__).read_text(encoding="utf-8")
 
-
-def test_19_the_tag_published_without_the_branch_is_refused(tmp_path):
-    repo, bare, shas = pub_sat(tmp_path)
-    git(repo, "push", "-q", "origin", "refs/tags/v1:refs/tags/v1")
-    publish_refused(repo, bare, "v1", "publish the newest release's tag")
-
-
-def test_19_the_tag_published_with_the_branch_behind_the_tip_is_refused(tmp_path):
-    repo, bare, shas = pub_sat(tmp_path, tags=("v1", "v2"))
-    git(repo, "push", "-q", "origin", f"{shas['v1']}:refs/heads/release", "refs/tags/v1:refs/tags/v1")
-    publish_refused(repo, bare, "v1", "publish the newest release's tag")
-
-
-def test_19_the_branch_published_without_the_tag_is_refused(tmp_path):
-    repo, bare, shas = pub_sat(tmp_path)
-    git(repo, "push", "-q", "origin", "release:release")
-    publish_refused(repo, bare, "v1", "remote origin changed outside promote publish")
-
-
-def test_19_a_tag_behind_the_tip_with_the_branch_at_the_tip_is_planned(tmp_path):
-    repo, bare, shas = pub_sat(tmp_path, tags=("v1", "v2"))
-    git(repo, "push", "-q", "origin", "release:release")
-    assert not plan_publish(repo, "v1", "origin").published
-
-
-def test_19_a_bad_published_branch_name_is_refused(tmp_path):
-    manifest = rel_manifest(satellite='published_branch = "bad..name"\n')
-    repo, bare, _ = pub_sat(tmp_path, manifest=manifest)
-    publish_refused(repo, bare, "v1", "published_branch")
-
-
-# --- 67, 68 ------------------------------------------------------------------------------------
-
-
-def test_67_satellite_renders_nothing_and_pushes_only_through_argv():
-    source = Path(satellite.__file__).read_text()
-    tree = ast.parse(source)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            assert not any(a.name.split(".")[0] == "rich" for a in node.names)
-        if isinstance(node, ast.ImportFrom):
-            assert (node.module or "").split(".")[0] != "rich"
     assert "import rich" not in source and "from rich" not in source
     assert source.count('"push"') == 1
-    assert "'push'" not in source
+    assert source.count("'push'") == 0
 
 
-class _Spy:
-    def __init__(self, real, *, readback=None):
-        self.real, self.calls, self.readback = real, [], readback
+def test_publish_68_one_push_and_its_timeouts(tmp_path, monkeypatch, may_push):
+    world, _ = released_world(tmp_path)
+    plan = plan_publish(world.repo, "v1", "origin")
+    calls = recorded(monkeypatch)
 
-    def __call__(self, argv, *a, **k):
-        self.calls.append((list(argv), k))
-        if self.readback is not None and list(argv)[:2] == ["git", "ls-remote"]:
-            return self.readback(argv, k)
-        return self.real(argv, *a, **k)
-
-
-def test_68_apply_publish_runs_one_push_and_reads_back_with_the_push_timeout(tmp_path, monkeypatch):
-    repo, bare, shas = pub_sat(tmp_path)
-    plan = plan_publish(repo, "v1", "origin")
-    spy = _Spy(subprocess.run)
-    monkeypatch.setattr(satellite.subprocess, "run", spy)
     apply_publish(plan)
-    pushes = [(a, k) for a, k in spy.calls if a[:2] == ["git", "push"]]
-    assert len(pushes) == 1
-    argv, kwargs = pushes[0]
+
+    ((argv, options),) = [call for call in calls if "push" in call[0]]
     assert argv == plan.argv()
-    assert kwargs["stdin"] == subprocess.DEVNULL and kwargs["timeout"] == 300
-    reads = [(a, k) for a, k in spy.calls if a[:2] == ["git", "ls-remote"]]
-    assert reads and all(k["timeout"] == 300 for _, k in reads)
-    assert len(spy.calls) == 1 + len(reads)
-    assert not {"--force", "--tags", "--all", "--mirror", "--follow-tags", "-f"} & set(argv)
-    assert not any(spec.startswith("+") for spec in plan.refspecs())
+    assert options == {"cwd": world.repo, "stdin": subprocess.DEVNULL, "timeout": 300}
+    reads = [options for argv, options in calls if argv[1] == "ls-remote"]
+    assert [options["timeout"] for options in reads] == [300]
+    for flag in ("--force", "--tags", "--all", "--mirror", "--follow-tags"):
+        assert flag not in argv
+    assert not any(part.startswith("+") for part in argv)
 
 
-def test_68_planning_reads_the_remote_with_the_push_timeout(tmp_path, monkeypatch):
-    repo, bare, shas = pub_sat(tmp_path)
-    spy = _Spy(subprocess.run)
-    monkeypatch.setattr(satellite.subprocess, "run", spy)
-    plan_publish(repo, "v1", "origin")
-    reads = [k for a, k in spy.calls if a[:2] == ["git", "ls-remote"]]
-    assert len(reads) == 1 and reads[0]["timeout"] == 300
-    assert not any(a[:2] == ["git", "push"] for a, _ in spy.calls)
+def test_publish_the_plans_read_of_the_remote_takes_the_long_timeout(tmp_path, monkeypatch):
+    world, _ = released_world(tmp_path)
+    calls = recorded(monkeypatch)
+
+    plan_publish(world.repo, "v1", "origin")
+
+    assert [options["timeout"] for argv, options in calls if argv[1] == "ls-remote"] == [300]
 
 
-# --- 75: the branch-only publish ---------------------------------------------------------------
+def test_publish_the_data_renders():
+    plan = Publish(Path("/r"), "v1", "o", "ship", "public", "t", "g", None, None)
+
+    assert plan.refspecs() == ["refs/heads/ship:refs/heads/public", "refs/tags/v1:refs/tags/v1"]
+    assert plan.argv() == ["git", "push", "--atomic", "--no-follow-tags", "o", *plan.refspecs()]
+    assert (plan.published, plan.remote_url) == (False, "")
 
 
-def branch_world(tmp_path, name="bsat"):
-    """`v1` published with its tag, and a docs release on top."""
-    repo, v1 = docs_world_v1(tmp_path, name=name)
-    bare = _bare(tmp_path, repo)
-    _publish(repo, "v1")
-    edit(repo, {"README.md": "readme\nmore\n"})
-    docs = apply_docs_release(plan_docs_release(repo))
-    return repo, bare, v1, docs
+# --- Publication: the branch alone ---------------------------------------------------------------
 
 
-def test_75a_the_branch_alone_is_pushed_fast_forward(tmp_path):
-    repo, bare, v1, docs = branch_world(tmp_path)
-    plan = plan_publish(repo, None, "origin")
+def test_publish_75a_a_docs_release(tmp_path, may_push):
+    world, bare, first, docs = docs_published(tmp_path)
+    tag_object = rev(world.repo, "refs/tags/v1")
+
+    plan = plan_publish(world.repo, None, "origin")
+
     assert plan.argv() == [
-        "git", "push", "--atomic", "--no-follow-tags", "origin", "refs/heads/release:refs/heads/release",
+        "git", "push", "--atomic", "--no-follow-tags", "origin",
+        "refs/heads/release:refs/heads/release",
     ]
-    assert (plan.tag, plan.tag_object, plan.remote_tag, plan.remote_branch) == (None, None, None, v1)
-    assert not plan.published
-    tag_before = remote_refs(bare)["refs/tags/v1"]
-    assert apply_publish(plan) == [("refs/heads/release", v1, docs)]
-    assert remote_refs(bare) == {"refs/heads/release": docs, "refs/tags/v1": tag_before}
-    assert plan_publish(repo, None, "origin").published
+    assert (plan.tag, plan.tag_object, plan.remote_tag) == (None, None, None)
+    assert apply_publish(plan) == [("refs/heads/release", first, docs)]
+    assert remote_refs(bare) == {"refs/heads/release": docs, "refs/tags/v1": tag_object}
+    assert plan_publish(world.repo, None, "origin").published is True
 
 
-def test_75b_no_published_branch_names_the_tag_to_publish(tmp_path):
-    repo, v1 = docs_world_v1(tmp_path)
-    bare = _bare(tmp_path, repo)
-    edit(repo, {"README.md": "readme\nmore\n"})
-    apply_docs_release(plan_docs_release(repo))
-    publish_refused(repo, bare, None, f"{v1[:12]} on release is a release, not a docs release, and origin lacks it: "
-                    "publish it with its tag (promote publish --tag v1 --remote origin)")
+def test_publish_75b_no_published_branch(tmp_path):
+    world, bare, first, _ = docs_published(tmp_path)
+    git(bare, "update-ref", "-d", "refs/heads/release")
 
+    message = publish_refused(world, bare, None)
 
-def test_75c_an_unpublished_tagged_release_under_a_later_docs_release_is_refused(tmp_path):
-    repo, bare, v1, docs = branch_world(tmp_path)
-    edit(repo, {"LICENSE": "mit-b\n"})
-    v2 = release_as(repo, "v2")
-    edit(repo, {"README.md": "readme\nmore\nmore\n"})
-    apply_docs_release(plan_docs_release(repo))
-    publish_refused(
-        repo, bare, None,
-        f"{v2[:12]} on release is a release, not a docs release, and origin lacks it: "
-        "publish it with its tag (promote publish --tag v2 --remote origin)",
+    assert message == (
+        f"{first[:12]} on release is a release, not a docs release, and origin lacks it: publish "
+        "it with its tag (promote publish --tag v1 --remote origin)"
     )
 
 
-def test_75d_a_remote_branch_force_moved_to_the_working_branch_is_refused(tmp_path):
-    repo, bare, v1, docs = branch_world(tmp_path)
-    git(repo, "push", "-q", "--force", "origin", "main:release")
-    publish_refused(repo, bare, None, "is not an ancestor of release")
+def test_publish_75c_an_unpublished_release_under_a_docs_release(tmp_path):
+    world = docs_world(tmp_path)
+    bare = add_remote(world, tmp_path)
+    send(world, "release", "refs/tags/v1")
+    change(world, {"LICENSE": "license v2\n"})
+    second = release(world, "v2")
+    change(world, {"README.md": "two\n"})
+    apply_docs_release(plan_docs_release(world.repo))
+
+    publish_refused(
+        world, bare, None, second[:12], "promote publish --tag v2 --remote origin"
+    )
 
 
-def test_75_an_untagged_release_commit_without_a_tag_names_the_placeholder(tmp_path):
-    repo, bare, v1, docs = branch_world(tmp_path)
-    git(repo, "tag", "-d", "v1")
-    edit(repo, {"LICENSE": "mit-c\n"})
-    v3 = release_as(repo, "v3")
-    git(repo, "tag", "-d", "v3")
-    text = publish_refused(repo, bare, None, f"{v3[:12]} on release is a release")
-    assert "promote publish --tag <tag> --remote origin" in text
+def test_publish_75d_a_remote_branch_moved_to_the_working_branch(tmp_path):
+    world, bare, _, _ = docs_published(tmp_path)
+    send(world, "+main:release")
+
+    publish_refused(world, bare, None, "is not an ancestor of release")
 
 
-# --- 82: the release remote --------------------------------------------------------------------
+def test_publish_a_docs_source_in_an_earlier_paragraph_does_not_count(tmp_path):
+    world, bare, first, docs = docs_published(tmp_path)
+    forged = git(
+        world.repo, "commit-tree", f"{docs}^{{tree}}", "-p", docs,
+        "-m", "s", "-m", f"Docs-Source: {first}", "-m", "the last paragraph",
+    ).stdout.strip()
+    git(world.repo, "update-ref", "refs/heads/release", forged)
+
+    publish_refused(world, bare, None, forged[:12], "--tag <tag> --remote origin")
 
 
-def test_82b_a_release_remote_refuses_another_remote_before_reading_any(tmp_path, monkeypatch):
-    manifest = rel_manifest(satellite='release_remote = "public"\n')
-    repo, p = rel_sat(tmp_path, manifest=manifest)
-    origin = _bare(tmp_path, repo)
-    public = tmp_path / "public.git"
-    subprocess.run(["git", "init", "--bare", "-q", str(public)], check=True, timeout=10)
-    git(repo, "remote", "add", "public", str(public))
-    release_as(repo, "v1")
-    monkeypatch.setattr(satellite, "_ls_remote", lambda *a, **k: pytest.fail("a remote was read"))
-    before = (untouched(repo), remote_refs(origin), remote_refs(public))
-    with pytest.raises(ValueError) as caught:
-        plan_publish(repo, "v1", "origin")
-    assert str(caught.value) == (
+def test_publish_a_blank_docs_source_does_not_count(tmp_path):
+    world, bare, _, docs = docs_published(tmp_path)
+    blank = git(
+        world.repo, "commit-tree", f"{docs}^{{tree}}", "-p", docs, "-m", "s", "-m", "Docs-Source: "
+    ).stdout.strip()
+    git(world.repo, "update-ref", "refs/heads/release", blank)
+
+    publish_refused(world, bare, None, blank[:12], "is a release, not a docs release")
+
+
+# --- Publication: the release remote -------------------------------------------------------------
+
+
+def test_publish_82a_the_release_remote_is_parsed():
+    named = parse_satellite_manifest(manifest_text('threshold = "v1"\nrelease_remote = "public"'))
+
+    assert named.release_remote == "public"
+    assert parse_satellite_manifest(manifest_text()).release_remote == ""
+
+
+def test_publish_82b_another_remote_is_refused(tmp_path):
+    manifest = release_manifest(table='release_remote = "public"\n')
+    world, origin = released_world(tmp_path, manifest=manifest)
+    public = add_remote(world, tmp_path, "public")
+
+    message = publish_refused(world, origin, "v1")
+
+    assert message == (
         "--remote origin is not this repository's release remote public "
         "([satellite] release_remote in hard-assets.toml)"
     )
-    assert (untouched(repo), remote_refs(origin), remote_refs(public)) == before
-    monkeypatch.undo()
-    assert plan_publish(repo, "v1", "public").remote_url == str(public)
+    assert remote_refs(public) == {}
+    assert plan_publish(world.repo, "v1", "public").remote_url == str(public)
 
 
-# --- 84: a read-back that fails ----------------------------------------------------------------
+def test_publish_82b_the_release_remote_comes_before_the_remotes(tmp_path):
+    manifest = release_manifest(table='release_remote = "public"\n')
+    world, _ = promoted(tmp_path, manifest=manifest)
+
+    with pytest.raises(ValueError, match="not this repository's release remote public"):
+        plan_publish(world.repo, "v1", "origin")
 
 
-def _failing_readback(monkeypatch, plan, readback):
-    monkeypatch.setattr(satellite.subprocess, "run", _Spy(subprocess.run, readback=readback))
-    return plan
+# --- Publication: the read-back ------------------------------------------------------------------
 
 
-def _readback_case(tmp_path, monkeypatch, readback, error):
-    repo, bare, shas = pub_sat(tmp_path)
-    plan = plan_publish(repo, "v1", "origin")
-    _failing_readback(monkeypatch, plan, readback)
-    with pytest.raises(RuntimeError) as caught:
+def after_the_push(monkeypatch, read_back) -> None:
+    """`read_back(cmd)` answers every `ls-remote` made after the push."""
+    current = subprocess.run
+    sent = []
+
+    def answered(cmd, *args, **kwargs):
+        if sent and cmd[1] == "ls-remote":
+            return read_back(cmd)
+        if "push" in cmd:
+            sent.append(cmd)
+        return current(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", answered)
+
+
+def unreachable(cmd):
+    return subprocess.CompletedProcess(cmd, 128, b"", b"host unreachable\n")
+
+
+def timed_out(cmd):
+    raise subprocess.TimeoutExpired(cmd, 300)
+
+
+def no_such_program(cmd):
+    raise OSError("git cannot be run")
+
+
+@pytest.mark.parametrize(
+    "read_back, error",
+    [
+        (unreachable, "git ls-remote failed in {repo}: host unreachable"),
+        (timed_out, "{timeout}"),
+        (no_such_program, "git cannot be run"),
+    ],
+    ids=["exit_128", "timeout", "os_error"],
+)
+def test_publish_84_a_read_back_that_fails(tmp_path, monkeypatch, may_push, read_back, error):
+    world, _ = released_world(tmp_path)
+    plan = plan_publish(world.repo, "v1", "origin")
+    refs_read = ["refs/heads/release", "refs/tags/v1"]
+    timeout = subprocess.TimeoutExpired(["git", "ls-remote", "origin", *refs_read], 300)
+    error = error.format(repo=world.repo, timeout=timeout)
+    working = subprocess.run
+    after_the_push(monkeypatch, read_back)
+
+    with pytest.raises(RuntimeError) as raised:
         apply_publish(plan)
-    assert str(caught.value) == (
+
+    assert str(raised.value) == (
         f"the push to origin succeeded, but reading it back failed: {error}; check it with "
-        "`git ls-remote origin refs/heads/release refs/tags/v1` "
-        "(a second promote publish pushes nothing once the remote holds them)"
+        "`git ls-remote origin refs/heads/release refs/tags/v1` (a second promote publish pushes "
+        "nothing once the remote holds them)"
     )
-    monkeypatch.undo()
-    assert remote_refs(bare)["refs/heads/release"] == shas["v1"]
-    assert plan_publish(repo, "v1", "origin").published
+    monkeypatch.setattr(subprocess, "run", working)
+    assert plan_publish(world.repo, "v1", "origin").published is True
 
 
-def test_84_a_read_back_that_exits_128(tmp_path, monkeypatch):
-    _readback_case(
-        tmp_path, monkeypatch,
-        lambda argv, k: subprocess.CompletedProcess(argv, 128, b"", b"host unreachable\n"),
-        "host unreachable",
-    )
+def test_publish_a_read_back_at_another_value_raises(tmp_path, monkeypatch, may_push):
+    world, _ = released_world(tmp_path)
+    plan = plan_publish(world.repo, "v1", "origin")
+    after_the_push(monkeypatch, lambda cmd: subprocess.CompletedProcess(cmd, 0, b"", b""))
 
-
-def test_84_a_read_back_that_times_out(tmp_path, monkeypatch):
-    exc = subprocess.TimeoutExpired(["git", "ls-remote"], 300)
-
-    def fail(argv, k):
-        raise exc
-
-    _readback_case(tmp_path, monkeypatch, fail, str(exc))
-
-
-def test_84_a_read_back_that_raises_oserror(tmp_path, monkeypatch):
-    exc = OSError("no git here")
-
-    def fail(argv, k):
-        raise exc
-
-    _readback_case(tmp_path, monkeypatch, fail, str(exc))
-
-
-def test_84_a_read_back_that_differs_raises(tmp_path, monkeypatch):
-    repo, bare, shas = pub_sat(tmp_path)
-    plan = plan_publish(repo, "v1", "origin")
-    stale = f"{'0' * 39}1\trefs/heads/release\n{tag_object(repo, 'v1')}\trefs/tags/v1\n".encode()
-    monkeypatch.setattr(
-        satellite.subprocess, "run",
-        _Spy(subprocess.run, readback=lambda argv, k: subprocess.CompletedProcess(argv, 0, stale, b"")),
-    )
-    with pytest.raises(RuntimeError, match="refs/heads/release reads back as"):
+    with pytest.raises(RuntimeError, match="refs/heads/release reads back as absent"):
         apply_publish(plan)
 
 
-# --- 85: a remote pushed to another address ----------------------------------------------------
+# --- Publication: a push URL that is not the fetch URL -------------------------------------------
 
 
-def _other_bare(tmp_path):
-    other = tmp_path / "other.git"
-    subprocess.run(["git", "init", "--bare", "-q", str(other)], check=True, timeout=10)
-    return other
+def second_push_url(world: World, bare: Path, other: Path) -> str:
+    git(world.repo, "remote", "set-url", "--push", "origin", str(other))
+    return str(other)
 
 
-def _address_message(remote_url, push_urls):
-    return (
-        f"origin is read at {remote_url} but pushed to {push_urls}: the checks would not be of the "
+def second_url(world: World, bare: Path, other: Path) -> str:
+    git(world.repo, "remote", "set-url", "--add", "origin", str(other))
+    return f"{bare}, {other}"
+
+
+def push_instead_of(world: World, bare: Path, other: Path) -> str:
+    git(world.repo, "config", f"url.{other}.pushInsteadOf", str(bare))
+    return str(other)
+
+
+@pytest.mark.parametrize("diverge", [second_push_url, second_url, push_instead_of])
+@pytest.mark.parametrize("tag", ["v1", None], ids=["v1", "no_tag"])
+def test_publish_85_an_asymmetric_remote(tmp_path, monkeypatch, tag, diverge):
+    if tag:
+        world, bare = released_world(tmp_path)
+    else:
+        world, bare, _, _ = docs_published(tmp_path)
+    other = bare_repo(tmp_path / "other.git")
+    pushed_to = diverge(world, bare, other)
+    calls = recorded(monkeypatch)
+
+    message = publish_refused(world, bare, tag)
+
+    assert message == (
+        f"origin is read at {bare} but pushed to {pushed_to}: the checks would not be of the "
         "repository published to; give it one URL (git remote -v shows them)"
     )
+    assert not [argv for argv, _ in calls if argv[1] == "ls-remote"]
 
 
-def _split_address(tmp_path, how):
-    repo, bare, shas = pub_sat(tmp_path)
-    other = _other_bare(tmp_path)
-    if how == "pushurl":
-        git(repo, "remote", "set-url", "--push", "origin", str(other))
-        return repo, bare, str(other)
-    if how == "second-url":
-        git(repo, "remote", "set-url", "--add", "--push", "origin", str(bare))
-        git(repo, "remote", "set-url", "--add", "--push", "origin", str(other))
-        return repo, bare, f"{bare}, {other}"
-    git(repo, "config", f"url.{other}/.pushInsteadOf", f"{bare.parent}/")
-    return repo, bare, f"{other}/{bare.name}"
+def test_publish_85_a_push_url_equal_to_the_fetch_url_is_planned(tmp_path):
+    world, bare = released_world(tmp_path)
+    git(world.repo, "remote", "set-url", "--push", "origin", str(bare))
 
-
-@pytest.mark.parametrize("how", ["pushurl", "second-url", "push-instead-of"])
-@pytest.mark.parametrize("tag", ["v1", None])
-def test_85_a_remote_pushed_to_another_address_is_refused_unread(tmp_path, monkeypatch, how, tag):
-    repo, bare, pushed_to = _split_address(tmp_path, how)
-    monkeypatch.setattr(satellite, "_ls_remote", lambda *a, **k: pytest.fail("the remote was read"))
-    with pytest.raises(ValueError) as caught:
-        plan_publish(repo, tag, "origin")
-    assert str(caught.value) == _address_message(str(bare), pushed_to)
-    assert remote_refs(bare) == {}
-
-
-def test_85_a_push_url_equal_to_the_fetch_url_is_planned(tmp_path):
-    repo, bare, shas = pub_sat(tmp_path)
-    git(repo, "remote", "set-url", "--push", "origin", str(bare))
-    assert plan_publish(repo, "v1", "origin").remote_url == str(bare)
+    assert plan_publish(world.repo, "v1", "origin").remote_url == str(bare)

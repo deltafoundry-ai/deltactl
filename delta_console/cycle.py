@@ -1,20 +1,21 @@
-"""The build cycle: where one build stands and whose step is next, read from artifacts alone.
+"""The build cycle: where a build stands, and who does what next.
 
-Everything here is read-only. A stage is `done`, `todo` or `skipped`; the next step is the first
-stage that has one. A satellite build (Core's `satellite_root`) reads its reviews, brief, warnings
-record, gate reports, anchors records and trailers from the satellite, never the framework root.
+Every stage is derived from the artifacts on disk and in git. Nothing here writes or bills.
 """
 
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
+from typing import TextIO
 
-from delta_console.anchors import record_path
-from delta_console.build_records import (  # noqa: F401
+from delta_console import anchors
+from delta_console.build_records import (
     CLOSE_PACKET_TRAILER,
     SUPERSEDED_BY_TRAILER,
     accepted_fail,
@@ -34,30 +35,24 @@ REVIEWER = "Adversarial Reviewer"
 INTEGRATION = "Integration Engineer"
 PROJECT_ARCHITECT = "Project Architect"
 
-_GIT_TIMEOUT_SECONDS = 10
-SCOPE_FILE = ".ai/SCOPE.json"
 HAND_RUN_MARK = "(the Operator, by hand)"
+SCOPE_FILE = ".ai/SCOPE.json"
+_GIT_TIMEOUT_SECONDS = 10
+_CLIPBOARD_TIMEOUT_SECONDS = 5
 
-_RERUN_MARK = " (rerun: §7.2 changed)"
 _MILESTONE_RE = re.compile(r"^MILESTONE_(\d+)\.md$")
-_THREAD_LOG_RE = re.compile(
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$", re.IGNORECASE
-)
-_SD_RE = re.compile(r"^SD_(\d+[a-z]?)_")
-_CELL_SPLIT_RE = re.compile(r"(?<!\\)\|")
-
-_NEXT_TAG = "<tag>"
-
-
-# ---------------------------------------------------------------------------------------------
-# Data structures
-# ---------------------------------------------------------------------------------------------
+_THREAD_LOG_RE = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl$", re.IGNORECASE)
+_SD_STEM_RE = re.compile(r"^SD_(\d+[a-z]?)_")
+_CELL_BREAK_RE = re.compile(r"(?<!\\)\|")
+_PLAN_REVIEW = "AR_MODE1_PREREVIEW"
+_BUILD_REVIEW = "AR_MODE2_BUILDREVIEW"
+_NOT_CODE = (".", ":(exclude).ai")
 
 
 @dataclass(frozen=True)
 class Stage:
     name: str
-    status: str
+    status: str  # "done", "todo", or "skipped"
     evidence: str
 
 
@@ -78,250 +73,249 @@ class Cycle:
     started: bool = False
 
 
-# ---------------------------------------------------------------------------------------------
-# Git inspection (read-only, local, bounded)
-# ---------------------------------------------------------------------------------------------
+# --- Git -----------------------------------------------------------------------------------------
 
 
-def _git_lines(repo: Path, args: list[str], run=subprocess.run) -> list[str]:
-    """The lines `git -C <repo> <args>` prints; none without a repository or on any failure."""
-    repo = Path(repo)
+def _git(repo: Path, args: list[str], run) -> subprocess.CompletedProcess:
+    return run(
+        ["git", "-C", str(repo), *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=_GIT_TIMEOUT_SECONDS,
+    )
+
+
+def _git_lines(repo: Path, args: list[str], run) -> list[str]:
+    """The non-empty lines of one git call; none for no repository or a failed call."""
     if not (repo / ".git").exists():
         return []
-    try:
-        done = run(
-            ["git", "-C", str(repo), *args],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=_GIT_TIMEOUT_SECONDS,
-        )
-    except (OSError, subprocess.SubprocessError):
+    result = _git(repo, args, run)
+    if result.returncode != 0:
         return []
-    if done.returncode != 0:
-        return []
-    return done.stdout.splitlines()
+    return [line for line in result.stdout.split("\n") if line]
 
 
-def _trailer_rows(lines: list[str]) -> list[tuple[str, list[str]]]:
-    """`<sha>\\t<v1>,<v2>` lines as `(sha, [v1, v2])`."""
-    rows = []
-    for line in lines:
-        sha, _, values = line.partition("\t")
-        rows.append((sha.strip(), [v.strip() for v in values.split(",") if v.strip()]))
-    return rows
+def _trailer(key: str) -> str:
+    return f"%(trailers:key={key},valueonly,separator=%x2C)"
 
 
-def promoted_by(repo: Path, build: str, run=subprocess.run) -> str | None:
-    lines = _git_lines(
-        repo,
-        ["log", f"--format=%H%x09%(trailers:key={PROMOTED_BUILD_TRAILER},valueonly,separator=%x2C)"],
-        run,
-    )
-    for sha, values in _trailer_rows(lines):
-        if build in values:
+def _values(cell: str) -> list[str]:
+    return [value.strip() for value in cell.split(",") if value.strip()]
+
+
+def _commit_with_trailer(repo: Path, key: str, value: str, run, *revs: str) -> str | None:
+    """The newest commit of `revs` whose `key` trailer includes `value` exactly."""
+    for line in _git_lines(repo, ["log", *revs, f"--format=%H%x09{_trailer(key)}"], run):
+        sha, _, cell = line.partition("\t")
+        if value in _values(cell):
             return sha
     return None
 
 
+def promoted_by(repo: Path, build: str, run=subprocess.run) -> str | None:
+    return _commit_with_trailer(repo, PROMOTED_BUILD_TRAILER, build, run)
+
+
 def promotes_in_place(framework_root: Path, run=subprocess.run) -> bool:
-    lines = _git_lines(
-        framework_root,
-        [
-            "log",
-            "--first-parent",
-            "main",
-            f"--format=%(trailers:key={PROMOTED_BUILD_TRAILER},valueonly)",
-        ],
-        run,
-    )
+    """Whether a promotion was ever committed on the root's first-parent `main`."""
+    args = [
+        "log",
+        "--first-parent",
+        f"--format=%(trailers:key={PROMOTED_BUILD_TRAILER},valueonly)",
+        "main",
+        "--",
+    ]
+    try:
+        lines = _git_lines(framework_root, args, run)
+    except (OSError, subprocess.SubprocessError):
+        return False
     return any(line.strip() for line in lines)
 
 
 def released_by(repo: Path, promotion: str, run=subprocess.run) -> str | None:
-    lines = _git_lines(
-        repo,
-        [
-            "log",
-            "--all",
-            f"--format=%H%x09%(trailers:key={PROMOTION_COMMIT_TRAILER},valueonly,separator=%x2C)",
-        ],
-        run,
-    )
-    for sha, values in _trailer_rows(lines):
-        if promotion in values:
-            return sha
-    return None
+    return _commit_with_trailer(repo, PROMOTION_COMMIT_TRAILER, promotion, run, "--all")
 
 
 def published_ref(repo: Path, release: str, run=subprocess.run) -> tuple[str, str] | None:
+    """A remote's published branch at `release` or after it, from the local refs alone."""
     try:
-        manifest = load_satellite_manifest(repo)
+        branch = load_satellite_manifest(repo).published_branch
     except (OSError, ValueError):
         return None
-    branch = manifest.published_branch
-    remotes = [line.strip() for line in _git_lines(repo, ["remote"], run) if line.strip()]
-    wanted = {f"refs/remotes/{remote}/{branch}" for remote in remotes}
-    lines = _git_lines(
-        repo,
-        [
-            "for-each-ref",
-            "--contains",
-            release,
-            "--format=%(refname)%09%(objectname)",
-            "refs/remotes",
-        ],
-        run,
-    )
-    for line in lines:
-        refname, _, objectname = line.partition("\t")
-        if refname in wanted:
-            return refname, objectname.strip()
-    return None
-
-
-def close_packet_committed(framework_root: Path, build: str, run=subprocess.run) -> bool:
-    lines = _git_lines(
-        framework_root,
-        ["log", f"--format=%(trailers:key={CLOSE_PACKET_TRAILER},valueonly,separator=%x0A)"],
-        run,
-    )
-    return any(line == build for line in lines)
-
-
-def superseded_by(framework_root: Path, build: str, run=subprocess.run) -> str | None:
-    lines = _git_lines(
-        framework_root,
-        [
-            "log",
-            f"--format=%(trailers:key={CLOSE_PACKET_TRAILER},valueonly,separator=%x2C)"
-            f"%x09%(trailers:key={SUPERSEDED_BY_TRAILER},valueonly,separator=%x2C)",
-        ],
-        run,
-    )
-    for line in lines:
-        closes, _, supersedes = line.partition("\t")
-        if build not in [v.strip() for v in closes.split(",")]:
-            continue
-        values = [v.strip() for v in supersedes.split(",") if v.strip()]
-        if values:
-            return values[0]
+    wanted = {f"refs/remotes/{remote}/{branch}" for remote in _git_lines(repo, ["remote"], run)}
+    listing = [
+        "for-each-ref",
+        "--contains",
+        release,
+        "--format=%(refname)%09%(objectname)",
+        "refs/remotes",
+    ]
+    for line in _git_lines(repo, listing, run):
+        ref, _, sha = line.partition("\t")
+        if ref in wanted:
+            return ref, sha
     return None
 
 
 def plan_edit_times(project_dir: Path, stems: list[str], run=subprocess.run) -> list[int]:
-    """Commit times of the project's hand-edits: `plan: ` commits that are no planned stem's."""
+    """The committer times of the hand-edits: `plan: ` commits the planner did not make."""
     planned = {f"plan: {stem}" for stem in stems}
     times = []
     for line in _git_lines(project_dir, ["log", "--format=%ct%x09%s"], run):
-        stamp, _, subject = line.partition("\t")
-        if not subject.startswith("plan: ") or subject in planned:
-            continue
-        try:
-            times.append(int(stamp))
-        except ValueError:
-            continue
+        when, _, subject = line.partition("\t")
+        if subject.startswith("plan: ") and subject not in planned:
+            times.append(int(when))
     return times
 
 
-# ---------------------------------------------------------------------------------------------
-# Pure helpers
-# ---------------------------------------------------------------------------------------------
+def close_packet_committed(framework_root: Path, build: str, run=subprocess.run) -> bool:
+    # One value a line, compared whole: a comma inside one is part of it.
+    form = f"--format=%(trailers:key={CLOSE_PACKET_TRAILER},valueonly,separator=%x0A)"
+    return build in _git_lines(framework_root, ["log", form], run)
 
 
-def gate_report_id(stem: str) -> str:
-    match = _SD_RE.match(stem)
-    return f"SD{match.group(1)}" if match else stem
-
-
-def _row_cells(line: str) -> list[str] | None:
-    text = line.strip()
-    if not text.startswith("|"):
-        return None
-    cells = _CELL_SPLIT_RE.split(text)
-    # The text opens with a delimiter: the first piece is empty, and a closing one adds another.
-    cells = cells[1:]
-    if text.endswith("|") and not text.endswith("\\|") and cells:
-        cells = cells[:-1]
-    return [cell.strip() for cell in cells]
-
-
-def _hand_command(cells: list[str]) -> str | None:
-    for cell in cells:
-        if HAND_RUN_MARK not in cell:
-            continue
-        segment = next(part for part in cell.split(";") if HAND_RUN_MARK in part)
-        command = segment.replace("`", "").replace(HAND_RUN_MARK, "")
-        return " ".join(command.split())
+def superseded_by(framework_root: Path, build: str, run=subprocess.run) -> str | None:
+    form = f"--format={_trailer(CLOSE_PACKET_TRAILER)}%x09{_trailer(SUPERSEDED_BY_TRAILER)}"
+    for line in _git_lines(framework_root, ["log", form], run):
+        closed, _, successors = line.partition("\t")
+        if build in _values(closed) and _values(successors):
+            return _values(successors)[0]
     return None
 
 
-def _pending_rows(report: str) -> list[tuple[str, str | None]]:
-    """Each pending Operator row as `(first cell, hand-run command or None)`, in document order."""
+def uncommitted_records(repo: Path, paths: list[Path], run=subprocess.run) -> list[Path]:
+    """Those of `paths` that exist and are untracked, ignored, staged or edited."""
+    if not (repo / ".git").exists():
+        return []
+    existing = [path for path in paths if path.exists()]
+    if not existing:
+        return []
+    names = [path.relative_to(repo).as_posix() for path in existing]
+    args = [
+        "--no-optional-locks",  # a plain `status` rewrites the index
+        "--literal-pathspecs",
+        "status",
+        "--porcelain",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--ignored",
+        "--",
+        *names,
+    ]
+    try:
+        result = _git(repo, args, run)
+    except (OSError, subprocess.SubprocessError):
+        return existing
+    if result.returncode != 0:
+        return existing
+    dirty = [entry[3:] for entry in result.stdout.split("\0") if entry]
+    return [
+        path
+        for path, name in zip(existing, names)
+        if any(name == entry or (entry.endswith("/") and name.startswith(entry)) for entry in dirty)
+    ]
+
+
+# --- The records ---------------------------------------------------------------------------------
+
+
+def gate_report_id(stem: str) -> str:
+    match = _SD_STEM_RE.match(stem)
+    return f"SD{match.group(1)}" if match else stem
+
+
+def _table_rows(report: str) -> list[list[str]]:
     rows = []
-    for line in report.splitlines():
-        cells = _row_cells(line)
-        if not cells:
+    for line in report.split("\n"):
+        line = line.strip()
+        if not line.startswith("|"):
             continue
-        result = cells[-1]
-        if result == "OPERATOR":
-            pending = True
-        elif result == "DECLINED":
-            reason = cells[-2] if len(cells) >= 2 else ""
-            pending = reason in ("", "-", "—")
-        else:
-            pending = False
-        if pending:
-            rows.append((cells[0], _hand_command(cells[:-1])))
+        cells = _CELL_BREAK_RE.split(line[1:])
+        if len(cells) > 1 and not cells[-1].strip():
+            cells.pop()
+        rows.append([cell.strip().replace("\\|", "|") for cell in cells])
     return rows
 
 
+def _pending_rows(report: str) -> list[list[str]]:
+    return [
+        cells
+        for cells in _table_rows(report)
+        if cells[-1] == "OPERATOR"
+        or (cells[-1] == "DECLINED" and len(cells) > 1 and cells[-2] in ("", "-", "—"))
+    ]
+
+
+def _by_hand(cells: list[str]) -> bool:
+    return any(HAND_RUN_MARK in cell for cell in cells)
+
+
 def pending_operator_steps(report: str) -> list[str]:
-    return [first for first, _ in _pending_rows(report)]
+    return [cells[0] for cells in _pending_rows(report)]
 
 
 def hand_run_commands(report: str) -> list[str]:
-    return [command for _, command in _pending_rows(report) if command is not None]
+    """The command of each pending row the Operator runs by hand."""
+    commands = []
+    for cells in filter(_by_hand, _pending_rows(report)):
+        cell = next(cell for cell in cells if HAND_RUN_MARK in cell)
+        segment = next(part for part in cell.split(";") if HAND_RUN_MARK in part)
+        commands.append(" ".join(segment.replace("`", "").replace(HAND_RUN_MARK, "").split()))
+    return commands
 
 
 def review_reports(reports_dir: Path, prefix: str, build: str) -> list[Path]:
-    reports_dir = Path(reports_dir)
     if not reports_dir.is_dir():
         return []
-    pattern = re.compile(rf"^{re.escape(prefix)}_{re.escape(build)}(?:_\w+)?\.md$")
-    return sorted(p for p in reports_dir.iterdir() if p.is_file() and pattern.match(p.name))
+    name = re.compile(rf"^{re.escape(prefix)}_{re.escape(build)}(?:_\w+)?\.md$")
+    return sorted(
+        (path for path in reports_dir.iterdir() if name.match(path.name) and path.is_file()),
+        key=lambda path: path.name,
+    )
 
 
 def preconditions_path(framework_root: Path, build: str) -> Path:
-    return Path(framework_root) / ".ai" / "reports" / f"PRECONDITIONS_{build}.md"
+    return framework_root / ".ai" / "reports" / f"PRECONDITIONS_{build}.md"
+
+
+def _golden_stems(framework_root: Path) -> list[str]:
+    directives = framework_root / ".ai" / "_directives"
+    return sorted(path.name.removesuffix(".golden.md") for path in directives.glob("*.golden.md"))
+
+
+def _brief_path(satellite: Path, build: str) -> Path:
+    return satellite / ".ai" / "reports" / f"REVIEW_BRIEF_{build}.md"
+
+
+def _satellite_golden_stems(satellite: Path, stems: list[str]) -> list[str]:
+    directives = satellite / ".ai" / "_directives"
+    return [stem for stem in stems if (directives / f"{stem}.golden.md").is_file()]
 
 
 def missing_review_givens(framework_root: Path, build: str) -> list[str]:
     missing = []
-    precondition = preconditions_path(framework_root, build)
-    if not precondition.exists():
-        missing.append(f"{precondition} (the Framework Architect's precondition record)")
-    directives = Path(framework_root) / ".ai" / "_directives"
-    suffix = ".golden.md"
-    stems = (
-        sorted(p.name[: -len(suffix)] for p in directives.glob(f"*{suffix}") if p.is_file())
-        if directives.is_dir()
-        else []
-    )
-    for stem in stems:
-        if not record_path(framework_root, build, stem).exists():
-            missing.append(f"anchors for {stem} (deltactl eval anchors --directive {stem} --build {build})")
+    preconditions = preconditions_path(framework_root, build)
+    if not preconditions.is_file():
+        missing.append(f"{preconditions} (the Framework Architect's precondition record)")
+    for stem in _golden_stems(framework_root):
+        if not anchors.record_path(framework_root, build, stem).is_file():
+            missing.append(
+                f"anchors for {stem} (deltactl eval anchors --directive {stem} --build {build})"
+            )
     return missing
 
 
 def missing_satellite_givens(build: str, satellite: Path, stems: list[str]) -> list[str]:
     missing = []
-    brief = satellite / ".ai" / "reports" / f"REVIEW_BRIEF_{build}.md"
-    if not brief.exists():
-        missing.append(f"{satellite}/.ai/reports/REVIEW_BRIEF_{build}.md (the Project Architect's review brief)")
-    for stem in stems:
-        golden = satellite / ".ai" / "_directives" / f"{stem}.golden.md"
-        if golden.exists() and not record_path(satellite, build, stem).exists():
+    brief = _brief_path(satellite, build)
+    if not brief.is_file():
+        missing.append(f"{brief} (the Project Architect's review brief)")
+    for stem in _satellite_golden_stems(satellite, stems):
+        if not anchors.record_path(satellite, build, stem).is_file():
             missing.append(
                 f"anchors for {stem} (deltactl eval anchors --directive {stem} --build {build} "
                 f"--directives-dir {satellite}/.ai/_directives)"
@@ -329,590 +323,624 @@ def missing_satellite_givens(build: str, satellite: Path, stems: list[str]) -> l
     return missing
 
 
-def rerun_stems(project_dir: Path) -> list[str]:
-    path = Path(project_dir) / SCOPE_FILE
-    if not path.exists():
-        return []
+def uncommitted_givens(
+    framework_root: Path,
+    build: str,
+    satellite: Path | None,
+    stems: list[str],
+    run=subprocess.run,
+) -> list[Path]:
+    if satellite is None:
+        repo, first = framework_root, preconditions_path(framework_root, build)
+        golden = _golden_stems(framework_root)
+    else:
+        repo, first = satellite, _brief_path(satellite, build)
+        golden = _satellite_golden_stems(satellite, stems)
+    records = [anchors.record_path(repo, build, stem) for stem in golden]
+    return uncommitted_records(repo, [first, *records], run)
 
-    def ill(why: str) -> ValueError:
+
+def rerun_stems(project_dir: Path) -> list[str]:
+    """The gates a scoped build runs again; `ValueError` for an ill-formed `.ai/SCOPE.json`."""
+
+    def ill_formed(why: str) -> ValueError:
         return ValueError(f"{SCOPE_FILE} ill-formed: {why}")
 
     try:
-        text = path.read_text(encoding="utf-8")
+        text = (project_dir / SCOPE_FILE).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
     except (OSError, UnicodeDecodeError):
-        raise ill("unreadable") from None
+        raise ill_formed("unreadable") from None
     try:
-        data = json.loads(text)
+        record = json.loads(text)
     except ValueError:
-        raise ill("not JSON") from None
-    if not isinstance(data, dict):
-        raise ill("not an object")
-    entries = data.get("gates_rerun")
-    if not isinstance(entries, list):
-        raise ill("no gates_rerun list")
-    if not all(isinstance(e, str) and e for e in entries):
-        raise ill("a gates_rerun entry is not a stem")
-    return list(entries)
+        raise ill_formed("not JSON") from None
+    if not isinstance(record, dict):
+        raise ill_formed("not an object")
+    stems = record.get("gates_rerun")
+    if not isinstance(stems, list):
+        raise ill_formed("no gates_rerun list")
+    if not all(isinstance(stem, str) and stem for stem in stems):
+        raise ill_formed("a gates_rerun entry is not a stem")
+    return stems
 
 
 def build_names(framework_root: Path) -> list[str]:
-    data = Path(framework_root) / "data"
+    data = framework_root / "data"
     if not data.is_dir():
         return []
-    return sorted(p.name for p in data.iterdir() if p.is_dir() and (p / ".git").exists())
+    return sorted(path.name for path in data.iterdir() if (path / ".git").is_dir())
 
 
-# ---------------------------------------------------------------------------------------------
-# Stage evaluation
-# ---------------------------------------------------------------------------------------------
+# --- The stages ----------------------------------------------------------------------------------
 
 
-@dataclass
-class _Ctx:
-    framework_root: Path
-    build: str
+@dataclass(frozen=True)
+class _Build:
+    """What every stage reads about one build."""
+
+    root: Path
+    name: str
+    satellite: Path | None
     run: object
-    project: Path
-    sat: Path | None
-    milestones: Path
-    effective_root: Path
-    effective_reports: Path
+
+    @property
+    def project(self) -> Path:
+        return self.root / "data" / self.name
+
+    @property
+    def records(self) -> Path:
+        """The repository of the build's reviews, records and trailers."""
+        return self.root if self.satellite is None else self.satellite
+
+    @property
+    def reports(self) -> Path:
+        return self.records / ".ai" / "reports"
 
     @property
     def architect(self) -> str:
-        return PROJECT_ARCHITECT if self.sat is not None else ARCHITECT
+        return ARCHITECT if self.satellite is None else PROJECT_ARCHITECT
 
-    @property
-    def architect_command(self) -> str:
-        return f"deltactl session architect --build {self.build}"
+    def architect_step(self, stage: str, action: str) -> NextStep:
+        return NextStep(
+            self.architect, action, f"deltactl session architect --build {self.name}", stage
+        )
 
-    def reports_label(self, path: Path) -> str:
-        """A report's file name (factory) or its path (satellite)."""
-        return str(path) if self.sat is not None else path.name
+    def reviewer_step(self, stage: str, what: str, flag: str, report: str) -> NextStep:
+        action = what
+        if self.satellite is not None:
+            action += (
+                f", with the brief {_brief_path(self.satellite, self.name)}, "
+                f"writing {self.reports / f'{report}_{self.name}.md'}"
+            )
+        return NextStep(REVIEWER, action, f"deltactl session reviewer {flag} {self.name}", stage)
+
+    def gate_span_step(self, action: str | None = None) -> NextStep:
+        if self.satellite is None:
+            return NextStep(
+                INTEGRATION,
+                action or "the §7.2 gate span (preflight, every directive's gate, cleanup)",
+                f"deltactl session integration --build {self.name}",
+                "gates",
+            )
+        return self.architect_step(
+            "gates",
+            action
+            or "the §7.2 gate span on the host (preflight, each directive's gate scripts through "
+            "`deltactl gate run`, cleanup), one report per directive at "
+            f"{self.satellite}/.ai/reports/GATE_<directive>_{self.name}.md",
+        )
 
 
-_Result = tuple[Stage, NextStep | None]
+_Evaluated = tuple[Stage, NextStep | None]
 
 
-def _milestone_numbers(milestones: Path) -> list[int]:
+def _stage(name: str, done: bool, evidence: str, step: NextStep | None) -> _Evaluated:
+    return Stage(name, "done" if done else "todo", evidence), None if done else step
+
+
+def _milestone_numbers(project: Path) -> list[int]:
+    milestones = project / ".ai" / "milestones"
     if not milestones.is_dir():
         return []
-    numbers = []
-    for path in milestones.iterdir():
-        match = _MILESTONE_RE.match(path.name)
-        if match and path.is_file():
-            numbers.append(int(match.group(1)))
-    return sorted(numbers)
+    matches = (_MILESTONE_RE.match(path.name) for path in milestones.iterdir())
+    return sorted(int(match.group(1)) for match in matches if match)
 
 
-def _scaffold(ctx: _Ctx) -> _Result:
-    if (ctx.project / ".git").exists():
-        return Stage("scaffold", "done", ".git present"), None
+def _started(project: Path) -> bool:
+    if (project / ".ai" / "foreman_state.json").exists():
+        return True
+    logs = project / ".claude"
+    return logs.is_dir() and any(_THREAD_LOG_RE.match(path.name) for path in logs.iterdir())
+
+
+def _scaffold(build: _Build) -> _Evaluated:
+    done = (build.project / ".git").exists()
+    step = NextStep(OPERATOR, "scaffold the build", f"deltactl init {build.name}", "scaffold")
+    evidence = f"data/{build.name}/.git" if done else f"no data/{build.name}/.git"
+    return _stage("scaffold", done, evidence, step)
+
+
+def _plan(build: _Build, numbers: list[int]) -> _Evaluated:
     step = NextStep(
         OPERATOR,
-        "create the build",
-        f"deltactl init {ctx.build}",
-        stage="scaffold",
+        "plan the build",
+        f"deltactl plan --directive <directive> ... --build {build.name}",
+        "plan",
     )
-    return Stage("scaffold", "todo", "no .git"), step
+    evidence = f"{len(numbers)} milestone(s)" if numbers else "no milestones"
+    return _stage("plan", bool(numbers), evidence, step)
 
 
-def _plan(ctx: _Ctx) -> _Result:
-    numbers = _milestone_numbers(ctx.milestones)
-    if numbers:
-        stems = planned_stems(ctx.project)
-        return Stage("plan", "done", f"{len(numbers)} milestone(s), {len(stems)} directive(s)"), None
-    step = NextStep(
-        OPERATOR,
-        "plan the directives into milestones",
-        f"deltactl plan --directive <directive> ... --build {ctx.build}",
-        stage="plan",
-    )
-    return Stage("plan", "todo", f"no MILESTONE_<n>.md under {ctx.milestones}"), step
-
-
-def _thread_logs(project: Path) -> bool:
-    claude = project / ".claude"
-    if not claude.is_dir():
-        return False
-    return any(p.is_file() and _THREAD_LOG_RE.match(p.name) for p in claude.iterdir())
-
-
-def _read_state(project: Path) -> dict | None:
-    path = project / ".ai" / "foreman_state.json"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def _build_started(project: Path) -> bool:
-    return (project / ".ai" / "foreman_state.json").exists() or _thread_logs(project)
-
-
-def _plan_review(ctx: _Ctx, started: bool) -> _Result:
-    reports = review_reports(ctx.effective_reports, "AR_MODE1_PREREVIEW", ctx.build)
-    stems = planned_stems(ctx.project)
-    sat = ctx.sat
-    if reports:
-        names = ", ".join(p.name for p in reports)
-        stage = Stage("plan review", "done", names)
+def _plan_review(build: _Build, stems: list[str], started: bool) -> _Evaluated:
+    name = "plan review"
+    reviews = review_reports(build.reports, _PLAN_REVIEW, build.name)
+    if reviews:
+        stage = Stage(name, "done", ", ".join(path.name for path in reviews))
         if started:
             return stage, None
-        edits = plan_edit_times(ctx.project, stems, ctx.run)
-        newest = max(p.stat().st_mtime for p in reports)
-        if edits and max(edits) > newest:
+        newest = max(path.stat().st_mtime for path in reviews)
+        if any(when > newest for when in plan_edit_times(build.project, stems, build.run)):
             return stage, None
-        listed = ", ".join(ctx.reports_label(p) for p in reports)
-        step = NextStep(
-            ctx.architect,
-            f"disposition the Mode-1 review's findings ({listed}); the run is then the "
-            f"Operator's (`deltactl run --build {ctx.build}`)",
-            ctx.architect_command,
-            stage="plan review",
+        listed = ", ".join(str(p) if build.satellite else p.name for p in reviews)
+        return stage, build.architect_step(
+            name,
+            f"disposition the Mode-1 review's findings ({listed}); the run is then the Operator's "
+            f"(`deltactl run --build {build.name}`)",
         )
-        return stage, step
     if started:
-        return Stage("plan review", "skipped", "not run before the build started"), None
+        return Stage(name, "skipped", "not run before the build started"), None
 
-    edited = bool(plan_edit_times(ctx.project, stems, ctx.run))
-    record = ctx.effective_reports / f"PLAN_WARNINGS_{ctx.build}.md"
-    brief = ctx.effective_reports / f"REVIEW_BRIEF_{ctx.build}.md"
-    dispositioned = (edited or record.exists()) and (sat is None or brief.exists())
-    parts = ["no Mode-1 review report"]
-    if edited:
-        parts.append("plan hand-edited")
-    if record.exists():
-        parts.append(f"warnings record {record.name}")
-    evidence = "; ".join(parts)
-    if dispositioned:
-        what = "the edited plan" if edited else "the plan"
-        if sat is not None:
-            action = (
-                f"the Mode-1 review of {what}, from the brief {brief}: write the report "
-                f"{ctx.effective_reports / f'AR_MODE1_PREREVIEW_{ctx.build}.md'}"
+    record = build.reports / f"PLAN_WARNINGS_{build.name}.md"
+    brief = None if build.satellite is None else _brief_path(build.satellite, build.name)
+    edited = bool(plan_edit_times(build.project, stems, build.run))
+    evidence = f"no {_PLAN_REVIEW} report"
+    if record.is_file():
+        evidence += f"; warnings record {record.name}"
+
+    if (edited or record.is_file()) and (brief is None or brief.is_file()):
+        wanted = [path for path in (brief, record) if path is not None]
+        pending = uncommitted_records(build.records, wanted, build.run)
+        if pending:
+            evidence += f"; not committed: {', '.join(path.name for path in pending)}"
+            step = build.architect_step(
+                name, f"commit {', '.join(map(str, pending))}, then the plan review"
             )
         else:
-            action = (
-                f"the Mode-1 review of {what}: write the report "
-                f"AR_MODE1_PREREVIEW_{ctx.build}.md"
-            )
-        step = NextStep(
-            REVIEWER,
-            action,
-            f"deltactl session reviewer --plan {ctx.build}",
-            stage="plan review",
-        )
-        return Stage("plan review", "todo", evidence), step
-    if sat is not None:
-        action = (
-            f"disposition the plan's warnings: write the review brief {brief} and the "
-            f"warnings record {record}, then the plan review"
-        )
+            what = "the Mode-1 plan review" + (" of the edited plan" if edited else "")
+            step = build.reviewer_step(name, what, "--plan", _PLAN_REVIEW)
     else:
-        action = (
-            f"disposition the plan's warnings: write the warnings record {record.name} "
-            f"(or hand-edit the plan), then the plan review"
+        also = "" if brief is None else f", with the review brief {brief} written"
+        step = build.architect_step(
+            name,
+            "disposition the plan's detector warnings (a hand-edit commit, or each false positive "
+            f"recorded in {record}){also}, then the plan review",
         )
-    step = NextStep(ctx.architect, action, ctx.architect_command, stage="plan review")
-    return Stage("plan review", "todo", evidence), step
+    return Stage(name, "todo", evidence), step
 
 
-def _build_stage(ctx: _Ctx) -> tuple[Stage, NextStep | None, bool]:
-    started = _build_started(ctx.project)
-    numbers = _milestone_numbers(ctx.milestones)
-    last = max(numbers) if numbers else 0
-    state = _read_state(ctx.project) if started else None
-    review = state.get("operator_review") if state is not None else None
-    if state is not None and review is not None:
-        if isinstance(review, dict):
-            milestone, summary = review.get("milestone"), review.get("summary")
-        else:
-            milestone, summary = "?", review
-        step = NextStep(
-            ctx.architect,
-            f"disposition the operator-review pause at milestone {milestone}: {summary} — "
-            f"resuming is then the Operator's (`deltactl run --build {ctx.build}`)",
-            ctx.architect_command,
-            stage="build",
+def _foreman_state(project: Path) -> dict:
+    try:
+        state = json.loads((project / ".ai" / "foreman_state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _build_run(build: _Build, numbers: list[int], started: bool) -> _Evaluated:
+    state = _foreman_state(build.project)
+    last = state.get("last_processed_milestone")
+    last = last if isinstance(last, int) else 0
+    pause = state.get("operator_review")
+    paused = isinstance(pause, dict) and {"milestone", "summary"} <= pause.keys()
+    done = bool(numbers) and last >= numbers[-1] and not paused
+
+    run_command = f"deltactl run --build {build.name}"
+    if paused:
+        evidence = f"paused for operator review at milestone {pause['milestone']}"
+        step = build.architect_step(
+            "build",
+            f"disposition the operator-review pause at milestone {pause['milestone']}: "
+            f"{pause['summary']} — resuming is then the Operator's (`{run_command}`)",
         )
-        return Stage("build", "todo", f"operator-review pause at milestone {milestone}"), step, started
-    processed = 0
-    if state is not None:
-        value = state.get("last_processed_milestone")
-        processed = value if isinstance(value, int) and not isinstance(value, bool) else 0
-    if numbers and state is not None and processed >= last:
-        return Stage("build", "done", f"milestone {processed} of {last}"), None, started
-    evidence = f"milestone {processed} of {last}" if started else "not started"
-    action = "continue the build (the Foreman)" if started else "run the build (the Foreman)"
-    step = NextStep(OPERATOR, action, f"deltactl run --build {ctx.build}", stage="build")
-    return Stage("build", "todo", evidence), step, started
+    elif started:
+        evidence = f"milestone {last} of {numbers[-1] if numbers else 0}"
+        step = NextStep(OPERATOR, "resume the run", run_command, "build")
+    else:
+        evidence = "not started"
+        step = NextStep(OPERATOR, "run the build", run_command, "build")
+    return _stage("build", done, evidence, step)
 
 
-@dataclass
-class _Entry:
+@dataclass(frozen=True)
+class _GateReport:
     stem: str
-    label: str
-    rerun: bool
-    result: str  # PASS, FAIL, UNREADABLE or missing
+    path: Path
+    result: str  # the report's word, "missing" or "UNREADABLE"
     accepted: bool
-    report: Path
     text: str
 
-
-def _read_report(path: Path) -> str | None:
-    try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
+    @property
+    def passed(self) -> bool:
+        return self.result == "PASS" or self.accepted
 
 
-def _gate_entries(ctx: _Ctx, stems: list[str], reruns: list[str]) -> list[_Entry]:
-    entries = []
-    seen = set()
-    for stem, rerun in [(s, False) for s in stems] + [(s, True) for s in reruns]:
-        if stem in seen:
-            continue
-        seen.add(stem)
-        if ctx.sat is not None:
-            report = satellite_gate_report(ctx.sat, stem, ctx.build)
-        else:
-            report = ctx.project / ".ai" / "reports" / f"GATE_{gate_report_id(stem)}_OPERATOR_PASS.md"
-        text = _read_report(report) if report.is_file() else None
-        if text is None:
-            result, accepted = "missing", False
-            text = ""
-        else:
-            result = gate_result(text)
-            accepted = result == "FAIL" and accepted_fail(text) is not None
-        entries.append(_Entry(stem, gate_report_id(stem), rerun, result, accepted, report, text))
-    return entries
-
-
-def _entry_ok(entry: _Entry) -> bool:
-    return entry.result == "PASS" or entry.accepted
-
-
-def _entry_text(entry: _Entry, pending: int = 0) -> str:
-    if entry.result == "FAIL" and entry.accepted:
-        text = f"{entry.label} FAIL (accepted)"
+def _read_gate_report(build: _Build, stem: str) -> _GateReport:
+    if build.satellite is None:
+        name = f"GATE_{gate_report_id(stem)}_OPERATOR_PASS.md"
+        path = build.project / ".ai" / "reports" / name
     else:
-        text = f"{entry.label} {entry.result}"
-    if pending:
-        text += f" ({pending} Operator step(s) pending)"
-    if entry.rerun:
-        text += _RERUN_MARK
-    return text
+        path = satellite_gate_report(build.satellite, stem, build.name)
+    if not path.exists():
+        return _GateReport(stem, path, "missing", False, "")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return _GateReport(stem, path, "UNREADABLE", False, "")
+    result = gate_result(text)
+    accepted = result == "FAIL" and accepted_fail(text) is not None
+    return _GateReport(stem, path, result, accepted, text)
 
 
-def _gate_span_step(ctx: _Ctx) -> NextStep:
-    if ctx.sat is not None:
-        action = (
-            "the §7.2 gate span on the host (preflight, each directive's gate scripts through "
-            "`deltactl gate run`, cleanup), one report per directive at "
-            f"{ctx.sat}/.ai/reports/GATE_<directive>_{ctx.build}.md"
+def _fixed_since(build: _Build, report: Path) -> bool:
+    """Whether a commit changing the build's code came after this report."""
+    repo = build.project if build.satellite is None else build.satellite
+    last: list[str] = []
+    if not uncommitted_records(repo, [report], build.run):
+        name = report.relative_to(repo).as_posix()
+        last = _git_lines(repo, ["log", "-1", "--format=%H %ct", "--", name], build.run)
+
+    if last and build.satellite is None:
+        # By ancestry: a fix committed in the report's own second still follows it.
+        sha = last[0].split()[0]
+        args = ["log", "-1", "--format=%H", f"{sha}..HEAD", "--", *_NOT_CODE]
+        return bool(_git_lines(build.project, args, build.run))
+
+    reported = int(last[0].split()[1]) if last else report.stat().st_mtime
+    code = _git_lines(
+        build.project, ["log", "-1", "--format=%ct", "--", *_NOT_CODE], build.run
+    )
+    return bool(code) and int(code[0]) > reported
+
+
+def _stopped_span(build: _Build, failing: list[_GateReport]) -> NextStep:
+    unfixed = [report for report in failing if not _fixed_since(build, report.path)]
+    if unfixed:
+        return build.architect_step(
+            "gates",
+            f"fix the defect recorded in {', '.join(str(r.path) for r in unfixed)}, or accept the "
+            "FAIL (the line `**Accepted by the Operator:** <reason>` in its report); a commit that "
+            "changes the build's code then resumes the gate span",
         )
-        return NextStep(PROJECT_ARCHITECT, action, ctx.architect_command, stage="gates")
-    return NextStep(
-        INTEGRATION,
-        "the §7.2 gate span (preflight, every directive's gate, cleanup)",
-        f"deltactl session integration --build {ctx.build}",
-        stage="gates",
+    # A factory build runs in a container; a satellite's build only if it has a compose file.
+    container = build.satellite is None or (build.project / "docker-compose.yml").exists()
+    rebuild = "rebuild the build's container, " if container else ""
+    return build.gate_span_step(
+        f"resume the §7.2 gate span after the fix: {rebuild}re-run the gate of "
+        f"{', '.join(r.stem for r in failing)} as its next attempt, then the gates not yet run, "
+        "then cleanup"
     )
 
 
-def _ran_after_report(ctx: _Ctx, entry: _Entry) -> bool:
-    ended = operator_run_ended(ctx.project, entry.stem)
-    if ended is None:
-        return False
-    try:
-        modified = datetime.fromtimestamp(entry.report.stat().st_mtime, tz=timezone.utc)
-    except OSError:
-        return False
-    return ended > modified
-
-
-def _counts(pairs: list[tuple[str, int]]) -> str:
-    return ", ".join(f"{stem} {n}" for stem, n in pairs)
-
-
-def _recording_text(groups: list[tuple[Path, list[str]]]) -> str:
-    named = "; ".join(f"{report} (step(s) {', '.join(rows)})" for report, rows in groups)
+def _recording(rows: list[tuple[_GateReport, list[list[str]]]]) -> str:
+    listed = "; ".join(
+        f"{report.path} (step(s) {', '.join(cells[0] for cells in found)})"
+        for report, found in rows
+    )
     return (
-        f"record the Operator's results in {named}: ask the Operator for each, and keep the row "
+        f"record the Operator's results in {listed}: ask the Operator for each, and keep the row "
         "of one not done OPERATOR, with why in its evidence"
     )
 
 
-def _pending_step(ctx: _Ctx, entries: list[_Entry]) -> tuple[list[str], NextStep | None]:
-    """Each entry's evidence text, and the Operator-step state's step when rows are pending."""
-    scripted: list[tuple[_Entry, list[str]]] = []
-    hand: list[tuple[_Entry, list[tuple[str, str]]]] = []
-    texts = []
-    for entry in entries:
-        rows = _pending_rows(entry.text)
-        texts.append(_entry_text(entry, len(rows)))
-        mine = [first for first, command in rows if command is None]
-        theirs = [(first, command) for first, command in rows if command is not None]
-        if mine:
-            scripted.append((entry, mine))
-        if theirs:
-            hand.append((entry, theirs))
-    if not scripted and not hand:
-        return texts, None
+def _pending_step(build: _Build, reports: list[_GateReport]) -> NextStep:
+    """Whose move the pending Operator rows of a satellite build's gate reports are."""
+    scripted, by_hand = [], []
+    for report in reports:
+        rows = _pending_rows(report.text)
+        if found := [cells for cells in rows if not _by_hand(cells)]:
+            scripted.append((report, found))
+        if found := [cells for cells in rows if _by_hand(cells)]:
+            by_hand.append((report, found))
 
-    unrun = [(e, rows) for e, rows in scripted if not _ran_after_report(ctx, e)]
+    def has_run(report: _GateReport) -> bool:
+        ended: datetime | None = operator_run_ended(build.project, report.stem)
+        return ended is not None and ended.timestamp() > report.path.stat().st_mtime
+
+    unrun = [(report, found) for report, found in scripted if not has_run(report)]
+    if scripted and not unrun:
+        return build.architect_step("gates", _recording(scripted))
+
+    rows = unrun or by_hand
+    total = sum(len(found) for _, found in rows)
+    counts = ", ".join(f"{report.stem} {len(found)}" for report, found in rows)
+    head = f"the gate span's {total} pending Operator step(s)"
     if unrun:
-        pairs = [(e.stem, len(rows)) for e, rows in unrun]
-        total = sum(n for _, n in pairs)
-        stems = " ".join(e.stem for e, _ in unrun)
-        action = (
-            f"the gate span's {total} pending Operator step(s) ({_counts(pairs)}): approve them "
-            "as one block and run them, then the Project Architect records each in its report; "
-            "or decline each with a reason in its report"
-        )
-        command = f"DELTA_GATE_OPERATOR=1 deltactl gate run --build {ctx.build} --directive {stems}"
-        return texts, NextStep(OPERATOR, action, command, stage="gates")
-    if scripted:
-        groups = [(e.report, rows) for e, rows in scripted]
-        return texts, NextStep(
-            PROJECT_ARCHITECT, _recording_text(groups), ctx.architect_command, stage="gates"
-        )
-    pairs = [(e.stem, len(rows)) for e, rows in hand]
-    total = sum(n for _, n in pairs)
-    action = (
-        f"the gate span's {total} pending Operator step(s) run by hand ({_counts(pairs)}): run "
-        f"each, then the Project Architect (`deltactl session architect --build {ctx.build}`) "
-        "records each in its report; or decline each with a reason in its report"
-    )
-    command = "; ".join(command for _, rows in hand for _, command in rows)
-    handback = _recording_text([(e.report, [first for first, _ in rows]) for e, rows in hand])
-    return texts, NextStep(OPERATOR, action, command, stage="gates", handback=handback)
-
-
-def _gates(ctx: _Ctx) -> _Result:
-    stems = planned_stems(ctx.project)
-    if not stems:
-        return Stage("gates", "todo", "no directives"), _gate_span_step(ctx)
-    try:
-        reruns = rerun_stems(ctx.project)
-    except ValueError as exc:
-        return Stage("gates", "todo", str(exc)), _gate_span_step(ctx)
-    entries = _gate_entries(ctx, stems, reruns)
-    if not all(_entry_ok(e) for e in entries):
-        evidence = " · ".join(_entry_text(e) for e in entries)
-        return Stage("gates", "todo", evidence), _gate_span_step(ctx)
-    if ctx.sat is None:
-        return Stage("gates", "done", " · ".join(_entry_text(e) for e in entries)), None
-    texts, step = _pending_step(ctx, entries)
-    evidence = " · ".join(texts)
-    if step is None:
-        return Stage("gates", "done", evidence), None
-    return Stage("gates", "todo", evidence), step
-
-
-def _givens(ctx: _Ctx) -> _Result:
-    if ctx.sat is not None:
-        missing = missing_satellite_givens(ctx.build, ctx.sat, planned_stems(ctx.project))
-    else:
-        missing = missing_review_givens(ctx.framework_root, ctx.build)
-    if not missing:
-        return Stage("givens", "done", "0 missing"), None
-    step = NextStep(
-        ctx.architect,
-        "write the givens the build review needs: " + "; ".join(missing),
-        ctx.architect_command,
-        stage="givens",
-    )
-    return Stage("givens", "todo", f"{len(missing)} missing"), step
-
-
-def _build_review(ctx: _Ctx) -> _Result:
-    reports = review_reports(ctx.effective_reports, "AR_MODE2_BUILDREVIEW", ctx.build)
-    if reports:
-        return Stage("build review", "done", ", ".join(p.name for p in reports)), None
-    report = f"AR_MODE2_BUILDREVIEW_{ctx.build}.md"
-    if ctx.sat is not None:
-        brief = ctx.effective_reports / f"REVIEW_BRIEF_{ctx.build}.md"
-        action = (
-            f"the Mode-2 review of the build, from the brief {brief}: write the report "
-            f"{ctx.effective_reports / report}"
-        )
-    else:
-        action = f"the Mode-2 review of the build: write the report {report}"
-    step = NextStep(
-        REVIEWER, action, f"deltactl session reviewer --build {ctx.build}", stage="build review"
-    )
-    return Stage("build review", "todo", "no Mode-2 review report"), step
-
-
-def _close_packet(ctx: _Ctx) -> _Result:
-    trailer = f"{CLOSE_PACKET_TRAILER}: {ctx.build}"
-    if close_packet_committed(ctx.effective_root, ctx.build, ctx.run):
-        return Stage("close packet", "done", f"commit carrying {trailer}"), None
-    where = f" in the satellite {ctx.sat}" if ctx.sat is not None else ""
-    step = NextStep(
-        ctx.architect,
-        f"write the close packet and commit it{where} with the trailer {trailer}",
-        ctx.architect_command,
-        stage="close packet",
-    )
-    return Stage("close packet", "todo", f"no commit carrying {trailer}"), step
-
-
-# ---------------------------------------------------------------------------------------------
-# The cycle
-# ---------------------------------------------------------------------------------------------
-
-
-def _closed_step(ctx: _Ctx) -> NextStep:
-    if ctx.sat is not None:
-        return NextStep(
-            PROJECT_ARCHITECT,
-            f"the cycle is closed: promote the build into the satellite {ctx.sat} (its dry run, "
-            "then without --dry-run), or plan the next build",
-            f"deltactl promote satellite --build {ctx.build} --repo {ctx.sat} --dry-run",
-            stage="closed",
-        )
-    if promotes_in_place(ctx.framework_root, ctx.run):
+        stems = " ".join(report.stem for report, _ in unrun)
         return NextStep(
             OPERATOR,
-            f"the cycle is closed: promote the build into the framework repository "
-            f"{ctx.framework_root} (its dry run, then without --dry-run), or plan the next build",
-            f"deltactl promote framework --build {ctx.build} --dry-run",
-            stage="closed",
+            f"{head} ({counts}): approve them as one block and run them, then the Project "
+            "Architect records each in its report; or decline each with a reason in its report",
+            f"DELTA_GATE_OPERATOR=1 deltactl gate run --build {build.name} --directive {stems}",
+            "gates",
+        )
+    return NextStep(
+        OPERATOR,
+        f"{head} run by hand ({counts}): run each, then the Project Architect "
+        f"(`deltactl session architect --build {build.name}`) records each in its report; or "
+        "decline each with a reason in its report",
+        "; ".join(cmd for report, _ in by_hand for cmd in hand_run_commands(report.text)),
+        "gates",
+        _recording(by_hand),
+    )
+
+
+def _gates(build: _Build, stems: list[str]) -> _Evaluated:
+    if not stems:
+        return _stage("gates", False, "no directives", build.gate_span_step())
+    try:
+        rerun = rerun_stems(build.project)
+    except ValueError as exc:
+        return _stage("gates", False, str(exc), build.gate_span_step())
+
+    added = [stem for stem in dict.fromkeys(rerun) if stem not in stems]
+    reports = [_read_gate_report(build, stem) for stem in [*stems, *added]]
+    passed = all(report.passed for report in reports)
+    entries, pending = [], False
+    for report in reports:
+        result = "FAIL (accepted)" if report.accepted else report.result
+        entry = f"{gate_report_id(report.stem)} {result}"
+        # A factory report's rows are never read.
+        if passed and build.satellite is not None:
+            if count := len(_pending_rows(report.text)):
+                entry += f" ({count} Operator step(s) pending)"
+                pending = True
+        if report.stem in added:
+            entry += " (rerun: §7.2 changed)"
+        entries.append(entry)
+
+    failing = [r for r in reports if r.result == "FAIL" and not r.accepted]
+    if failing:
+        step = _stopped_span(build, failing)
+    elif not passed:
+        step = build.gate_span_step()
+    else:
+        step = _pending_step(build, reports) if pending else None
+    return _stage("gates", step is None, " · ".join(entries), step)
+
+
+def _givens(build: _Build, stems: list[str]) -> _Evaluated:
+    if build.satellite is None:
+        missing = missing_review_givens(build.root, build.name)
+    else:
+        missing = missing_satellite_givens(build.name, build.satellite, stems)
+    uncommitted = uncommitted_givens(build.root, build.name, build.satellite, stems, build.run)
+    evidence = f"{len(missing)} missing"
+    if uncommitted:
+        evidence += f", {len(uncommitted)} not committed"
+
+    paths = ", ".join(map(str, uncommitted))
+    if missing:
+        action = f"write the givens the build review needs: {'; '.join(missing)}"
+        if uncommitted:
+            action += f"; and commit {paths}"
+    else:
+        action = f"commit {paths}, then the build review"
+    done = not missing and not uncommitted
+    return _stage("givens", done, evidence, build.architect_step("givens", action))
+
+
+def _build_review(build: _Build) -> _Evaluated:
+    reviews = review_reports(build.reports, _BUILD_REVIEW, build.name)
+    evidence = ", ".join(path.name for path in reviews) or f"no {_BUILD_REVIEW} report"
+    step = build.reviewer_step("build review", "the Mode-2 build review", "--build", _BUILD_REVIEW)
+    return _stage("build review", bool(reviews), evidence, step)
+
+
+def _close_packet(build: _Build) -> _Evaluated:
+    done = close_packet_committed(build.records, build.name, build.run)
+    trailer = f"{CLOSE_PACKET_TRAILER}: {build.name}"
+    evidence = trailer if done else f"no commit with {trailer}"
+    step = build.architect_step(
+        "close packet", f"write the close packet and commit it in {build.records} with `{trailer}`"
+    )
+    return _stage("close packet", done, evidence, step)
+
+
+def _closed_step(build: _Build) -> NextStep:
+    name = build.name
+    if build.satellite is not None:
+        return NextStep(
+            PROJECT_ARCHITECT,
+            f"the cycle is closed: promote the build into the satellite {build.satellite} "
+            "(its dry run, then without --dry-run), or plan the next build",
+            f"deltactl promote satellite --build {name} --repo {build.satellite} --dry-run",
+            "closed",
+        )
+    if promotes_in_place(build.root, build.run):
+        return NextStep(
+            OPERATOR,
+            f"the cycle is closed: promote the build into the framework repository {build.root} "
+            "(its dry run, then without --dry-run), or plan the next build",
+            f"deltactl promote framework --build {name} --dry-run",
+            "closed",
         )
     return NextStep(
         OPERATOR,
         "the cycle is closed: promote the build into a new framework root, or plan the next build",
-        f"deltactl promote build --from data/{ctx.build} --to <new framework root>",
-        stage="closed",
+        f"deltactl promote build --from data/{name} --to <new framework root>",
+        "closed",
     )
 
 
-def _release_tags(repo: Path, release: str, run) -> list[str]:
-    lines = _git_lines(repo, ["tag", "--points-at", release], run)
-    return sorted(line.strip() for line in lines if line.strip())
-
-
-def _post_cycle(ctx: _Ctx, stages: list[Stage]) -> NextStep:
-    repo = ctx.effective_root
-    build = ctx.build
-    step = _closed_step(ctx)
-    promotion = promoted_by(repo, build, ctx.run)
+def _after_close(build: _Build) -> tuple[list[Stage], NextStep]:
+    """The stages a closed build has gone on through, and the step that follows the last."""
+    repo, name = build.records, build.name
+    promotion = promoted_by(repo, name, build.run)
     if promotion is None:
-        return step
-    stages.append(Stage("promoted", "done", f"Promoted-Build: {build} ({promotion[:12]})"))
-    step = NextStep(
-        ctx.architect,
-        f"{build} is promoted ({promotion[:12]}): the repository's own check on the promoted tree, "
-        "then release it (its dry run first), or plan the next build",
-        f"deltactl promote release --tag <tag> --repo {repo} --dry-run",
-        stage="promoted",
-    )
-    release = released_by(repo, promotion, ctx.run)
+        return [], _closed_step(build)
+    stages = [Stage("promoted", "done", f"{PROMOTED_BUILD_TRAILER}: {name} ({promotion[:12]})")]
+
+    release = released_by(repo, promotion, build.run)
     if release is None:
-        return step
-    tags = _release_tags(repo, release, ctx.run)
-    stages.append(Stage("released", "done", f"{release[:12]} {', '.join(tags) if tags else 'untagged'}"))
-    tag = tags[0] if len(tags) == 1 else _NEXT_TAG
-    publish_note = " (a publish made from another clone shows here after `git fetch`)"
-    step = NextStep(
-        OPERATOR,
-        f"{build} is released ({release[:12]}): publish it to the release remote (its dry run "
-        f"first), or plan the next build{publish_note}",
-        f"deltactl promote publish --tag {tag} --remote <release remote> --repo {repo} --dry-run",
-        stage="released",
-    )
-    published = published_ref(repo, release, ctx.run)
+        return stages, NextStep(
+            build.architect,
+            f"{name} is promoted ({promotion[:12]}): the repository's own check on the promoted "
+            "tree, then release it (its dry run first), or plan the next build",
+            f"deltactl promote release --tag <tag> --repo {repo} --dry-run",
+            "promoted",
+        )
+    tags = _git_lines(repo, ["tag", "--points-at", release], build.run)
+    stages.append(Stage("released", "done", f"{release[:12]} {', '.join(tags) or 'untagged'}"))
+
+    published = published_ref(repo, release, build.run)
     if published is None:
-        return step
-    ref, ref_sha = published
-    stages.append(Stage("published", "done", f"{ref} ({ref_sha[:12]})"))
-    return NextStep(
+        tag = tags[0] if len(tags) == 1 else "<tag>"
+        # `<release remote>` is printed as it stands: the Operator names the remote.
+        return stages, NextStep(
+            OPERATOR,
+            f"{name} is released ({release[:12]}): publish it to the release remote (its dry run "
+            "first), or plan the next build (a publish made from another clone shows here after "
+            "`git fetch`)",
+            f"deltactl promote publish --tag {tag} --remote <release remote> --repo {repo} "
+            "--dry-run",
+            "released",
+        )
+    ref, sha = published
+    stages.append(Stage("published", "done", f"{ref} ({sha[:12]})"))
+    return stages, NextStep(
         OPERATOR,
-        f"{build} is published ({ref}): the cycle is complete, plan the next build",
+        f"{name} is published ({ref}): the cycle is complete, plan the next build",
         None,
-        stage="published",
+        "published",
     )
 
 
 def build_cycle(framework_root: Path, build: str, run=subprocess.run) -> Cycle:
-    framework_root = Path(framework_root)
     project = framework_root / "data" / build
-    sat = satellite_root(project)
-    effective_root = sat if sat is not None else framework_root
-    ctx = _Ctx(
-        framework_root=framework_root,
-        build=build,
-        run=run,
-        project=project,
-        sat=sat,
-        milestones=project / ".ai" / "milestones",
-        effective_root=effective_root,
-        effective_reports=effective_root / ".ai" / "reports",
-    )
+    facts = _Build(framework_root, build, satellite_root(project), run)
+    numbers = _milestone_numbers(project)
+    stems = planned_stems(project)
+    started = _started(project)
 
-    build_stage, build_step, started = _build_stage(ctx)
-    results: list[_Result] = [
-        _scaffold(ctx),
-        _plan(ctx),
-        _plan_review(ctx, started),
-        (build_stage, build_step),
-        _gates(ctx),
-        _givens(ctx),
-        _build_review(ctx),
-        _close_packet(ctx),
+    evaluated = [
+        _scaffold(facts),
+        _plan(facts, numbers),
+        _plan_review(facts, stems, started),
+        _build_run(facts, numbers, started),
+        _gates(facts, stems),
+        _givens(facts, stems),
+        _build_review(facts),
+        _close_packet(facts),
     ]
-    stages = [stage for stage, _ in results]
-    step = next((s for _, s in results if s is not None), None)
+    stages = [stage for stage, _ in evaluated]
 
-    successor = superseded_by(effective_root, build, run)
+    successor = superseded_by(facts.records, build, run)
     if successor is not None:
-        stages = [
-            Stage(s.name, "skipped", s.evidence) if s.status == "todo" else s for s in stages
-        ]
-        stages.append(Stage("superseded", "done", f"Superseded-By: {successor}"))
+        stages = [replace(s, status="skipped") if s.status == "todo" else s for s in stages]
+        stages.append(Stage("superseded", "done", f"{SUPERSEDED_BY_TRAILER}: {successor}"))
         step = NextStep(
             OPERATOR,
             f"none: the cycle ended, {build} was superseded by {successor}",
             f"deltactl next --build {successor}",
-            stage="superseded",
+            "superseded",
         )
-    elif step is None:
-        step = _post_cycle(ctx, stages)
-    return Cycle(build=build, stages=tuple(stages), next=step, started=started)
+    else:
+        step = next((pending for _, pending in evaluated if pending is not None), None)
+        if step is None:
+            later, step = _after_close(facts)
+            stages += later
+    return Cycle(build, tuple(stages), step, started)
 
 
-# ---------------------------------------------------------------------------------------------
-# Rendering and dispatch
-# ---------------------------------------------------------------------------------------------
+# --- Rendering and the command -------------------------------------------------------------------
 
 
 def render(cycle: Cycle) -> list[str]:
     lines = [f"=== deltactl next — {cycle.build}"]
-    for stage in cycle.stages:
-        lines.append(f"  [{stage.status}] {stage.name}  {stage.evidence}")
+    lines += [f"  [{stage.status}] {stage.name}  {stage.evidence}" for stage in cycle.stages]
     lines.append(f"Next — {cycle.next.owner}: {cycle.next.action}")
-    if cycle.next.command:
+    if cycle.next.command is not None:
         lines.append(f"  {cycle.next.command}")
     return lines
 
 
-def cmd_next(framework_root: Path, build: str, out=None, run=subprocess.run) -> int:
-    framework_root = Path(framework_root)
+def copy_to_clipboard(
+    text: str, *, run=subprocess.run, which=shutil.which, platform: str | None = None
+) -> None:
+    """Put `text` on the clipboard; `RuntimeError` when no tool does."""
+    if (platform or sys.platform) == "darwin":
+        tools = [["pbcopy"]]
+    else:
+        tools = [["wl-copy"], ["xclip", "-selection", "clipboard"]]
+    found = [argv for argv in tools if which(argv[0])]
+    if not found:
+        names = " or ".join(argv[0] for argv in tools)
+        raise RuntimeError(f"nothing copied: no clipboard tool on PATH ({names})")
+
+    failures = []
+    for argv in found:
+        try:
+            # DEVNULL, never a pipe: the tool may leave a child holding the clipboard.
+            result = run(
+                argv,
+                input=text.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=_CLIPBOARD_TIMEOUT_SECONDS,
+                env={**os.environ, "LC_ALL": "en_US.UTF-8"},
+            )
+        except subprocess.TimeoutExpired:
+            failures.append(f"{argv[0]} timed out after {_CLIPBOARD_TIMEOUT_SECONDS} s")
+        except OSError as exc:
+            failures.append(f"{argv[0]}: {exc}")
+        else:
+            if result.returncode == 0:
+                return
+            failures.append(f"{argv[0]} exited {result.returncode}")
+    raise RuntimeError(f"nothing copied: {'; '.join(failures)}")
+
+
+def cmd_next(
+    framework_root: Path,
+    build: str,
+    out: TextIO | None = None,
+    run=subprocess.run,
+    *,
+    copy: bool = False,
+    command_only: bool = False,
+    err: TextIO | None = None,
+) -> int:
+    out = out or sys.stdout
     if not (framework_root / "data" / build).is_dir():
         raise FileNotFoundError(
-            f"no build directory data/{build} under {framework_root}. "
+            f"no build data/{build} under {framework_root}. "
             f"Builds here: {', '.join(build_names(framework_root)) or 'none'}. "
-            f"To create it: deltactl init {build}"
+            f"Start one with `deltactl init {build}`."
         )
-    out = sys.stdout if out is None else out
-    for line in render(build_cycle(framework_root, build, run)):
+    cycle = build_cycle(framework_root, build, run)
+    command = cycle.next.command
+    no_command = f"the next step on {build} has no command: {cycle.next.action}"
+    if command_only:
+        if command is None:
+            raise RuntimeError(no_command)
+        print(command, file=out)
+        return 0
+
+    for line in render(cycle):
         print(line, file=out)
+    if copy:
+        if command is None:
+            raise RuntimeError(f"nothing copied: {no_command}")
+        copy_to_clipboard(command)
+        print(f"copied: {command}", file=err or sys.stderr)
     return 0
 
 
 def next_report(framework_root: Path, build: str) -> list[str]:
-    return render(build_cycle(framework_root, build))
+    """`next`'s lines, for the end of `plan` and `run`: a slow git costs neither its exit code."""
+    try:
+        return render(build_cycle(framework_root, build))
+    except subprocess.TimeoutExpired as exc:
+        return [f"next step not read: {exc}", f"  deltactl next --build {build}"]

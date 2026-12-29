@@ -80,12 +80,14 @@ current directory**, so it changes when you `cd`.
 
 Write a directive first. The framework's
 [scripts walkthrough](https://github.com/deltafoundry-ai/directive-loop/blob/HEAD/docs/scripts.md)
-says what one needs and gives a small example. Here it is saved as `data/my-directive.md` in the
-framework root.
+says what one needs and gives a small example. Save it as `.ai/_directives/my-directive.md` in the
+framework root and commit it there: `deltactl plan` records the commit a plan was made from, so it
+refuses a directive that isn't committed. The path the walkthrough uses, `data/my-directive.md`, won't
+do, since the framework's Git repository ignores `data/`.
 
 ```bash
 deltactl init my-app
-deltactl plan --build my-app --directive data/my-directive.md
+deltactl plan --build my-app --directive .ai/_directives/my-directive.md
 deltactl run --build my-app --model <model> --effort <level>
 deltactl next --build my-app
 ```
@@ -98,8 +100,8 @@ deltactl next --build my-app
   thread on that commit, so `run --build my-app` works from any directory.
   A relative directive path resolves against the framework root, not your current directory. For a
   build made from your own repository, it resolves against that repository, and a bare name
-  (`--directive SD_01_Web`) is found in its `.ai/_directives/`. A directive that doesn't exist is
-  refused before anything is written. Pass several directives after one
+  (`--directive SD_01_Web`) is found in its `.ai/_directives/`. A directive that doesn't exist, or
+  isn't committed, is refused before anything is written. Pass several directives after one
   `--directive` to plan them in order.
 - **`run`** starts the build's container, if it has one, then the framework's Foreman. The Foreman
   has the coding agent implement each milestone and then write its retrospective. Watch it from
@@ -154,7 +156,7 @@ deltactl session integration --build my-app   # run my-app's gates
 
 With a build named, an `architect` or `integration` session starts on that build's next step, the one
 `deltactl next` shows, and is refused when the step is another role's. A `reviewer` session starts on
-the review you name, and is refused while something that review needs is missing. A `coding` session
+the review you name, and is refused while something that review needs is missing or not committed. A `coding` session
 starts with no step. `--ad-hoc` starts `integration` without a step.
 `--model` chooses the model.
 
@@ -181,7 +183,7 @@ the operator runs (`gate`, below).
 | `deltactl init <name> [--template <t>] [--source <checkout> [--scope <Stem>[,<Stem>…]]]` | $0 | Create a build under `data/` and install its environment (the framework's `init.py`). `--source` builds a satellite from its checkout; `--scope` rebuilds only the named directives and carries every other directive's files from the checkout unchanged |
 | `deltactl plan --directive <path or name>… --build <name>` | billable | The framework's planner writes milestone specs from the directives (`plan.py`), one commit per directive on the build's `delta/…` branch, and saves the thread |
 | `deltactl run --build <name> [--model <m>] [--effort <e>] [--phase1-model <m>] [--phase1-effort <e>]` | billable | Run the Foreman over the build's milestones (`foreman.py`) |
-| `deltactl next [--build <name>]` | $0 | Read-only: each stage of the build, read from what it has written, and the next step with its owner and command |
+| `deltactl next [--build <name>] [--copy \| --command]` | $0 | Read-only: each stage of the build, read from what it has written, and the next step with its owner and command. `--copy` also puts the command on the clipboard, and `--command` prints it alone; neither runs it |
 | `deltactl follow <build>` | $0 | Follow a running build: a summary per milestone, from its event log |
 | `deltactl harvest --build <name>` | $0 | Collect the declarations from the build's retrospective into a report, and add them to the declaration backlog of the repository the build was planned from |
 | `deltactl session <role> [--project <checkout>] [--plan <build> \| --build <build>] [--ad-hoc] [--model <m>]` | billable | An interactive Claude Code session in a role (see Roles) |

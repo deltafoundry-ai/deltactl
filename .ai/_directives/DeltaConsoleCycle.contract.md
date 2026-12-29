@@ -83,8 +83,8 @@ evidence, then the first step not yet taken: whose it is, what it is, and its co
   - `gate_report_id(stem)`: `SD{n}` for a stem matching `^SD_(\d+[a-z]?)_` (`SD_03a_Planning_Engine`
     → `SD03a`); any other stem is its own id.
   - `pending_operator_steps(report)`: a satellite gate report's steps left to the Operator, each
-    as its row's first cell: every Markdown table row (`|`-delimited, an escaped `\|` not a
-    delimiter) whose last cell is `OPERATOR`, or `DECLINED` with an empty, `-` or `—` cell before it.
+    as its row's first cell: every Markdown table row (`|`-delimited; an escaped `\|` is no
+    delimiter, and is read as `|` in the cell, a hand-run command's included) whose last cell is `OPERATOR`, or `DECLINED` with an empty, `-` or `—` cell before it.
     A `DECLINED` row with a reason in that cell is dispositioned.
   - `hand_run_commands(report)`: of each row `pending_operator_steps` reads, in report order, one
     of whose cells before its result holds `HAND_RUN_MARK = "(the Operator, by hand)"` (a step the
@@ -139,6 +139,17 @@ evidence, then the first step not yet taken: whose it is, what it is, and its co
     `anchors for <stem> (deltactl eval anchors --directive <stem> --build <build>)`. `anchors` is
     §4.5's module, built in an earlier milestone of this directive: `cycle.py` imports
     `record_path` from it, and defines no second one.
+  - `uncommitted_records(repo, paths, run) -> list[Path]`: of `paths`, in order, each that exists and
+    that `repo` does not hold as it is: untracked, ignored, staged or changed since its commit. One
+    call reads them all, `git -C <repo> --no-optional-locks --literal-pathspecs status --porcelain -z
+    --no-renames --untracked-files=all --ignored -- <each path relative to repo>`
+    (`--no-optional-locks`, since a plain `status` rewrites the index, and `next` writes nothing).
+    `[]` when `repo` has no `.git`: a record in no repository counts as it exists. When git fails or
+    times out, every existing one: nothing shows it committed.
+  - `uncommitted_givens(framework_root, build, satellite, stems, run) -> list[Path]`: the
+    `uncommitted_records` of the paths `missing_review_givens` reads, in the framework root, or with a
+    `satellite` (else None) of those `missing_satellite_givens` reads for `stems`, in the satellite.
+    One function per kind of build lists the paths, for both readers.
   - Every git call runs `git -C <repo>` with `stdin=DEVNULL`, captured text and
     `timeout=_GIT_TIMEOUT_SECONDS` (`_GIT_TIMEOUT_SECONDS = 10`), and reads as no lines when the
     repo has no `.git` or git exits non-zero.
@@ -155,9 +166,14 @@ evidence, then the first step not yet taken: whose it is, what it is, and its co
      `skipped`, no step. Not done, not started, and the warnings dispositioned, which is one
      expression, `(a hand-edit exists or the architect's record <reports>/PLAN_WARNINGS_<build>.md
      exists) and (the build is not a satellite build or its brief exists)` (the satellite clause
-     below): Adversarial Reviewer,
+     below), and neither the record nor a satellite build's brief is one of `uncommitted_records`:
+     Adversarial Reviewer,
      the plan review (Mode 1), `of the edited plan` only when a hand-edit exists, `deltactl session
-     reviewer --plan <build>`; the evidence names the record when it exists. Otherwise: Framework
+     reviewer --plan <build>`; the evidence names the record when it exists. **A record counts once it
+     is committed.** Dispositioned, with the record or the brief uncommitted (a hand-edit beside it
+     excuses neither): the build's architect, `commit <the uncommitted paths, the brief first, joined
+     ", ">, then the plan review`, and the evidence ends `; not committed: <their names>`. Not
+     dispositioned: Framework
      Architect, disposition `deltactl plan`'s detector warnings (a `plan:` hand-edit commit, or a false
      positive recorded in `<reports>/PLAN_WARNINGS_<build>.md`, the action naming that path), then
      the plan review.
@@ -189,6 +205,24 @@ evidence, then the first step not yet taken: whose it is, what it is, and its co
      stage is not done, evidence `no directives`: zero gates never certify a build. Step: Integration
      Engineer, `the §7.2 gate span (preflight, every directive's gate, cleanup)`,
      `deltactl session integration --build <build>`.
+     **A span stopped on a FAIL.** With a gated report reading `FAIL` and not accepted, whatever the
+     other reports read, the step tells two states apart, by whether a commit after the report changes
+     the build's code: any path outside the build's `.ai/` (`git log … -- . ":(exclude).ai"`).
+     - No such commit, for at least one failed report: the build's architect, command `deltactl session
+       architect --build <build>`, its action by value `` fix the defect recorded in <reports>, or
+       accept the FAIL (the line `**Accepted by the Operator:** <reason>` in its report); a commit that
+       changes the build's code then resumes the gate span ``, `<reports>` the full paths of those
+       reports alone, joined `, `.
+     - One after every failed report: the gate span's owner and command, its action by value `resume
+       the §7.2 gate span after the fix: rebuild the build's container, re-run the gate of <stems> as
+       its next attempt, then the gates not yet run, then cleanup`, `<stems>` the failed stems joined
+       `, `; on a satellite build, which has no container, without `rebuild the build's container, `.
+     "After the report" is by ancestry on a factory build whose report is committed as it stands: a
+     code commit in `<the report's last commit>..HEAD`, never by time, since two commits can share a
+     second. A satellite's report is in another repository, so the committer time (`%ct`) of its last
+     commit is compared with that of the build's newest code commit. An uncommitted or rewritten
+     report, in either, is dated by its modification time. A missing or unreadable report is no `FAIL`:
+     the step is the gate span's.
      **The gates a scoped build reruns.** The gated stems are the planned stems, then each stem of
      `rerun_stems(project_dir)` not among them, in its order. `SCOPE_FILE = ".ai/SCOPE.json"` is
      the record DeltaConsoleCore's scope check writes at `plan`; its key `gates_rerun` lists the
@@ -204,10 +238,14 @@ evidence, then the first step not yet taken: whose it is, what it is, and its co
      planned and rerun is gated once, unmarked. On the `ValueError` the stage is not done, its
      evidence the error's message, and its step is the stage's own; the other stages read as they
      would, and `next` exits 0. The planned stems alone decide `no directives`.
-  6. **givens**: `missing_review_givens(root, build)` (above) is empty. Step: Framework Architect,
-     naming every missing given.
+  6. **givens**: `missing_review_givens(root, build)` and `uncommitted_givens` (above) are both empty.
+     The evidence is `<n> missing`, then `, <m> not committed` when any is. Step: Framework Architect,
+     `write the givens the build review needs: <each missing line, joined "; ">`, then `; and commit
+     <the uncommitted paths, joined ", ">` when any is; with none missing, `commit <those paths>, then
+     the build review`.
   7. **build review**: an `AR_MODE2_BUILDREVIEW` report exists. Step: Adversarial Reviewer,
-     `deltactl session reviewer --build <build>`.
+     `deltactl session reviewer --build <build>`. A review report, either stage's, counts as it
+     exists, committed or not.
   8. **close packet**: `close_packet_committed`. Step: Framework Architect, the close packet, whose
      last framework commit carries `Close-Packet: <build>`.
 
@@ -267,7 +305,8 @@ evidence, then the first step not yet taken: whose it is, what it is, and its co
     gate scripts through `deltactl gate run`, cleanup), one report per directive at
     <satellite>/.ai/reports/GATE_<directive>_<build>.md `` (the backticks around `deltactl gate run`
     are part of the literal). Only a `FAIL` is
-    accepted: a missing or unreadable report never is. Every report reading `PASS` (or an accepted
+    accepted: a missing or unreadable report never is. A `FAIL` not accepted takes stage 5's two states,
+    both the Project Architect's. Every report reading `PASS` (or an accepted
     `FAIL`) is still not done while any lists a pending Operator step (`pending_operator_steps`):
     each such stem's evidence is `<stem> PASS (<n> Operator step(s) pending)`, and the step is the
     Operator's, its action `the gate span's <total> pending Operator step(s) (<stem> <n>, …):
@@ -293,8 +332,9 @@ evidence, then the first step not yet taken: whose it is, what it is, and its co
     evidence`: each such report's path and its scripted pending rows' first cells. Recording changes
     the report, so a row kept `OPERATOR` is the Operator's again. The console sees no hand run, so a step of hand-run rows alone
     stays the Operator's and carries that same text over those rows as its `handback`. A factory
-    report is written once every step has run, so its step never leaves the Integration Engineer;
-  - **givens**: `missing_satellite_givens(build, satellite, stems)`: the brief
+    report is written once every step has run, so no pending row hands its step back;
+  - **givens**: `uncommitted_givens` (above) in the satellite, and
+    `missing_satellite_givens(build, satellite, stems)`: the brief
     `<satellite>/.ai/reports/REVIEW_BRIEF_<build>.md` (`(the Project Architect's review brief)`), and
     an anchors record `anchors.record_path(satellite, build, stem)` (in the satellite, where `eval
     anchors --build` writes a satellite build's record) for each of `stems`, the directives the
@@ -312,12 +352,29 @@ evidence, then the first step not yet taken: whose it is, what it is, and its co
   line per stage, `Next — <owner>: <action>`, then `  <command>` when there is one.
 - `build_names(framework_root) -> list[str]`: the sorted names of the directories under
   `<root>/data/` that hold a `.git`.
-- `cmd_next(framework_root, build, out=None, run=subprocess.run) -> int` prints `render` and
-  returns 0. When `<root>/data/<build>` is not a directory it prints no cycle and raises
+- `cmd_next(framework_root, build, out=None, run=subprocess.run, *, copy=False, command_only=False,
+  err=None) -> int` prints `render` and
+  returns 0. With `command_only` it prints the next step's command alone, one line, exactly as
+  `render` shows it without the indent, a placeholder such as `<tag>` included. With `copy` it prints
+  `render`, then calls `copy_to_clipboard(command)`, then prints `copied: <command>` to `err` (stderr).
+  Neither runs the command. A next step with no command (a published build's) is a `RuntimeError`, so
+  exit 2: `the next step on <build> has no command: <action>`, after `nothing copied: ` with `copy`,
+  whose report is printed first. When `<root>/data/<build>` is not a directory it prints no cycle and raises
   `FileNotFoundError` (exit 2) naming `data/<build>`, `Builds here: <build_names, comma-separated,
   or none>.` and `deltactl init <build>`: a file in `data/` or a mistyped name would otherwise read as
   a build not yet scaffolded.
-- CLI: `next [--build <build>]` (`add_build_flag`, not required) with `--framework-root`; the build
+- `copy_to_clipboard(text, *, run=subprocess.run, which=shutil.which, platform=None) -> None` puts
+  `text`, UTF-8, with no newline added, on the system clipboard through the platform's own tool, no
+  new dependency: `["pbcopy"]` when `platform` (default `sys.platform`) is `darwin`, else `["wl-copy"]`,
+  then `["xclip", "-selection", "clipboard"]`. The tools `which` finds are tried in order until one
+  exits 0. Each runs with the text as its `input`, `stdout` and `stderr` both `DEVNULL` (NEVER a pipe:
+  `xclip` and `wl-copy` leave a process that holds it open), `timeout=_CLIPBOARD_TIMEOUT_SECONDS` (`5`)
+  and the environment plus `LC_ALL=en_US.UTF-8`, since `pbcopy` decodes by the locale. Otherwise it
+  raises `RuntimeError`, never a silent return: `nothing copied: no clipboard tool on PATH (<the
+  platform's tools, joined " or ">)`, or `nothing copied: ` and each failure joined `; `, `<tool> exited
+  <n>`, `<tool> timed out after 5 s` or `<tool>: <the OSError>`.
+- CLI: `next [--build <build>] [--copy | --command]` (`add_build_flag`, not required; the two flags in
+  one argparse group, `--command` with `dest="command_only"`) with `--framework-root`; the build
   defaults to the session's project, and with neither `_cmd_next` raises `` ValueError("no build —
   pass --build or run `deltactl plan` first") ``.
 - **Handing the build on (DeltaConsoleCore §4.3's hook).** `next_report(framework_root, build) ->
@@ -327,7 +384,8 @@ evidence, then the first step not yet taken: whose it is, what it is, and its co
   exit 0 or 2, and not after 1. Core imports nothing from this module.
 
 REQUIRED tests, each specified by the property it asserts (names are not prescribed), on a
-synthetic framework root and build with real git:
+synthetic framework root and build with real git, every record a case writes committed in the
+repository that holds it unless the case says otherwise:
 1. Walking one build through every stage, each artifact moves the next step to the owner and
    command above: init, plan (its command, by value, `deltactl plan --directive <directive> ...
    --build <build>`), the PA's warnings (the action naming `PLAN_WARNINGS_<build>.md`),
@@ -336,7 +394,7 @@ synthetic framework root and build with real git:
    Mode-1 dispositions while no hand-edit is newer than the review (the action by value), `run`
    after one is, the PA on an operator-review pause (the action by value), `run` on a short build, the IE
    on a finished build (its action, by value, `the §7.2 gate span (preflight, every directive's
-   gate, cleanup)`, and its command `deltactl session integration --build <build>`), the IE again
+   gate, cleanup)`, and its command `deltactl session integration --build <build>`), the PA
    while a gate report reads `FAIL` (the evidence shows it), the PA naming the preconditions, by
    value `<root>/.ai/reports/PRECONDITIONS_<build>.md (the Framework Architect's precondition
    record)`, then each anchors command, by value `anchors for <stem> (deltactl eval anchors
@@ -436,10 +494,10 @@ synthetic framework root and build with real git:
     (b) the row `DECLINED` with no reason keeps it not done, and (c) `DECLINED` with a reason lets
     it be done;
     (d) with another stem's report reading `FAIL`, the pending row does not make it the Operator's
-    step: the next step is the Project Architect's gate span;
+    step: the next step is the Project Architect's fix (31);
     (e) a report reading `FAIL` with `**Accepted by the Operator:** <reason>` lets the stage be
     done, its evidence `<stem> FAIL (accepted)`;
-    (f) with an empty, `-` or `—` reason it is still a `FAIL` (the gate span's step);
+    (f) with an empty, `-` or `—` reason it is still a `FAIL` (stage 5's step on one);
     (g) an accepted `FAIL` still waits on another report's pending Operator step;
     (h) the line on a report with no `**Overall Result:**` accepts nothing;
     (i) a report whose one pending row's command cell reads `` `deltactl reap --yes (the Operator, by
@@ -541,8 +599,9 @@ synthetic framework root and build with real git:
 25. A factory build's accepted gate `FAIL`, each a case of its own: with its one planned stem
     `SD_01_<x>`'s `GATE_SD01_OPERATOR_PASS.md` reading `**Overall Result:** FAIL` and
     `**Accepted by the Operator:** <reason>`, the gates stage is done, its evidence by value `SD01
-    FAIL (accepted)`; with the reason `-`, and with the line on a report with no `**Overall
-    Result:**`, the stage is not done and the next step is the Integration Engineer's gate span.
+    FAIL (accepted)`; with the reason `-`, the stage is not done and the next step is the Framework
+    Architect's fix (31); with the line on a report with no `**Overall Result:**`, it is not done and
+    the next step is the Integration Engineer's gate span.
 26. `build_names` lists only the directories under `<root>/data/` that hold a `.git`: with a build,
     a directory `nogit` holding none and a file `afile` beside it, it is `[<build>]`; for a root
     with no `data/`, it is `[]`.
@@ -553,6 +612,68 @@ synthetic framework root and build with real git:
 29. `REVIEWER` is `Adversarial Reviewer`, by value; and with a `run` that records its keywords,
     `released_by` on a real repository passes `stdin=subprocess.DEVNULL` and `timeout=10` to every
     git call.
+30. **A record counts once it is committed.** Each lettered item is a case of its own:
+    (a) a factory build's `PLAN_WARNINGS_<build>.md`, written and not committed, makes the step the
+    Framework Architect's, stage `plan review`, command `deltactl session architect --build <build>`,
+    its action by value `commit <the record's path>, then the plan review`, the stage's evidence
+    ending `; warnings record <name>; not committed: <name>`; staged alone, it still is; committed, the step is the
+    reviewer's; edited after its commit, it is the architect's again;
+    (b) with a hand-edit and no record the step is the reviewer's, and an uncommitted record beside
+    the hand-edit makes it (a)'s;
+    (c) a satellite build's brief and record, both uncommitted, are both named, the brief first, in
+    the Project Architect's action, and with the record committed the brief alone is;
+    (d) an uncommitted anchors record makes the givens `0 missing, 1 not committed` and the action
+    `commit <its path>, then the build review`; that record deleted and the committed preconditions
+    edited make it `1 missing, 1 not committed` and the action, by value, `write the givens the build
+    review needs: anchors for <stem> (deltactl eval anchors --directive <stem> --build <build>); and
+    commit <the preconditions path>`;
+    (e) on a satellite build, an edited brief and anchors record are both named in the Project
+    Architect's `commit …, then the build review`;
+    (f) a record a `.gitignore` matches is not committed: the step is (a)'s;
+    (g) in a framework root with no `.git`, a record that exists counts;
+    (h) `uncommitted_records` over a committed record and an absent one is `[]`, and with a `run` that
+    raises `TimeoutExpired` it is the record alone;
+    (i) with a committed record's modification time changed, `next` leaves the root's `.git/index`, its
+    bytes and its modification time, as they were;
+    (j) an uncommitted `AR_MODE2_BUILDREVIEW_<build>.md` still makes its stage done.
+31. **A span stopped on a FAIL,** on a build whose first gate's report reads `FAIL`, committed with a
+    `scripts/` file, and whose second is missing. Each lettered item is a case of its own, each action
+    by value:
+    (a) with nothing after it, the step is the Framework Architect's, stage `gates`, command `deltactl
+    session architect --build <build>`, its action the fix naming the report's path;
+    (b) a later commit that changes only paths under `.ai/` leaves it (a)'s;
+    (c) a later commit of `modules/a.py`, in the same second, makes it the Integration Engineer's, its
+    action the resumption naming the first stem;
+    (d) after that fix, the report rewritten as a second `FAIL` makes it (a)'s again, uncommitted and
+    then committed;
+    (e) a report rewritten and not committed, its modification time before the newest code commit's,
+    gives (c)'s;
+    (f) with the first report fixed and a second `FAIL` committed after the fix, the action names the
+    second report alone, and after another code commit the resumption names both stems;
+    (g) a satellite build's `FAIL`, committed in the satellite after the build's last code commit, is
+    the Project Architect's fix, a later `.ai/` commit in the build leaves it, and a later code commit
+    makes it the Project Architect's resumption, with no container named.
+32. **The command, printed or copied.** Each lettered item is a case of its own:
+    (a) `command_only` prints `<command>\n` and nothing else, and copies nothing;
+    (b) `copy` prints `render`, copies the command exactly and prints `copied: <command>` to `err`;
+    (c) on a published build, whose step has no command, each raises `RuntimeError` and copies
+    nothing: `command_only` prints nothing, its message exactly `the next step on <build> has no
+    command: <action>`; `copy` prints the report, its message `nothing copied: ` and that same text;
+    (d) a `copy_to_clipboard` that raises leaves no `copied:` line;
+    (e) `copy_to_clipboard("é x")` runs `pbcopy` on `darwin`, `wl-copy` elsewhere with both tools on
+    PATH and `xclip -selection clipboard` with that one alone, its `input`, `stdout`, `stderr`,
+    `timeout` and `env` by value;
+    (f) a `wl-copy` that exits 1 is followed by `xclip`;
+    (g) each refusal is a `RuntimeError` whose message is exactly: with no tool on PATH, `nothing
+    copied: no clipboard tool on PATH (pbcopy)` on `darwin` and `nothing copied: no clipboard tool on
+    PATH (wl-copy or xclip)` elsewhere; a `pbcopy` that exits 1, `nothing copied: pbcopy exited 1`; one
+    that raises `OSError`, `nothing copied: pbcopy: <the OSError>`; and both tools failing elsewhere,
+    `nothing copied: wl-copy exited 1; xclip timed out after 5 s`;
+    (h) through `main`, `--command`'s stdout is the command and a newline, `--copy`'s stderr is
+    `copied: <command>`, and the two together exit 2 as mutually exclusive.
+    No test reaches a real clipboard tool.
+33. A row `| a \| b | c | OPERATOR |` is the pending step `a | b`, and a hand-run cell `` `docker ps \|
+    grep x (the Operator, by hand)` `` gives the command `docker ps | grep x`.
 
 `@produces: DeltaConsole/cycle.next_step`
 `@produces: DeltaConsole/commands.cycle_next`
@@ -586,7 +707,8 @@ synthetic framework root and build with real git:
 `satellite_plan_review_prompt`, `satellite_review_prompt`, `_report_path`) are defined in
 `delta_console/roles.py`; `_cmd_session`, defined in `delta_console/commands/cycle.py` (§4.4),
 uses them. `preconditions_path`, `missing_review_givens` and `missing_satellite_givens` are §4.1's,
-defined in `delta_console/cycle.py`: `roles.py` imports them from there and NEVER defines its own.
+defined in `delta_console/cycle.py`, as `uncommitted_records` and `uncommitted_givens` are:
+`roles.py` imports them from there and NEVER defines its own.
 DeltaConsoleCore's `session.py` keeps its three `.delta/session.json` functions only.
 
 **The architect of a satellite.** `PROJECT_PERSONA =
@@ -683,7 +805,9 @@ not None; every refusal raises before any session starts (exit 2):
   paused or short build as for a finished one, never the build stage's status), naming `deltactl
   session reviewer --build <build>`, a satellite build as a factory build; then, on a satellite build only, refused while
   `review_brief(satellite, build)` (`<satellite>/.ai/reports/REVIEW_BRIEF_<build>.md`) is absent:
-  `the Mode 1 review of <build> has no brief yet: <brief> (the Project Architect's review brief)`.
+  `the Mode 1 review of <build> has no brief yet: <brief> (the Project Architect's review brief)`, and
+  while it is one of §4.1's `uncommitted_records` in the satellite: `the Mode 1 review of <build> reads
+  its brief as committed: commit <brief>`.
   A factory build's prompt is `plan_review_prompt(build, path)`: `Mode 1 plan review of <build> (data/<build>):
   its synthesized milestones, before the build. Write the report to <path>.` A satellite build's
   is `satellite_plan_review_prompt(framework_root, satellite, build, path)`, by value: `Mode 1 plan
@@ -698,8 +822,9 @@ not None; every refusal raises before any session starts (exit 2):
   the build). The `reviewer` starts the Mode-2 build review, refused until its givens exist
   (§4.1's `missing_review_givens`: the preconditions and each golden's anchors record; on a
   satellite build `missing_satellite_givens(build, satellite, planned_stems(project))`: the brief
-  and each planned directive's anchors record in the satellite); any absent given raises
-  `RuntimeError` listing every line. On a satellite build the prompt is
+  and each planned directive's anchors record in the satellite), each committed where it lives
+  (§4.1's `uncommitted_givens`); any absent or uncommitted given raises
+  `RuntimeError` listing every line, an uncommitted one's `<path> (not committed)`. On a satellite build the prompt is
   `satellite_review_prompt(framework_root, satellite, build, path)`, by value: `Mode 2 build review of
   <build> (<root>/data/<build>), a build of the satellite <satellite>. Read the brief <brief>
   first. The directives are in <satellite>/.ai/_directives, the anchor records in
@@ -871,6 +996,19 @@ session started:
 32. `reviewer --build` on a factory build with its givens names `<root>/.ai/reports/
     AR_MODE2_BUILDREVIEW_<build>.md` as the report to write, and, once that file exists,
     `AR_MODE2_BUILDREVIEW_<build>_r2.md` beside it.
+33. An uncommitted given refuses the reviewer, each a case of its own, exit `2`, no session started:
+    (a) `reviewer --build` on a factory build whose committed preconditions were then edited, its
+    stderr by value `error: the Mode 2 review of <build> lacks its givens:`, then the one line
+    `  <the preconditions path> (not committed)`; (b) the same on a satellite build for its anchors
+    record; (c) `reviewer --plan` on a satellite build whose brief is uncommitted, naming, by value,
+    `the Mode 1 review of <build> reads its brief as committed: commit <brief>`, and starting once it
+    is committed.
+34. A factory build whose gate report reads `FAIL`, committed (§4.1 31): `integration --build` is
+    refused, its stderr holding `Framework Architect: fix the defect recorded in <report>`, and
+    `architect --build` starts with a prompt beginning `Build <build> (data/<build>), stage 'gates'.
+    Your step: fix the defect` and naming the report; after a commit that changes the build's code,
+    `architect --build` is refused, its stderr holding `Integration Engineer: resume the §7.2 gate span
+    after the fix`.
 
 `@produces: DeltaConsole/commands.cycle_session_stage`
 
@@ -910,8 +1048,8 @@ in the build.
   text="")` with `summary` (`What I did` for a declaration, `""` when another label opened it and it has
   none: `fields.get("What I did", "")`, never a `KeyError`; else the text), `proposal` (`Suggested
   spec tightening`, else empty), `parent_refs` (distinct, first-seen, over the fields and the text:
-  a backticked `<path>.py` with an optional `:<line>` or `::<symbol>`, or a section citation
-  `SD-0<n>[ab] §<n.n>`, both `_PARENT_REF_RE`) and `key` (build, milestone, kind and the summary
+  a backticked `<path>.py` with an optional `:<line>` or `::<symbol>`, held without its backticks,
+  or a section citation `SD-0<n>[ab] §<n.n>`, both `_PARENT_REF_RE`) and `key` (build, milestone, kind and the summary
   key `append_backlog` defines below, of the cell as written: never of the raw summary). The
   pattern, exactly:
   `` _PARENT_REF_RE = re.compile(r"`([A-Za-z0-9_./-]+\.py(?::\d+|::[A-Za-z_][A-Za-z0-9_.]*)?)`" r"|(SD-0\d[ab]?\s*§\s*[\d.]+[\d])") ``.
@@ -954,7 +1092,8 @@ in the build.
   its records live in its satellite), else `<root>`. The report goes to `--out`, else
   `<records root>/.ai/reports/DECLARATIONS_<build>.md`; unless `--no-backlog`, the backlog to
   `--backlog`, else `<records root>/.ai/DECLARATION_BACKLOG.md`. It prints, literally, `harvested <n> item(s) from <source>: <d> declaration(s), <f>
-  future-improvement(s), <r> operator-review request(s); <p> name a parent symbol`, the count of
+  future-improvement(s), <r> operator-review request(s); <p> name a parent symbol` (`<source>` the
+  retrospective's resolved path), the count of
   each kind and of items naming a parent symbol (a gate step may read it), then `report: <path>` and
   `backlog: <path> (+<n> new row(s))`, and exits 0.
 
@@ -975,7 +1114,8 @@ REQUIRED tests, each specified by the property it asserts (names are not prescri
    and a declaration under it are harvested for no milestone, and the next `## Milestone`
    reopens.
 4. The report counts each kind and has one row per item.
-5. The backlog is created with its header, which names each of the six labels and no role, and
+5. The backlog is created with its header, which names each of the six labels and no role, holds
+   `` `deltactl harvest` appends a row ``, by value, and
    every row `open`; harvesting the same build again
    adds no row, an item whose summary holds `|` included, and another build's rows are added; two
    items of one harvest with the same key add one row.
@@ -1167,7 +1307,7 @@ status stay the planner's own carry's.
 (§4.1 reads it, imported from this module, which this section authors before §4.1's `cycle.py`;
 there is one `record_path`). `write_record(report, path, build)` writes `build`, `directive`,
 `recorded_at` (UTC, ISO seconds: `datetime.now(timezone.utc).isoformat(timespec="seconds")`, e.g.
-`2026-10-21T13:14:35+00:00`), `milestone_count`, `counts` (per verdict), `mean_carry` (`null` when
+`2026-10-21T13:14:35+00:00`), `milestone_count`, `counts` (one key per entry of `VERDICTS`, a zero included), `mean_carry` (`null` when
 nothing is scored), `findings`, `weak` (each `tag`, `carry`, `milestones`, `missing`) and
 `unrouted` (a list of tags), creating parents. When `carried_files` is not 0 the record also holds
 `carried_files`, `delivered_carry` (`mean_delivered`) and, in each weak entry, `in_carried` (the
@@ -1340,7 +1480,7 @@ GoldenCarryReport` aligns ordinals to files with `anchors.resolve_offset` over
 whitespace-collapsed text is a substring of that milestone's whitespace-collapsed text, or, for a signature
 `name(a, b) -> T` (`^(?:self\.)?([A-Za-z_][\w.]*)\((.*)\)(?:\s*->\s*(.+))?$`), when one line of it holds
 `name(`, every identifier among the arguments as a whole word (every `[A-Za-z_]\w*` run of the
-argument text: a default value's included, `limit=None` needs `None`, a name after a `.` too,
+argument text, so a number is none and `limit=5` needs only `limit`: a default value's included, `limit=None` needs `None`, a name after a `.` too,
 `os.PathLike` needs `PathLike`, and a quoted default's, `mode="rb"` needs `rb`; never only each
 parameter's first name), and the return type (a typed
 form carries the shorthand). A value reaching another milestone does not count. `MilestoneCarry(ordinal: int, file: int | None,
@@ -1405,7 +1545,7 @@ test list). `score` gives each `MilestoneCarry` three more readings of its Tests
 bullet is printed when it has values, test values, an unscored clause or a pointer (its carry `—`
 of 0 when it has no values); a bullet with none of the four is not printed, never as `— of 0  ok`. `load_and_score(*, directives_dir, stem,
 milestones_dir)` reads `<stem>.golden.md` and every `MILESTONE_<n>.md`, raising `FileNotFoundError`
-for either absent.
+for either absent, a directory holding no `MILESTONE_<n>.md` included.
 
 **The carried section.** `score` splits each milestone with `anchors.split_carried` (§4.5; reused,
 NEVER copied) and reads the synthesized part alone for everything above: `resolve_offset`,
@@ -1416,10 +1556,12 @@ list[str]` (the `missing` values `_present` in the carried section) and `tests_i
 list[str]` (the `tests_missing` values present there), each `[]` without one, and `delivered`
 (values less `missing` plus `in_carried`, over values; `None` only where `carry` is, so a bullet
 whose file has no carried section has `delivered` equal to `carry`). `GoldenCarryReport`
-gains `delivered` (pooled as `carry`) and `carried_files: int` (the number of milestones with
-`has_carried`, a count, never a list), as `AnchorReport.carried_files` is. When
+gains `delivered` (pooled as `carry`) and `carried_files: int` (the number of its own milestones
+with `has_carried`, a count, never a list: a file no bullet of this golden routes to is not
+counted). When
 `carried_files` is not 0 the command prints `<stem>: delivered carry <pct> with the carried section
-of <n> milestone file(s)` after the pooled line, and a missing value the carried section holds reads
+of <n> milestone file(s)` after the pooled line (each line's `<pct>` reads `n/a` when no bullet is
+scored), and a missing value the carried section holds reads
 `        missing: <value>  (in the carried section)` or `        not in the test list: <value>  (in
 the carried section)`, two spaces before the parenthesis; with none the output is unchanged, byte
 for byte. The findings and the exit status stay the synthesized part's. **A `*Carry:*` line**
@@ -1456,7 +1598,9 @@ REQUIRED tests, each specified by the PROPERTY it asserts:
 (8) a typed signature carries its shorthand, and
     one missing an argument does not; a shorthand with a default value (`limit=None`) carries only
     where the line holds the default too; `open_at(p: os.PathLike, mode="rb") -> IO` does not carry
-    where the line holds `os.Path` or `mode='r'`;
+    where the line holds `os.Path` or `mode='r'`, and `open_at(p: os.PathLike)` does where the line
+    is `open_at(p) takes a PathLike, from the os module`; `fetch(url, limit=5)` carries on `fetch(url,
+    limit) takes two` and not on `fetch(url) takes one`;
 (9) the wrap window, each lettered item a case of its own: (9a) a line holding one stray backtick,
     then a line holding the spans `kept_value` and `other_value`, harvests exactly those two (a stray
     backtick no line within `_MAX_WRAP` closes shifts the pairing of no later line, the very next
@@ -1541,7 +1685,8 @@ REQUIRED tests, each specified by the PROPERTY it asserts:
     `tests_in_carried`); a line `## Carried from the directive (draft)` splits nothing; the offset is
     read above the heading (§4.5 (15)'s `Alphatoken` fixture routes the bullet to file 2); a scored bullet whose file has no carried
     section has `delivered` equal to its `carry` (0.5), an unscored one `None`, and the report's is
-    `None`.
+    `None`; with the bullet's file 1 and two more files holding a carried section that no bullet
+    routes to, `carried_files` is 1.
 (20) with no carried section the CLI's whole output EQUALS, for a bullet of `alpha_value`,
     `beta_value` and the clause value `case_one` over a milestone holding only `alpha_value`:
     `S: golden carry 33% pooled over 3 value(s) in 1 bullet(s)`, `M1 → file 1: 33% of 3  WEAK`,
@@ -1643,8 +1788,8 @@ which as markup would raise `MarkupError`. REQUIRED, by property: §4.5 (13) and
 ### 7.1 Automated Verification
 
 - `pytest` passes with 0 failures, no timeouts.
-- **Next (§4.1):** the twenty-nine REQUIRED properties listed in §4.1.
-- **Session (§4.2):** the REQUIRED properties listed in §4.2, (1)–(11) and 12–32; each role helper's
+- **Next (§4.1):** the thirty-three REQUIRED properties listed in §4.1.
+- **Session (§4.2):** the REQUIRED properties listed in §4.2, (1)–(11) and 12–34; each role helper's
   defining module is `delta_console.roles` (a callable's `__module__`), none is defined in
   `cli.py`, `session.py` or `delta_console.commands.cycle`, and `_cmd_session` is defined in
   `delta_console.commands.cycle`.
@@ -1701,7 +1846,8 @@ Operator step.
   --build <build>` starts only when `next` names the Project Architect, with the satellite's
   persona, in the satellite. The arm is exercised both ways: a record (a warnings record or a
   review) planted in the satellite's `.ai/reports/` moves `next`, and the same record planted in
-  `<build>/.ai/reports/` and at the framework root does not. A satellite fixture the script builds
+  `<build>/.ai/reports/` and at the framework root does not, each committed in the repository that
+  holds it, since `next` counts no uncommitted one. A satellite fixture the script builds
   holds the record, as `init --source` writes it; a fixture without it is a factory build,
   whatever personas it holds. Each started session's environment is
   asserted too (the stub `claude` also prints `DELTA_SHELL_GUARD`): `off` for a parent role, the
@@ -1770,4 +1916,4 @@ Every test of this directive is in one of these seven test files.
 | commit trailers `Promoted-Build: <build>` (a promotion commit) and `Promotion-Commit: <sha>` (a release commit) | `promote satellite`, `promote framework` (DeltaConsoleRelease §4.2, §4.5) and `promote release` (§4.3) | DeltaConsolePromote §7.1 carry properties; DeltaConsoleRelease §7.1 |
 | the repository's `hard-assets.toml` `[satellite]` table's `published_branch`, and git's remote-tracking refs `refs/remotes/<remote>/<published_branch>` | the satellite or framework repository (DeltaConsoleRelease §4.1; DeltaConsoleCore §9's `hard-assets.toml` row); `git fetch` and `promote publish` | DeltaConsoleRelease §4.1's strict reader and its REQUIRED tests |
 | gate reports (`GATE_<id>_OPERATOR_PASS.md`, `<satellite>/.ai/reports/GATE_<stem>_<build>.md`: `**Overall Result:**`, `OPERATOR` and `DECLINED` rows, a hand-run row's `(the Operator, by hand)`, `**Accepted by the Operator:**`) | the gate runner's report (DeltaConsoleCore §9.3; the Project Architect's persona) | DeltaConsoleCore §4.2.1's readers and their REQUIRED tests |
-| `MILESTONE_<n>.md`, `MILESTONE_PLAN_<stem>.md`, `.ai/foreman_state.json`, `.claude/<uuid>.jsonl`, `.ai/RETROSPECTIVE.md`, the review and warnings reports, `PRECONDITIONS_<build>.md`, `REVIEW_BRIEF_<build>.md` | the factory or a role (DeltaConsoleCore §9.2, §9.3) | the factory's guard of each declared item (DeltaConsoleCore §9) |
+| `MILESTONE_<n>.md`, `MILESTONE_PLAN_<stem>.md`, `.ai/foreman_state.json`, `.claude/<uuid>.jsonl`, `.ai/RETROSPECTIVE.md`, the review and warnings reports, `PRECONDITIONS_<build>.md`, `REVIEW_BRIEF_<build>.md` | the factory or a role, which commits its record as the last act of its step (DeltaConsoleCore §9.2, §9.3, §9.5) | the factory's guard of each declared item (DeltaConsoleCore §9) |

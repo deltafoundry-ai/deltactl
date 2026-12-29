@@ -1,916 +1,1021 @@
-"""The build cycle (`delta_console/cycle.py`): stages, steps, satellite reading and post-cycle stages."""
+"""The build cycle and `deltactl next`: DeltaConsoleCycle §4.1 cases 1-33.
 
+Every repository is synthetic and local. No test reaches a clipboard tool.
+"""
+
+import io
 import json
 import os
 import subprocess
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from delta_console import cycle
-from delta_console.cycle import (
-    ARCHITECT,
-    INTEGRATION,
-    OPERATOR,
-    PROJECT_ARCHITECT,
-    REVIEWER,
-    build_cycle,
-    render,
-)
+from delta_console import cycle, workflows
+from delta_console.build_records import console_root, satellite_root
+from delta_console.cli import main
 from delta_console.gate import GateScript
+from delta_console.promote_build import PROMOTED_BUILD_TRAILER
+from delta_console.satellite import PROMOTION_COMMIT_TRAILER
 from tests.gitrepo import commit_file, git, init_repo
 
-BUILD = "b"
+_REAL_COPY = cycle.copy_to_clipboard
+_THREAD = "0a1b2c3d-0a1b-2c3d-4e5f-0a1b2c3d4e5f"
+_LONG_AGO = datetime(2020, 1, 1, tzinfo=timezone.utc).timestamp()
 
 
-# --- fixtures: a framework root, factory builds and satellites, built from nothing ----------------
+def _refuse(*args, **kwargs):
+    raise AssertionError(f"a clipboard tool was reached: {args}")
 
 
-def trailer_commit(repo: Path, *trailers: str, subject: str = "commit") -> str:
-    git(repo, "commit", "--allow-empty", "-m", subject, "-m", "\n".join(trailers))
-    return git(repo, "rev-parse", "HEAD").stdout.strip()
+@pytest.fixture(autouse=True)
+def _isolation(tmp_path, monkeypatch):
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    monkeypatch.setattr(workflows, "NEXT_REPORT", None)
+    monkeypatch.setattr(cycle, "copy_to_clipboard", _refuse)
 
 
-def write(path: Path, text: str = "x") -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    return path
-
-
-def set_mtime(path: Path, offset: float) -> None:
-    stamp = time.time() + offset
-    os.utime(path, (stamp, stamp))
-
-
-def gate_text(result: str = "PASS", rows: tuple[tuple[str, str, str, str], ...] = ()) -> str:
-    lines = [f"**Overall Result:** {result}", "", "| Step | Command | Reason | Result |", "| --- | --- | --- | --- |"]
-    lines += [f"| {a} | {b} | {c} | {d} |" for a, b, c, d in rows]
+def _table(*rows):
+    lines = ["| step | command | reason | result |", "|---|---|---|---|"]
+    lines += [f"| {step} | {command} | {reason} | {result} |" for step, command, reason, result in rows]
     return "\n".join(lines) + "\n"
 
 
-def accepted(reason: str) -> str:
-    return f"**Overall Result:** FAIL\n**Accepted by the Operator:** {reason}\n"
+def _scripted(step, result="OPERATOR", reason=""):
+    return (step, f"`run {step}`", reason, result)
 
 
-def make_root(tmp_path: Path) -> Path:
-    root = init_repo(tmp_path / "fw")
-    (root / "data").mkdir()
-    return root
+def _by_hand(step, command):
+    return (step, f"`{command} (the Operator, by hand); {command} --dry`", "", "OPERATOR")
 
 
-def make_build(root: Path, name: str = BUILD, *, milestones: int = 1, stems=("SD_01_x",)) -> Path:
-    project = init_repo(root / "data" / name)
-    for n in range(1, milestones + 1):
-        write(project / ".ai" / "milestones" / f"MILESTONE_{n}.md")
-    for stem in stems:
-        write(project / ".ai" / "milestones" / f"MILESTONE_PLAN_{stem}.md")
-    return project
+class World:
+    """A framework root, one build under it and, for a satellite build, its satellite."""
 
+    def __init__(self, tmp_path, *, satellite=False, build="b1", repo=True):
+        self.build = build
+        self.root = init_repo(tmp_path / "root")
+        commit_file(self.root, ".gitignore", "data/\n")
+        self.project = self.root / "data" / build
+        self.project.mkdir(parents=True)
+        if repo:
+            init_repo(self.project)
+        self.sat = None
+        if satellite:
+            self.sat = init_repo(tmp_path / "sat")
+            self.put(self.project / ".ai" / "source_root", f"{self.sat}\n")
 
-def set_state(project: Path, **state) -> None:
-    write(project / ".ai" / "foreman_state.json", json.dumps(state))
+    @property
+    def records(self):
+        return self.sat or self.root
 
+    @property
+    def reports(self):
+        return self.records / ".ai" / "reports"
 
-def step_of(root: Path, build: str = BUILD):
-    return build_cycle(root, build).next
+    @property
+    def architect(self):
+        return "Project Architect" if self.sat else "Framework Architect"
 
+    @property
+    def session(self):
+        return f"deltactl session architect --build {self.build}"
 
-def stage_of(root: Path, name: str, build: str = BUILD):
-    return {s.name: s for s in build_cycle(root, build).stages}[name]
+    def put(self, path, text="x\n"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
 
+    def commit(self, repo, message="records"):
+        git(repo, "add", "-A")
+        git(repo, "commit", "--allow-empty", "-m", message)
+        return git(repo, "rev-parse", "HEAD").stdout.strip()
 
-def factory_world(tmp_path: Path, stems=("SD_01_x",)) -> tuple[Path, Path]:
-    """A factory build with every stage done but the close packet."""
-    root = make_root(tmp_path)
-    project = make_build(root, stems=stems)
-    set_state(project, last_processed_milestone=1)
-    write(root / ".ai" / "reports" / f"AR_MODE1_PREREVIEW_{BUILD}.md")
-    for stem in stems:
-        write(
-            project / ".ai" / "reports" / f"GATE_{cycle.gate_report_id(stem)}_OPERATOR_PASS.md",
-            gate_text(),
+    def plan(self, *stems, milestones=1):
+        stems = stems or ("SD_01_x",)
+        directory = self.project / ".ai" / "milestones"
+        for number in range(1, milestones + 1):
+            self.put(directory / f"MILESTONE_{number}.md")
+        for stem in stems:
+            self.put(directory / f"MILESTONE_PLAN_{stem}.md")
+            self.commit(self.project, f"plan: {stem}")
+
+    def hand_edit(self):
+        self.commit(self.project, "plan: review rows")
+
+    def review(self, prefix="AR_MODE1_PREREVIEW"):
+        return self.put(self.reports / f"{prefix}_{self.build}.md")
+
+    def state(self, last=1, **extra):
+        self.put(
+            self.project / ".ai" / "foreman_state.json",
+            json.dumps({"last_processed_milestone": last, **extra}),
         )
-    write(cycle.preconditions_path(root, BUILD))
-    write(root / ".ai" / "reports" / f"AR_MODE2_BUILDREVIEW_{BUILD}.md")
-    return root, project
+
+    def report_path(self, stem="SD_01_x"):
+        if self.sat:
+            return self.reports / f"GATE_{stem}_{self.build}.md"
+        name = f"GATE_{cycle.gate_report_id(stem)}_OPERATOR_PASS.md"
+        return self.project / ".ai" / "reports" / name
+
+    def report(self, stem="SD_01_x", result="PASS", *, accepted=None, rows=()):
+        text = "# gate\n"
+        if result is not None:
+            text += f"**Overall Result:** {result}\n"
+        if accepted is not None:
+            text += f"**Accepted by the Operator:** {accepted}\n"
+        if rows:
+            text += _table(*rows)
+        return self.put(self.report_path(stem), text)
+
+    def golden(self, stem):
+        return self.put(self.records / ".ai" / "_directives" / f"{stem}.golden.md")
+
+    def anchors(self, stem, repo=None):
+        repo = repo or self.records
+        return self.put(repo / ".ai" / "reports" / "anchors" / self.build / f"{stem}.json", "{}\n")
+
+    def brief(self):
+        return self.put(self.reports / f"REVIEW_BRIEF_{self.build}.md")
+
+    def warnings(self, repo=None, build=None):
+        repo = repo or self.records
+        return self.put(repo / ".ai" / "reports" / f"PLAN_WARNINGS_{build or self.build}.md")
+
+    def givens(self, *stems):
+        if self.sat:
+            self.brief()
+        else:
+            self.put(cycle.preconditions_path(self.root, self.build))
+        for stem in stems or ("SD_01_x",):
+            self.golden(stem)
+            self.anchors(stem)
+        self.commit(self.records)
+
+    def close(self, *, extra=""):
+        return self.commit(self.records, f"close\n\nClose-Packet: {self.build}\n{extra}")
+
+    def built(self, *stems):
+        """Planned and built to the last milestone."""
+        self.plan(*stems)
+        self.state()
+
+    def closed(self):
+        self.built()
+        self.review()
+        self.report()
+        self.givens()
+        self.review("AR_MODE2_BUILDREVIEW")
+        self.close()
+
+    def cycle(self):
+        return cycle.build_cycle(self.root, self.build)
+
+    def next(self):
+        return self.cycle().next
+
+    def stage(self, name):
+        return next(stage for stage in self.cycle().stages if stage.name == name)
 
 
-def closed_factory(tmp_path: Path) -> tuple[Path, Path]:
-    root, project = factory_world(tmp_path)
-    trailer_commit(root, f"Close-Packet: {BUILD}")
-    return root, project
+def _expect(step, stage, owner, command):
+    assert (step.stage, step.owner, step.command) == (stage, owner, command), step
 
 
-def sat_world(tmp_path: Path, stems=("Alpha",), closed: bool = True):
-    """A satellite build with every stage done; the close packet only when `closed`."""
-    root = make_root(tmp_path)
-    project = make_build(root, stems=stems)
-    sat = init_repo(tmp_path / "sat")
-    write(project / ".ai" / "source_root", str(sat))
-    set_state(project, last_processed_milestone=1)
-    reports = sat / ".ai" / "reports"
-    write(reports / f"REVIEW_BRIEF_{BUILD}.md")
-    write(reports / f"PLAN_WARNINGS_{BUILD}.md")
-    write(reports / f"AR_MODE1_PREREVIEW_{BUILD}.md")
-    write(reports / f"AR_MODE2_BUILDREVIEW_{BUILD}.md")
-    for stem in stems:
-        write(reports / f"GATE_{stem}_{BUILD}.md", gate_text())
-        write(sat / ".ai" / "_directives" / f"{stem}.golden.md")
-        write(reports / "anchors" / BUILD / f"{stem}.json", "{}")
-    if closed:
-        trailer_commit(sat, f"Close-Packet: {BUILD}")
-    return root, project, sat
+# --- 1, 10: the walk -------------------------------------------------------------------------------
 
 
-def fake_runs(monkeypatch, runs: dict[str, datetime]) -> None:
-    monkeypatch.setattr(cycle, "operator_run_ended", lambda build_dir, stem: runs.get(stem))
+def test_01_and_10_a_factory_build_walks_every_stage(tmp_path):
+    world = World(tmp_path, repo=False)
+    b, fa, session = world.build, "Framework Architect", world.session
+    reports = world.root / ".ai" / "reports"
+    run = f"deltactl run --build {b}"
 
-
-FUTURE = datetime.now(timezone.utc) + timedelta(days=1)
-PAST = datetime.now(timezone.utc) - timedelta(days=1)
-
-
-# --- contract 4.1 (1): one build walked through every stage ---------------------------------------
-
-
-def test_walk_every_stage_names_the_owner_command_and_stage(tmp_path):
-    root = make_root(tmp_path)
-    project = root / "data" / BUILD
-    project.mkdir()
-    seen = []
-
-    def check(owner, stage, command=None, action_has=None):
-        step = step_of(root)
-        seen.append(step)
-        assert step.owner == owner
-        assert step.stage == stage
-        if command is not None:
-            assert step.command == command
-        if action_has:
-            assert action_has in step.action
-        return step
-
-    check(OPERATOR, "scaffold", f"deltactl init {BUILD}")
-    init_repo(project)
-    check(OPERATOR, "plan", f"deltactl plan --directive <directive> ... --build {BUILD}")
-    ms = project / ".ai" / "milestones"
-    for n in (1, 2):
-        write(ms / f"MILESTONE_{n}.md")
-    write(ms / "MILESTONE_PLAN_SD_01_x.md")
-    check(ARCHITECT, "plan review", f"deltactl session architect --build {BUILD}", f"PLAN_WARNINGS_{BUILD}.md")
-    commit_file(project, "ms.txt", "1", "plan: hand edit")
-    check(
-        REVIEWER,
-        "plan review",
-        f"deltactl session reviewer --plan {BUILD}",
-        "of the edited plan",
+    _expect(world.next(), "scaffold", "Operator", f"deltactl init {b}")
+    init_repo(world.project)
+    _expect(
+        world.next(), "plan", "Operator", f"deltactl plan --directive <directive> ... --build {b}"
     )
-    report = write(root / ".ai" / "reports" / f"AR_MODE1_PREREVIEW_{BUILD}.md")
-    set_mtime(report, 1000)
-    step = check(ARCHITECT, "plan review", f"deltactl session architect --build {BUILD}")
+
+    world.plan("SD_01_x", milestones=2)
+    step = world.next()
+    _expect(step, "plan review", fa, session)
+    assert f"PLAN_WARNINGS_{b}.md" in step.action
+
+    world.hand_edit()
+    step = world.next()
+    _expect(step, "plan review", "Adversarial Reviewer", f"deltactl session reviewer --plan {b}")
+    assert "of the edited plan" in step.action
+
+    review = world.review()
+    step = world.next()
+    _expect(step, "plan review", fa, session)
     assert step.action == (
-        f"disposition the Mode-1 review's findings ({report.name}); the run is then the "
-        f"Operator's (`deltactl run --build {BUILD}`)"
+        f"disposition the Mode-1 review's findings (AR_MODE1_PREREVIEW_{b}.md); the run is then "
+        f"the Operator's (`{run}`)"
     )
-    set_mtime(report, -1000)
-    check(OPERATOR, "build", f"deltactl run --build {BUILD}")
-    set_state(project, last_processed_milestone=1, operator_review={"milestone": 1, "summary": "why"})
-    step = check(ARCHITECT, "build", f"deltactl session architect --build {BUILD}")
+    assert world.stage("plan review").status == "done"
+
+    os.utime(review, (_LONG_AGO, _LONG_AGO))
+    _expect(world.next(), "build", "Operator", run)
+
+    world.state(0, operator_review={"milestone": 1, "summary": "look here"})
+    step = world.next()
+    _expect(step, "build", fa, session)
     assert step.action == (
-        "disposition the operator-review pause at milestone 1: why — resuming is then the "
-        f"Operator's (`deltactl run --build {BUILD}`)"
+        "disposition the operator-review pause at milestone 1: look here — resuming is then the "
+        f"Operator's (`{run}`)"
     )
-    assert "deltactl run" not in step.command
-    set_state(project, last_processed_milestone=1)
-    check(OPERATOR, "build", f"deltactl run --build {BUILD}")
-    set_state(project, last_processed_milestone=2)
-    step = check(INTEGRATION, "gates", f"deltactl session integration --build {BUILD}")
+
+    world.state(1)
+    _expect(world.next(), "build", "Operator", run)
+
+    world.state(2)
+    step = world.next()
+    _expect(step, "gates", "Integration Engineer", f"deltactl session integration --build {b}")
     assert step.action == "the §7.2 gate span (preflight, every directive's gate, cleanup)"
-    gate = write(project / ".ai" / "reports" / "GATE_SD01_OPERATOR_PASS.md", gate_text("FAIL"))
-    check(INTEGRATION, "gates")
-    assert "SD01 FAIL" in stage_of(root, "gates").evidence
-    write(gate, gate_text("PASS"))
-    precondition = cycle.preconditions_path(root, BUILD)
-    check(
-        ARCHITECT,
-        "givens",
-        f"deltactl session architect --build {BUILD}",
-        f"{precondition} (the Framework Architect's precondition record)",
+
+    world.report(result="FAIL")
+    _expect(world.next(), "gates", fa, session)
+    assert world.stage("gates").evidence == "SD01 FAIL"
+
+    world.report()
+    world.golden("SD_01_x")
+    preconditions = f"{reports}/PRECONDITIONS_{b}.md"
+    step = world.next()
+    _expect(step, "givens", fa, session)
+    assert step.action == (
+        f"write the givens the build review needs: {preconditions} (the Framework Architect's "
+        "precondition record); anchors for SD_01_x (deltactl eval anchors --directive SD_01_x "
+        f"--build {b})"
     )
-    write(precondition)
-    write(root / ".ai" / "_directives" / "SD_01_x.golden.md")
-    check(
-        ARCHITECT,
-        "givens",
-        None,
-        f"anchors for SD_01_x (deltactl eval anchors --directive SD_01_x --build {BUILD})",
+
+    world.givens()
+    _expect(
+        world.next(), "build review", "Adversarial Reviewer", f"deltactl session reviewer --build {b}"
     )
-    write(root / ".ai" / "reports" / "anchors" / BUILD / "SD_01_x.json", "{}")
-    check(REVIEWER, "build review", f"deltactl session reviewer --build {BUILD}")
-    write(root / ".ai" / "reports" / f"AR_MODE2_BUILDREVIEW_{BUILD}.md")
-    check(ARCHITECT, "close packet", f"deltactl session architect --build {BUILD}")
-    trailer_commit(root, f"Close-Packet: {BUILD}")
-    step = check(OPERATOR, "closed")
-    assert step.action == "the cycle is closed: promote the build into a new framework root, or plan the next build"
-    assert step.command == f"deltactl promote build --from data/{BUILD} --to <new framework root>"
-    assert all(s.stage for s in seen)
-    for s in seen:
-        if s.owner == ARCHITECT and s.stage != "closed":
-            assert s.command == f"deltactl session architect --build {BUILD}"
+    world.review("AR_MODE2_BUILDREVIEW")
+    _expect(world.next(), "close packet", fa, session)
+
+    world.close()
+    result = world.cycle()
+    assert [stage.status for stage in result.stages] == ["done"] * 8
+    _expect(
+        result.next,
+        "closed",
+        "Operator",
+        f"deltactl promote build --from data/{b} --to <new framework root>",
+    )
+    assert result.next.action == (
+        "the cycle is closed: promote the build into a new framework root, or plan the next build"
+    )
 
 
-# --- (2), (3): the plan review's status; what shows a build started -------------------------------
+# --- 2-9, 11 ---------------------------------------------------------------------------------------
 
 
-def test_review_not_run_before_the_build_is_skipped_and_never_next(tmp_path):
-    root, project = factory_world(tmp_path)
-    (root / ".ai" / "reports" / f"AR_MODE1_PREREVIEW_{BUILD}.md").unlink()
-    assert stage_of(root, "plan review").status == "skipped"
-    assert step_of(root).stage == "close packet"
-    trailer_commit(root, f"Close-Packet: {BUILD}")
-    assert stage_of(root, "plan review").status == "skipped"
-    assert step_of(root).stage == "closed"
+def test_02_a_plan_review_not_run_before_the_build_is_skipped(tmp_path):
+    world = World(tmp_path)
+    world.built()
+    assert world.stage("plan review").status == "skipped"
+    assert world.next().stage == "gates"
+
+    world.report()
+    world.givens()
+    world.review("AR_MODE2_BUILDREVIEW")
+    world.close()
+    assert world.next().stage == "closed"
 
 
-def test_review_with_report_is_done_while_findings_await_disposition(tmp_path):
-    root = make_root(tmp_path)
-    make_build(root)
-    write(root / ".ai" / "reports" / f"AR_MODE1_PREREVIEW_{BUILD}.md")
-    assert stage_of(root, "plan review").status == "done"
-    assert step_of(root).stage == "plan review"
+def test_02_a_plan_review_that_ran_reads_done(tmp_path):
+    world = World(tmp_path)
+    world.plan()
+    world.review()
+    assert world.stage("plan review").status == "done"
+    assert world.next().stage == "plan review"
 
-
-def test_review_stays_done_on_a_superseded_build(tmp_path):
-    root, _ = factory_world(tmp_path)
-    trailer_commit(root, f"Close-Packet: {BUILD}", "Superseded-By: n")
-    assert stage_of(root, "plan review").status == "done"
+    world.close(extra="Superseded-By: b2")
+    assert world.stage("plan review").status == "done"
 
 
 @pytest.mark.parametrize(
-    "name, started",
+    ("name", "started"),
     [
         ("claude_code_events.jsonl", False),
         ("notes.jsonl", False),
-        ("0b5d1c2e-7a3f-4c11-9d2e-5f6a7b8c9d0e.jsonl", True),
+        (f"{_THREAD}.jsonl", True),
     ],
 )
-def test_build_started_by_a_uuid_jsonl_alone(tmp_path, name, started):
-    root = make_root(tmp_path)
-    project = make_build(root)
-    write(project / ".claude" / name)
-    assert build_cycle(root, BUILD).started is started
+def test_03_only_a_thread_log_shows_a_build_started(tmp_path, name, started):
+    world = World(tmp_path)
+    world.plan()
+    world.put(world.project / ".claude" / name)
 
+    assert world.cycle().started is started
+    assert world.stage("plan review").status == ("skipped" if started else "todo")
 
-def test_a_uuid_jsonl_in_a_subdirectory_is_not_a_start(tmp_path):
-    root = make_root(tmp_path)
-    project = make_build(root)
-    write(project / ".claude" / "sub" / "0b5d1c2e-7a3f-4c11-9d2e-5f6a7b8c9d0e.jsonl")
-    assert build_cycle(root, BUILD).started is False
 
+def test_04_review_reports_takes_a_later_round_and_not_a_longer_build(tmp_path):
+    for name in ("AR_MODE1_PREREVIEW_b1_2.md", "AR_MODE1_PREREVIEW_b1.md",
+                 "AR_MODE1_PREREVIEW_b10.md"):
+        (tmp_path / name).write_text("x")
 
-def test_foreman_state_shows_started(tmp_path):
-    root = make_root(tmp_path)
-    project = make_build(root)
-    assert build_cycle(root, BUILD).started is False
-    set_state(project, last_processed_milestone=0)
-    assert build_cycle(root, BUILD).started is True
+    found = cycle.review_reports(tmp_path, "AR_MODE1_PREREVIEW", "b1")
 
-
-# --- (4)-(6): the pure helpers --------------------------------------------------------------------
-
-
-def test_review_reports_takes_a_round_and_not_a_longer_build(tmp_path):
-    d = tmp_path / "r"
-    for name in ("AR_MODE1_PREREVIEW_b.md", "AR_MODE1_PREREVIEW_b_r2.md", "AR_MODE1_PREREVIEW_b0.md", "AR_MODE2_BUILDREVIEW_b.md"):
-        write(d / name)
-    found = cycle.review_reports(d, "AR_MODE1_PREREVIEW", "b")
-    assert [p.name for p in found] == ["AR_MODE1_PREREVIEW_b.md", "AR_MODE1_PREREVIEW_b_r2.md"]
-    assert cycle.review_reports(tmp_path / "none", "AR_MODE1_PREREVIEW", "b") == []
-
-
-def test_review_reports_escapes_the_build_name(tmp_path):
-    d = tmp_path / "r"
-    write(d / "AR_MODE1_PREREVIEW_a.b.md")
-    write(d / "AR_MODE1_PREREVIEW_axb.md")
-    assert [p.name for p in cycle.review_reports(d, "AR_MODE1_PREREVIEW", "a.b")] == ["AR_MODE1_PREREVIEW_a.b.md"]
-
-
-def test_close_packet_matches_the_build_exactly(tmp_path):
-    root = make_root(tmp_path)
-    trailer_commit(root, f"Close-Packet: {BUILD}0")
-    git(root, "commit", "--allow-empty", "-m", f"mentions Close-Packet: {BUILD} in prose only")
-    assert cycle.close_packet_committed(root, BUILD) is False
-    trailer_commit(root, f"Close-Packet: {BUILD}")
-    assert cycle.close_packet_committed(root, BUILD) is True
-
-
-def test_close_packet_matches_one_of_two_values(tmp_path):
-    root = make_root(tmp_path)
-    trailer_commit(root, "Close-Packet: other", f"Close-Packet: {BUILD}")
-    assert cycle.close_packet_committed(root, BUILD) is True
-
-
-@pytest.mark.parametrize(
-    "stem, expected",
-    [
-        ("SD_03a_Planning_Engine", "SD03a"),
-        ("SD_01_Core", "SD01"),
-        ("SD_12_x", "SD12"),
-        ("DeltaConsoleCore", "DeltaConsoleCore"),
-        ("SD_xx_y", "SD_xx_y"),
-    ],
-)
-def test_gate_report_id(stem, expected):
-    assert cycle.gate_report_id(stem) == expected
-
-
-def test_gate_report_id_is_the_report_a_discovered_script_names():
-    script = GateScript(path=Path("verify_sd03a_planning_engine.py"), num=3, suffix="a")
-    assert script.report_name == f"GATE_{cycle.gate_report_id('SD_03a_Planning_Engine')}_OPERATOR_PASS.md"
-    assert "SD03A" not in script.report_name
-
-
-# --- (7): read-only -------------------------------------------------------------------------------
-
-
-def _snapshot(root: Path):
-    return sorted(
-        (str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in root.rglob("*") if p.is_file()
-    )
-
-
-def test_next_writes_nothing(tmp_path, capsys):
-    root, _ = closed_factory(tmp_path)
-    before = _snapshot(root)
-    assert cycle.cmd_next(root, BUILD) == 0
-    assert capsys.readouterr().out
-    assert _snapshot(root) == before
-
-
-# --- (12): supersession ---------------------------------------------------------------------------
-
-
-def test_superseded_build_ends_with_the_operators_next(tmp_path):
-    root = make_root(tmp_path)
-    make_build(root)
-    trailer_commit(root, f"Close-Packet: {BUILD}", "Superseded-By: n")
-    result = build_cycle(root, BUILD)
-    assert result.stages[-1] == cycle.Stage("superseded", "done", "Superseded-By: n")
-    assert not [s for s in result.stages if s.status == "todo"]
-    by_name = {st.name: st.status for st in result.stages}
-    assert by_name["gates"] == "skipped" and by_name["close packet"] == "done"
-    assert result.next == cycle.NextStep(
-        OPERATOR, f"none: the cycle ended, {BUILD} was superseded by n", "deltactl next --build n", stage="superseded"
-    )
-
-
-def test_superseded_by_on_another_builds_commit_does_not_apply(tmp_path):
-    root = make_root(tmp_path)
-    make_build(root)
-    trailer_commit(root, "Close-Packet: other", "Superseded-By: n")
-    assert step_of(root).stage == "plan review"
-    assert cycle.superseded_by(root, BUILD) is None
-
-
-def test_two_close_packets_in_one_commit_close_and_supersede(tmp_path):
-    root = make_root(tmp_path)
-    trailer_commit(root, "Close-Packet: other", f"Close-Packet: {BUILD}", "Superseded-By: n")
-    assert cycle.superseded_by(root, BUILD) == "n"
-
-
-def test_a_later_close_without_superseded_by_leaves_it_superseded(tmp_path):
-    root = make_root(tmp_path)
-    trailer_commit(root, f"Close-Packet: {BUILD}", "Superseded-By: n")
-    trailer_commit(root, f"Close-Packet: {BUILD}")
-    assert cycle.superseded_by(root, BUILD) == "n"
-
-
-def test_superseded_leaves_done_stages_done(tmp_path):
-    root, _ = factory_world(tmp_path)
-    trailer_commit(root, f"Close-Packet: {BUILD}", "Superseded-By: n")
-    done = {s.name: s.status for s in build_cycle(root, BUILD).stages}
-    assert done["build"] == "done" and done["close packet"] == "done"
-
-
-# --- (13): a satellite build ----------------------------------------------------------------------
-
-
-def test_satellite_walk_names_the_project_architect(tmp_path):
-    root = make_root(tmp_path)
-    project = make_build(root)
-    sat = init_repo(tmp_path / "sat")
-    write(project / ".ai" / "source_root", str(sat))
-    reports = sat / ".ai" / "reports"
-    architect = f"deltactl session architect --build {BUILD}"
-
-    step = step_of(root)
-    assert (step.owner, step.stage, step.command) == (PROJECT_ARCHITECT, "plan review", architect)
-    write(reports / f"REVIEW_BRIEF_{BUILD}.md")
-    write(reports / f"PLAN_WARNINGS_{BUILD}.md")
-    step = step_of(root)
-    assert (step.owner, step.command) == (REVIEWER, f"deltactl session reviewer --plan {BUILD}")
-    report = write(reports / f"AR_MODE1_PREREVIEW_{BUILD}.md")
-    step = step_of(root)
-    assert (step.owner, step.stage, step.command) == (PROJECT_ARCHITECT, "plan review", architect)
-    assert step.action == (
-        f"disposition the Mode-1 review's findings ({report}); the run is then the "
-        f"Operator's (`deltactl run --build {BUILD}`)"
-    )
-    set_state(project, last_processed_milestone=1, operator_review={"milestone": 1, "summary": "s"})
-    step = step_of(root)
-    assert (step.owner, step.stage, step.command) == (PROJECT_ARCHITECT, "build", architect)
-    assert step.action.startswith("disposition the operator-review pause at milestone 1: s — resuming")
-    set_state(project, last_processed_milestone=1)
-    step = step_of(root)
-    assert (step.owner, step.stage, step.command) == (PROJECT_ARCHITECT, "gates", architect)
-    assert step.action == (
-        "the §7.2 gate span on the host (preflight, each directive's gate scripts through "
-        "`deltactl gate run`, cleanup), one report per directive at "
-        f"{sat}/.ai/reports/GATE_<directive>_{BUILD}.md"
-    )
-    write(reports / f"GATE_SD_01_x_{BUILD}.md", gate_text())
-    write(sat / ".ai" / "_directives" / "SD_01_x.golden.md")
-    step = step_of(root)
-    assert (step.owner, step.stage, step.command) == (PROJECT_ARCHITECT, "givens", architect)
-    assert "anchors for SD_01_x" in step.action
-    write(reports / "anchors" / BUILD / "SD_01_x.json", "{}")
-    step = step_of(root)
-    assert (step.owner, step.stage, step.command) == (REVIEWER, "build review", f"deltactl session reviewer --build {BUILD}")
-    write(reports / f"AR_MODE2_BUILDREVIEW_{BUILD}.md")
-    assert step_of(root).stage == "close packet"
-    trailer_commit(sat, f"Close-Packet: {BUILD}")
-    step = step_of(root)
-    assert (step.owner, step.stage) == (PROJECT_ARCHITECT, "closed")
-    assert step.action == (
-        f"the cycle is closed: promote the build into the satellite {sat} (its dry run, then "
-        "without --dry-run), or plan the next build"
-    )
-    assert step.command == f"deltactl promote satellite --build {BUILD} --repo {sat} --dry-run"
-
-
-def _sat_unreviewed(tmp_path, *, edit: bool = False, brief: bool = True, record: bool = True):
-    root = make_root(tmp_path)
-    project = make_build(root)
-    sat = init_repo(tmp_path / "sat")
-    write(project / ".ai" / "source_root", str(sat))
-    reports = sat / ".ai" / "reports"
-    if brief:
-        write(reports / f"REVIEW_BRIEF_{BUILD}.md")
-    if record:
-        write(reports / f"PLAN_WARNINGS_{BUILD}.md")
-    if edit:
-        commit_file(project, "ms.txt", "1", "plan: hand edit")
-    return root, project, sat
-
-
-def test_satellite_hand_edit_without_the_brief_stays_the_project_architects(tmp_path):
-    root, _, sat = _sat_unreviewed(tmp_path, edit=True, brief=False, record=False)
-    step = step_of(root)
-    assert (step.owner, step.stage) == (PROJECT_ARCHITECT, "plan review")
-    assert f"REVIEW_BRIEF_{BUILD}.md" in step.action
-
-
-def test_satellite_record_without_the_brief_stays_the_project_architects(tmp_path):
-    root, _, sat = _sat_unreviewed(tmp_path, brief=False)
-    step = step_of(root)
-    assert (step.owner, step.stage) == (PROJECT_ARCHITECT, "plan review")
-    assert f"REVIEW_BRIEF_{BUILD}.md" in step.action
-
-
-def test_satellite_plan_review_with_the_brief_is_the_reviewers(tmp_path):
-    root, _, sat = _sat_unreviewed(tmp_path)
-    step = step_of(root)
-    assert (step.owner, step.command) == (REVIEWER, f"deltactl session reviewer --plan {BUILD}")
-    assert f"{sat}/.ai/reports/REVIEW_BRIEF_{BUILD}.md" in step.action
-    assert f"{sat}/.ai/reports/AR_MODE1_PREREVIEW_{BUILD}.md" in step.action
-    assert str(root / ".ai") not in step.action
-
-
-def test_satellite_build_review_names_the_brief_and_its_report(tmp_path):
-    root, _, sat = sat_world(tmp_path, closed=False)
-    (sat / ".ai" / "reports" / f"AR_MODE2_BUILDREVIEW_{BUILD}.md").unlink()
-    step = step_of(root)
-    assert (step.owner, step.command) == (REVIEWER, f"deltactl session reviewer --build {BUILD}")
-    assert f"{sat}/.ai/reports/REVIEW_BRIEF_{BUILD}.md" in step.action
-    assert f"{sat}/.ai/reports/AR_MODE2_BUILDREVIEW_{BUILD}.md" in step.action
-    assert str(root / ".ai") not in step.action
-
-
-@pytest.mark.parametrize(
-    "name, stage",
-    [
-        ("AR_MODE1_PREREVIEW", "plan review"),
-        ("AR_MODE2_BUILDREVIEW", "build review"),
-    ],
-)
-def test_satellite_ignores_a_review_at_the_framework_root(tmp_path, name, stage):
-    root, project, sat = sat_world(tmp_path)
-    mine = sat / ".ai" / "reports" / f"{name}_{BUILD}.md"
-    mine.unlink()
-    write(root / ".ai" / "reports" / mine.name)
-    if stage == "plan review":
-        (project / ".ai" / "foreman_state.json").unlink()  # a started build skips the review
-    assert stage_of(root, stage).status == "todo"
-    write(mine)
-    assert stage_of(root, stage).status == "done"
-
-
-def test_satellite_ignores_the_anchors_records_at_the_framework_root(tmp_path):
-    root, _, sat = sat_world(tmp_path)
-    record = sat / ".ai" / "reports" / "anchors" / BUILD / "Alpha.json"
-    write(root / ".ai" / "reports" / "anchors" / BUILD / "Alpha.json", "{}")
-    record.unlink()
-    assert stage_of(root, "givens").status == "todo"
-    write(record, "{}")
-    assert stage_of(root, "givens").status == "done"
-
-
-def test_satellite_ignores_a_close_packet_at_the_framework_root(tmp_path):
-    root, _, sat = sat_world(tmp_path, closed=False)
-    trailer_commit(root, f"Close-Packet: {BUILD}")
-    assert stage_of(root, "close packet").status == "todo"
-    trailer_commit(sat, f"Close-Packet: {BUILD}")
-    assert stage_of(root, "close packet").status == "done"
-
-
-def test_a_build_reads_the_satellite_its_record_names(tmp_path):
-    root = make_root(tmp_path)
-    project = make_build(root)
-    one = init_repo(tmp_path / "one")
-    two = init_repo(tmp_path / "two")
-    for sat in (one, two):
-        write(sat / ".ai" / "reports" / f"REVIEW_BRIEF_{BUILD}.md")
-        write(sat / ".ai" / "reports" / f"PLAN_WARNINGS_{BUILD}.md")
-    write(project / ".ai" / "source_root", str(one))
-    assert (step_of(root).owner, step_of(root).stage) == (REVIEWER, "plan review")
-    for f in (one, two):
-        (f / ".ai" / "reports" / f"PLAN_WARNINGS_{BUILD}.md").unlink()
-    assert step_of(root).owner == PROJECT_ARCHITECT
-    write(two / ".ai" / "reports" / f"PLAN_WARNINGS_{BUILD}.md")
-    assert step_of(root).owner == PROJECT_ARCHITECT
-
-
-def test_a_replicated_project_architect_persona_is_no_satellite_record(tmp_path):
-    root = make_root(tmp_path)
-    project = make_build(root)
-    write(project / "blueprints" / "personas" / "PROJECT_ARCHITECT.md")
-    assert step_of(root).owner == ARCHITECT
-
-
-def test_a_record_makes_a_satellite_build_even_with_a_compose_file(tmp_path):
-    root, project, sat = _sat_unreviewed(tmp_path)
-    write(project / "docker-compose.yml")
-    assert step_of(root).owner == REVIEWER
-    (sat / ".ai" / "reports" / f"PLAN_WARNINGS_{BUILD}.md").unlink()
-    assert step_of(root).owner == PROJECT_ARCHITECT
-
-
-def test_no_record_with_the_console_persona_is_the_console_roots_satellite(tmp_path, monkeypatch):
-    console = init_repo(tmp_path / "console")
-    monkeypatch.setattr("delta_console.build_records.console_root", lambda: console)
-    root = make_root(tmp_path)
-    project = make_build(root)
-    write(project / "blueprints" / "personas" / "CONSOLE_ARCHITECT.md")
-    assert step_of(root).owner == PROJECT_ARCHITECT
-    write(project / "docker-compose.yml")
-    assert step_of(root).owner == ARCHITECT
-
-
-def test_satellite_givens_are_the_planned_directives_alone(tmp_path):
-    root, _, sat = sat_world(tmp_path)
-    write(sat / ".ai" / "_directives" / "Unplanned.golden.md")
-    assert stage_of(root, "givens").status == "done"
-    record = sat / ".ai" / "reports" / "anchors" / BUILD / "Alpha.json"
-    record.unlink()
-    assert stage_of(root, "givens").evidence == "1 missing"
-    assert step_of(root).action.endswith(
-        f"anchors for Alpha (deltactl eval anchors --directive Alpha --build {BUILD} "
-        f"--directives-dir {sat}/.ai/_directives)"
-    )
-    write(record, "{}")
-    (sat / ".ai" / "reports" / f"REVIEW_BRIEF_{BUILD}.md").unlink()
-    assert cycle.missing_satellite_givens(BUILD, sat, ["Alpha"]) == [
-        f"{sat}/.ai/reports/REVIEW_BRIEF_{BUILD}.md (the Project Architect's review brief)"
+    assert [path.name for path in found] == [
+        "AR_MODE1_PREREVIEW_b1.md",
+        "AR_MODE1_PREREVIEW_b1_2.md",
     ]
 
 
-def test_a_blank_source_record_is_no_satellite(tmp_path):
-    root = make_root(tmp_path)
-    project = make_build(root)
-    write(project / ".ai" / "source_root", "  \n")
-    write(project / "docker-compose.yml")
-    assert step_of(root).owner == ARCHITECT
+def test_05_the_close_packet_trailer_matches_exactly(tmp_path):
+    world = World(tmp_path)
+    world.commit(world.root, "close\n\nClose-Packet: b10")
+    world.commit(world.root, "a message naming Close-Packet: b1 and no trailer\n\nend.")
+
+    assert not cycle.close_packet_committed(world.root, "b1")
+    assert world.stage("close packet").status == "todo"
+    world.close()
+    assert cycle.close_packet_committed(world.root, "b1")
 
 
-# --- (14): see test_gate_report_id_is_the_report_a_discovered_script_names ------------------------
-# --- (15): the warnings record --------------------------------------------------------------------
+def test_05_a_comma_in_one_close_packet_value_closes_neither_build(tmp_path):
+    world = World(tmp_path)
+    world.commit(world.root, "close\n\nClose-Packet: b1, b2")
+    assert not cycle.close_packet_committed(world.root, "b1")
+    assert not cycle.close_packet_committed(world.root, "b2")
+
+    world.commit(world.root, "close\n\nClose-Packet: b0\nClose-Packet: b1")
+    assert cycle.close_packet_committed(world.root, "b1")
 
 
-def test_warnings_record_moves_the_review_to_the_reviewer(tmp_path):
-    root = make_root(tmp_path)
-    make_build(root)
-    write(root / ".ai" / "reports" / f"PLAN_WARNINGS_{BUILD}.md")
-    step = step_of(root)
-    assert (step.owner, step.stage) == (REVIEWER, "plan review")
+def test_a_git_that_times_out_ends_next_and_never_a_finished_run(tmp_path, monkeypatch, capsys):
+    world = World(tmp_path)
+    world.built()
+
+    def slow(repo, args, run):
+        raise subprocess.TimeoutExpired(["git", *args], cycle._GIT_TIMEOUT_SECONDS)
+
+    monkeypatch.setattr(cycle, "_git", slow)
+
+    assert main(["--framework-root", str(world.root), "next", "--build", "b1"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "timed out after 10 seconds" in captured.err
+
+    first, second = cycle.next_report(world.root, "b1")
+    assert first.startswith("next step not read: ") and "timed out" in first
+    assert second == "  deltactl next --build b1"
+
+
+@pytest.mark.parametrize(
+    ("stem", "report_id"),
+    [("SD_03a_thing", "SD03a"), ("SD_01_thing", "SD01"), ("DeltaConsoleCore", "DeltaConsoleCore")],
+)
+def test_06_gate_report_id(stem, report_id):
+    assert cycle.gate_report_id(stem) == report_id
+
+
+def _files(root):
+    return {
+        str(path): (path.stat().st_mtime_ns, path.stat().st_size)
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+def test_07_next_writes_nothing(tmp_path, capsys):
+    world = World(tmp_path)
+    world.closed()
+    before = _files(world.root)
+
+    assert main(["next", "--framework-root", str(world.root), "--build", "b1"]) == 0
+
+    assert _files(world.root) == before
+    assert capsys.readouterr().out.startswith("=== deltactl next — b1\n")
+
+
+def test_08_next_defaults_to_the_session_build(tmp_path, capsys):
+    world = World(tmp_path)
+    world.put(Path(".delta") / "session.json", '{"project": "b1"}')
+
+    assert main(["next", "--framework-root", str(world.root)]) == 0
+
+    assert "=== deltactl next — b1" in capsys.readouterr().out
+
+
+def test_27_and_08_no_build_and_no_session_exits_2(tmp_path, capsys):
+    world = World(tmp_path)
+
+    assert main(["next", "--framework-root", str(world.root)]) == 2
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error: no build — pass --build or run `deltactl plan` first" in captured.err
+
+
+def _fake_boundary(monkeypatch, run_script):
+    async def compose_up(target, echo):
+        raise AssertionError("no container in this test")
+
+    monkeypatch.setattr(workflows, "compose_up", compose_up)
+    monkeypatch.setattr(workflows, "preflight_flag", lambda root, key: "--build")
+    monkeypatch.setattr(workflows, "run_script", run_script)
+    monkeypatch.setattr(workflows, "NEXT_REPORT", cycle.next_report)
+
+
+@pytest.mark.parametrize(
+    ("code", "extra", "owner"),
+    [
+        (0, {}, "Integration Engineer"),
+        (2, {"operator_review": {"milestone": 1, "summary": "s"}}, "Framework Architect"),
+        (1, {}, None),
+    ],
+)
+async def test_09_run_prints_the_report_after_exit_0_and_2(
+    tmp_path, monkeypatch, capsys, code, extra, owner
+):
+    world = World(tmp_path)
+    world.plan()
+
+    async def run_script(root, key, args, on_line):
+        world.state(1, **extra)
+        return code
+
+    _fake_boundary(monkeypatch, run_script)
+
+    assert await workflows.cmd_run("b1", "t1", world.root) == code
+
+    out = capsys.readouterr().out
+    if owner is None:
+        assert "deltactl next" not in out
+    else:
+        assert "=== deltactl next — b1" in out
+        assert f"Next — {owner}: " in out
+
+
+async def test_09_plan_ends_with_the_report(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "plain"
+    project = init_repo(root / "data" / "b1")
+    (root / "d.md").write_text("directive\n")
+
+    async def run_script(at, key, args, on_line):
+        (project / ".ai" / "milestones").mkdir(parents=True)
+        (project / ".ai" / "milestones" / "MILESTONE_1.md").write_text("m\n")
+        return 0
+
+    _fake_boundary(monkeypatch, run_script)
+
+    assert await workflows.cmd_plan(["d.md"], "b1", root) == 0
+
+    out = capsys.readouterr().out
+    assert "=== deltactl next — b1" in out
+    assert "Next: deltactl run" not in out
+
+
+@pytest.mark.parametrize("name", ["afile", "nothing"])
+def test_11_a_name_with_no_directory_is_refused_naming_the_builds(tmp_path, capsys, name):
+    world = World(tmp_path)
+    world.put(world.root / "data" / "afile")
+
+    assert main(["next", "--framework-root", str(world.root), "--build", name]) == 2
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"data/{name}" in captured.err
+    assert "Builds here: b1." in captured.err
+    assert f"deltactl init {name}" in captured.err
+
+
+# --- 12: superseded --------------------------------------------------------------------------------
+
+
+def test_12_a_superseding_commit_ends_the_cycle(tmp_path):
+    world = World(tmp_path)
+    world.plan()
+    world.commit(world.root, "c\n\nClose-Packet: other\nClose-Packet: b1\nSuperseded-By: b2")
+
+    result = world.cycle()
+
+    _expect(result.next, "superseded", "Operator", "deltactl next --build b2")
+    assert result.next.action == "none: the cycle ended, b1 was superseded by b2"
+    assert result.stages[-1].name == "superseded"
+    assert "todo" not in [stage.status for stage in result.stages]
+    assert world.stage("build").status == "skipped"
+
+    world.close()  # a later close of b1 with no successor leaves it superseded
+    assert world.next().command == "deltactl next --build b2"
+
+
+def test_12_another_builds_successor_does_not_apply(tmp_path):
+    world = World(tmp_path)
+    world.commit(world.root, "c\n\nClose-Packet: other\nSuperseded-By: b2")
+    world.close()
+
+    assert "superseded" not in [stage.name for stage in world.cycle().stages]
+
+
+# --- 13: a satellite build -------------------------------------------------------------------------
+
+
+def test_13a_b_d_e_a_satellite_build_walks_every_stage(tmp_path):
+    world = World(tmp_path, satellite=True)
+    b, pa, session = world.build, "Project Architect", world.session
+    report = f"{world.reports}/AR_MODE1_PREREVIEW_{b}.md"
+    brief = f"{world.reports}/REVIEW_BRIEF_{b}.md"
+    run = f"deltactl run --build {b}"
+    world.plan("Alpha", milestones=1)
+
+    world.hand_edit()
+    step = world.next()  # (b): dispositioned by a hand-edit, the brief absent
+    _expect(step, "plan review", pa, session)
+    assert brief in step.action
+
+    world.brief()
+    world.commit(world.sat)
+    step = world.next()  # (d)
+    _expect(step, "plan review", "Adversarial Reviewer", f"deltactl session reviewer --plan {b}")
+    assert brief in step.action and report in step.action
+    assert str(world.root / ".ai") not in step.action
+
+    review = world.review()
+    step = world.next()
+    _expect(step, "plan review", pa, session)
+    assert step.action == (
+        f"disposition the Mode-1 review's findings ({report}); the run is then the Operator's "
+        f"(`{run}`)"
+    )
+
+    os.utime(review, (_LONG_AGO, _LONG_AGO))
+    world.state(0, operator_review={"milestone": 1, "summary": "s"})
+    step = world.next()
+    _expect(step, "build", pa, session)
+    assert step.action == (
+        f"disposition the operator-review pause at milestone 1: s — resuming is then the "
+        f"Operator's (`{run}`)"
+    )
+
+    world.state(1)
+    step = world.next()
+    _expect(step, "gates", pa, session)
+    assert step.action == (
+        "the §7.2 gate span on the host (preflight, each directive's gate scripts through "
+        "`deltactl gate run`, cleanup), one report per directive at "
+        f"{world.sat}/.ai/reports/GATE_<directive>_{b}.md"
+    )
+
+    world.report("Alpha")
+    world.golden("Alpha")
+    world.anchors("Alpha")
+    world.commit(world.sat)
+    world.review("AR_MODE2_BUILDREVIEW").unlink()
+    step = world.next()  # (e)
+    _expect(step, "build review", "Adversarial Reviewer", f"deltactl session reviewer --build {b}")
+    assert brief in step.action
+    assert f"{world.reports}/AR_MODE2_BUILDREVIEW_{b}.md" in step.action
+
+    world.review("AR_MODE2_BUILDREVIEW")
+    _expect(world.next(), "close packet", pa, session)
+    world.close()
+    step = world.next()
+    _expect(
+        step, "closed", pa, f"deltactl promote satellite --build {b} --repo {world.sat} --dry-run"
+    )
+    assert step.action == (
+        f"the cycle is closed: promote the build into the satellite {world.sat} (its dry run, "
+        "then without --dry-run), or plan the next build"
+    )
+
+
+def test_13c_dispositioned_by_the_record_alone_still_needs_the_brief(tmp_path):
+    world = World(tmp_path, satellite=True)
+    world.plan("Alpha")
+    world.warnings()
+    world.commit(world.sat)
+
+    step = world.next()
+
+    assert step.owner == "Project Architect"
+    assert "REVIEW_BRIEF_b1.md" in step.action
+
+
+@pytest.mark.parametrize(
+    ("prefix", "stage"),
+    [("AR_MODE1_PREREVIEW", "plan review"), ("AR_MODE2_BUILDREVIEW", "build review")],
+)
+def test_13f_g_a_framework_root_review_does_not_count(tmp_path, prefix, stage):
+    world = World(tmp_path, satellite=True)
+    world.plan("Alpha")
+    world.put(world.root / ".ai" / "reports" / f"{prefix}_b1.md")
+    assert world.stage(stage).status == "todo"
+
+    world.review(prefix)
+    assert world.stage(stage).status == "done"
+
+
+def test_13h_a_framework_root_anchors_record_does_not_count(tmp_path):
+    world = World(tmp_path, satellite=True)
+    world.plan("Alpha", "Beta")
+    world.brief()
+    world.golden("Alpha")
+    world.golden("Beta")
+    world.anchors("Beta")
+    world.anchors("Alpha", repo=world.root)
+    world.commit(world.sat)
+    assert world.stage("givens").status == "todo"
+
+    world.anchors("Alpha")
+    world.commit(world.sat)
+    assert world.stage("givens").status == "done"
+
+
+def test_13i_a_framework_root_close_packet_does_not_count(tmp_path):
+    world = World(tmp_path, satellite=True)
+    world.commit(world.root, "c\n\nClose-Packet: b1")
+    assert world.stage("close packet").status == "todo"
+
+    world.close()
+    assert world.stage("close packet").status == "done"
+
+
+def test_13j_only_the_recorded_satellites_records_move_the_review(tmp_path):
+    world = World(tmp_path, satellite=True)
+    world.plan("Alpha")
+    other = init_repo(tmp_path / "other")
+    world.put(other / ".ai" / "reports" / "REVIEW_BRIEF_b1.md")
+    world.warnings(repo=other)
+    world.commit(other)
+    assert world.next().owner == "Project Architect"
+
+    world.brief()
+    world.warnings()
+    world.commit(world.sat)
+    assert world.next().owner == "Adversarial Reviewer"
+
+
+def test_13k_a_persona_alone_makes_no_satellite_build(tmp_path):
+    world = World(tmp_path)
+    world.put(world.project / "docker-compose.yml")
+    world.put(world.project / "blueprints" / "personas" / "PROJECT_ARCHITECT.md")
+    world.plan()
+
+    assert satellite_root(world.project) is None
+    assert world.next().owner == "Framework Architect"
+
+
+def test_13l_a_record_beats_a_compose_file(tmp_path):
+    world = World(tmp_path, satellite=True)
+    world.put(world.project / "docker-compose.yml")
+
+    assert satellite_root(world.project) == world.sat
+
+
+@pytest.mark.parametrize("compose", [False, True])
+def test_13m_n_the_console_persona_without_a_record(tmp_path, compose):
+    world = World(tmp_path)
+    world.put(world.project / "blueprints" / "personas" / "CONSOLE_ARCHITECT.md")
+    if compose:
+        world.put(world.project / "docker-compose.yml")
+
+    found = satellite_root(world.project)
+
+    if compose:
+        assert found is None
+    else:  # the suite patches `console_root` to an empty directory of its own
+        assert found is not None and found.name.startswith("empty_console_root")
+        assert found != console_root()
+
+
+def test_13o_the_givens_are_the_planned_directives_records(tmp_path):
+    world = World(tmp_path, satellite=True)
+    world.plan("Alpha")
+    world.golden("Unplanned")
+    world.givens("Alpha")
+    assert world.stage("givens").status == "done"
+
+    record = world.anchors("Alpha")
+    record.unlink()
+    world.commit(world.sat)
+    anchor = (
+        "anchors for Alpha (deltactl eval anchors --directive Alpha --build b1 --directives-dir "
+        f"{world.sat}/.ai/_directives)"
+    )
+    assert world.stage("givens").evidence == "1 missing"
+    assert cycle.missing_satellite_givens("b1", world.sat, ["Alpha"]) == [anchor]
+
+    world.anchors("Alpha")
+    (world.reports / "REVIEW_BRIEF_b1.md").unlink()
+    assert cycle.missing_satellite_givens("b1", world.sat, ["Alpha"]) == [
+        f"{world.reports}/REVIEW_BRIEF_b1.md (the Project Architect's review brief)"
+    ]
+
+
+def test_13p_a_blank_record_is_no_record(tmp_path):
+    world = World(tmp_path)
+    world.put(world.project / "docker-compose.yml")
+    world.put(world.project / ".ai" / "source_root", "  \n")
+
+    assert satellite_root(world.project) is None
+
+
+# --- 14-16 -----------------------------------------------------------------------------------------
+
+
+def test_14_the_report_a_script_names_is_the_one_read(tmp_path):
+    script = GateScript(tmp_path / "verify_sd03a_x.py", 3, "a")
+
+    assert script.report_name == f"GATE_{cycle.gate_report_id('SD_03a_x')}_OPERATOR_PASS.md"
+
+
+def test_15a_the_warnings_record_alone_moves_the_review(tmp_path):
+    world = World(tmp_path)
+    world.plan()
+    world.warnings(build="b10")
+    world.commit(world.root)
+    assert world.next().owner == "Framework Architect"
+
+    world.warnings()
+    world.commit(world.root)
+    step = world.next()
+
+    assert step.owner == "Adversarial Reviewer"
     assert "edited" not in step.action
-    assert f"PLAN_WARNINGS_{BUILD}.md" in stage_of(root, "plan review").evidence
+    assert "PLAN_WARNINGS_b1.md" in world.stage("plan review").evidence
 
 
-def test_warnings_record_for_a_longer_build_name_does_not_count(tmp_path):
-    root = make_root(tmp_path)
-    make_build(root)
-    write(root / ".ai" / "reports" / f"PLAN_WARNINGS_{BUILD}0.md")
-    assert step_of(root).owner == ARCHITECT
+def test_15b_a_satellite_builds_record_is_the_satellites(tmp_path):
+    world = World(tmp_path, satellite=True)
+    world.plan("Alpha")
+    world.brief()
+    world.commit(world.sat)
+    world.warnings(repo=world.root)
+    world.commit(world.root)
+    assert world.next().owner == "Project Architect"
+
+    world.warnings()
+    world.commit(world.sat)
+    assert world.next().owner == "Adversarial Reviewer"
 
 
-def test_satellite_warnings_record_counts_in_the_satellite_only(tmp_path):
-    root, _, sat = _sat_unreviewed(tmp_path, record=False)
-    write(root / ".ai" / "reports" / f"PLAN_WARNINGS_{BUILD}.md")
-    assert step_of(root).owner == PROJECT_ARCHITECT
-    write(sat / ".ai" / "reports" / f"PLAN_WARNINGS_{BUILD}.md")
-    step = step_of(root)
-    assert step.owner == REVIEWER and "edited" not in step.action
+def test_16_and_24_the_planned_stems_alone_decide_no_directives(tmp_path):
+    world = World(tmp_path)
+    world.put(world.project / ".ai" / "milestones" / "MILESTONE_1.md")
+    world.state()
+    for scope in (None, '{"gates_rerun": ["SD_01_x"]}'):
+        if scope:
+            world.put(world.project / ".ai" / "SCOPE.json", scope)
+            world.report()
+        assert world.stage("gates") == cycle.Stage("gates", "todo", "no directives")
+        _expect(
+            world.next(),
+            "gates",
+            "Integration Engineer",
+            "deltactl session integration --build b1",
+        )
 
 
-# --- (16), (24), (28): no directives --------------------------------------------------------------
+# --- 17: a satellite build's gate reports ----------------------------------------------------------
 
 
-def test_no_plan_stems_leaves_gates_at_no_directives(tmp_path):
-    root, _ = factory_world(tmp_path, stems=())
-    gates = stage_of(root, "gates")
-    assert (gates.status, gates.evidence) == ("todo", "no directives")
-    step = step_of(root)
-    assert (step.owner, step.stage) == (INTEGRATION, "gates")
+@pytest.fixture
+def gated(tmp_path):
+    world = World(tmp_path, satellite=True)
+    world.built("Alpha", "Beta")
+    return world
 
 
-def test_planned_stems_alone_decide_no_directives(tmp_path):
-    root, project = factory_world(tmp_path, stems=())
-    write(project / ".ai" / "SCOPE.json", json.dumps({"gates_rerun": ["SD_01_x"]}))
-    write(project / ".ai" / "reports" / "GATE_SD01_OPERATOR_PASS.md", gate_text())
-    gates = stage_of(root, "gates")
-    assert (gates.status, gates.evidence) == ("todo", "no directives")
-    assert step_of(root).stage == "gates"
+def _dated(path, when=_LONG_AGO):
+    os.utime(path, (when, when))
 
 
-def test_a_root_level_milestone_is_no_plan(tmp_path):
-    root = make_root(tmp_path)
-    project = init_repo(root / "data" / BUILD)
-    write(project / "MILESTONE_1.md")
-    assert stage_of(root, "plan").status == "todo"
-    step = step_of(root)
-    assert (step.owner, step.stage) == (OPERATOR, "plan")
+def _ran(world, stem, started="2021-01-01T00:00:00Z", outcome="exit 0", mode="operator"):
+    index = world.project / ".ai" / "reports" / "gate_runs" / "RUNS.md"
+    old = index.read_text() if index.is_file() else ""
+    script = f"verify_{stem.lower()}.py"
+    world.put(
+        index, f"{old}| {started} | `{script}` | 1 | {outcome} | 1.0s | `l` | — | `h` | {mode} |\n"
+    )
 
 
-# --- (17): a satellite build's gate reports -------------------------------------------------------
-
-PENDING_ROW = ("1", "`cmd`", "", "OPERATOR")
-HAND_ROW = ("2", "`deltactl reap --yes (the Operator, by hand); deltactl reap`", "", "OPERATOR")
-DECLINED_NO_REASON = ("3", "`cmd`", "", "DECLINED")
+def _gate_command(*stems):
+    return f"DELTA_GATE_OPERATOR=1 deltactl gate run --build b1 --directive {' '.join(stems)}"
 
 
-def sat_gate(sat: Path, stem: str, text: str) -> Path:
-    path = sat / ".ai" / "reports" / f"GATE_{stem}_{BUILD}.md"
-    write(path, text)
-    set_mtime(path, -100)
-    return path
+def _recording(*reports):
+    listed = "; ".join(f"{path} (step(s) {rows})" for path, rows in reports)
+    return (
+        f"record the Operator's results in {listed}: ask the Operator for each, and keep the row "
+        "of one not done OPERATOR, with why in its evidence"
+    )
 
 
-def run_gates(root: Path):
-    return build_cycle(root, BUILD)
+def test_17a_a_pending_row_is_the_operators(gated):
+    gated.report("Alpha", rows=[_scripted("s1")])
+    gated.report("Beta")
 
+    step = gated.next()
 
-def test_pending_operator_row_keeps_gates_open_with_the_operators_rerun(tmp_path, monkeypatch):
-    root, _, sat = sat_world(tmp_path)
-    fake_runs(monkeypatch, {})
-    sat_gate(sat, "Alpha", gate_text(rows=(PENDING_ROW,)))
-    result = run_gates(root)
-    gates = {s.name: s for s in result.stages}["gates"]
-    assert gates.status == "todo"
-    assert gates.evidence == "Alpha PASS (1 Operator step(s) pending)"
-    assert result.next.owner == OPERATOR and result.next.stage == "gates"
-    assert result.next.command == f"DELTA_GATE_OPERATOR=1 deltactl gate run --build {BUILD} --directive Alpha"
-    assert result.next.action == (
+    _expect(step, "gates", "Operator", _gate_command("Alpha"))
+    assert step.action == (
         "the gate span's 1 pending Operator step(s) (Alpha 1): approve them as one block and run "
         "them, then the Project Architect records each in its report; or decline each with a "
         "reason in its report"
     )
-
-
-def test_declined_without_a_reason_keeps_gates_open(tmp_path, monkeypatch):
-    root, _, sat = sat_world(tmp_path)
-    fake_runs(monkeypatch, {})
-    sat_gate(sat, "Alpha", gate_text(rows=(DECLINED_NO_REASON,)))
-    assert stage_of(root, "gates").status == "todo"
-    assert step_of(root).owner == OPERATOR
-
-
-@pytest.mark.parametrize("reason", ["", "-", "—"])
-def test_declined_with_no_real_reason_is_pending(reason):
-    assert cycle.pending_operator_steps(gate_text(rows=(("1", "c", reason, "DECLINED"),))) == ["1"]
-
-
-def test_declined_with_a_reason_lets_gates_be_done(tmp_path, monkeypatch):
-    root, _, sat = sat_world(tmp_path)
-    fake_runs(monkeypatch, {})
-    sat_gate(sat, "Alpha", gate_text(rows=(("3", "`cmd`", "out of scope", "DECLINED"),)))
-    assert stage_of(root, "gates").status == "done"
-
-
-def test_a_fail_elsewhere_makes_it_the_gate_span_not_the_operators(tmp_path, monkeypatch):
-    root, _, sat = sat_world(tmp_path, stems=("Alpha", "Beta"))
-    fake_runs(monkeypatch, {})
-    sat_gate(sat, "Alpha", gate_text(rows=(PENDING_ROW,)))
-    sat_gate(sat, "Beta", gate_text("FAIL"))
-    step = step_of(root)
-    assert (step.owner, step.stage) == (PROJECT_ARCHITECT, "gates")
-    assert "gate span" in step.action
-
-
-def test_accepted_fail_lets_gates_be_done(tmp_path):
-    root, _, sat = sat_world(tmp_path)
-    sat_gate(sat, "Alpha", accepted("known flake"))
-    gates = stage_of(root, "gates")
-    assert (gates.status, gates.evidence) == ("done", "Alpha FAIL (accepted)")
-
-
-@pytest.mark.parametrize("reason", ["", "-", "—"])
-def test_fail_with_no_real_reason_is_still_a_fail(tmp_path, reason):
-    root, _, sat = sat_world(tmp_path)
-    sat_gate(sat, "Alpha", accepted(reason))
-    assert stage_of(root, "gates").status == "todo"
-    assert step_of(root).stage == "gates"
-
-
-def test_an_accepted_fail_still_waits_on_another_reports_pending_step(tmp_path, monkeypatch):
-    root, _, sat = sat_world(tmp_path, stems=("Alpha", "Beta"))
-    fake_runs(monkeypatch, {})
-    sat_gate(sat, "Alpha", accepted("known flake"))
-    sat_gate(sat, "Beta", gate_text(rows=(PENDING_ROW,)))
-    step = step_of(root)
-    assert stage_of(root, "gates").status == "todo"
-    assert step.owner == OPERATOR and step.command.endswith("--directive Beta")
-
-
-def test_the_accepted_line_without_an_overall_result_accepts_nothing(tmp_path):
-    root, _, sat = sat_world(tmp_path)
-    sat_gate(sat, "Alpha", "**Accepted by the Operator:** known flake\n")
-    assert stage_of(root, "gates").status == "todo"
-
-
-def test_a_hand_run_row_is_the_operators_by_its_own_command(tmp_path, monkeypatch):
-    root, _, sat = sat_world(tmp_path)
-    fake_runs(monkeypatch, {})
-    sat_gate(sat, "Alpha", gate_text(rows=(HAND_ROW,)))
-    result = run_gates(root)
-    gates = {s.name: s for s in result.stages}["gates"]
-    assert gates.status == "todo" and "(1 Operator step(s) pending)" in gates.evidence
-    assert result.next.owner == OPERATOR
-    assert result.next.command == "deltactl reap --yes"
-    assert "DELTA_GATE_OPERATOR" not in result.next.command
-    assert result.next.action == (
-        "the gate span's 1 pending Operator step(s) run by hand (Alpha 1): run each, then the "
-        f"Project Architect (`deltactl session architect --build {BUILD}`) records each in its "
-        "report; or decline each with a reason in its report"
-    )
-
-
-def test_hand_run_commands_extracts_the_marked_segment():
-    report = gate_text(rows=(HAND_ROW, PENDING_ROW))
-    assert cycle.hand_run_commands(report) == ["deltactl reap --yes"]
-    assert cycle.pending_operator_steps(report) == ["2", "1"]
-
-
-def test_an_escaped_pipe_is_no_delimiter():
-    report = "| a \\| b | c | OPERATOR |\n"
-    assert cycle.pending_operator_steps(report) == ["a \\| b"]
-
-
-def test_scripted_then_hand_run_in_two_reports(tmp_path, monkeypatch):
-    root, _, sat = sat_world(tmp_path, stems=("Alpha", "Beta"))
-    fake_runs(monkeypatch, {})
-    sat_gate(sat, "Alpha", gate_text(rows=(PENDING_ROW, HAND_ROW)))
-    sat_gate(sat, "Beta", gate_text(rows=(HAND_ROW,)))
-    step = step_of(root)
-    assert step.command == f"DELTA_GATE_OPERATOR=1 deltactl gate run --build {BUILD} --directive Alpha"
-    assert step.action.startswith("the gate span's 1 pending Operator step(s) (Alpha 1):")
-    fake_runs(monkeypatch, {"Alpha": FUTURE})
-    step = step_of(root)
-    assert step.owner == PROJECT_ARCHITECT
-    fake_runs(monkeypatch, {"Alpha": FUTURE})
-    sat_gate(sat, "Alpha", gate_text(rows=(HAND_ROW,)))
-    set_mtime(sat / ".ai" / "reports" / f"GATE_Alpha_{BUILD}.md", -100)
-    step = step_of(root)
-    assert step.owner == OPERATOR
-    assert step.command == "deltactl reap --yes; deltactl reap --yes"
-    assert step.action.startswith("the gate span's 2 pending Operator step(s) run by hand (Alpha 1, Beta 1):")
-
-
-def test_two_stems_with_scripted_rows_name_both_in_planned_order(tmp_path, monkeypatch):
-    root, _, sat = sat_world(tmp_path, stems=("A", "B"))
-    fake_runs(monkeypatch, {})
-    sat_gate(sat, "A", gate_text(rows=(PENDING_ROW,)))
-    sat_gate(sat, "B", gate_text(rows=(PENDING_ROW,)))
-    assert step_of(root).command == f"DELTA_GATE_OPERATOR=1 deltactl gate run --build {BUILD} --directive A B"
-
-
-RECORDING = (
-    "ask the Operator for each, and keep the row of one not done OPERATOR, with why in its evidence"
-)
-
-
-@pytest.mark.parametrize("outcome", ["exit 0", "exit 1", "interrupted"])
-def test_a_run_ended_after_the_report_hands_back_to_the_project_architect(tmp_path, monkeypatch, outcome):
-    # The outcome of the run is not read: only the end of the newest `operator` run is.
-    root, _, sat = sat_world(tmp_path)
-    report = sat_gate(sat, "Alpha", gate_text(rows=(PENDING_ROW, DECLINED_NO_REASON, HAND_ROW)))
-    fake_runs(monkeypatch, {"Alpha": FUTURE})
-    result = run_gates(root)
-    gates = {s.name: s for s in result.stages}["gates"]
-    assert "(3 Operator step(s) pending)" in gates.evidence
-    assert result.next.owner == PROJECT_ARCHITECT
-    assert result.next.command == f"deltactl session architect --build {BUILD}"
-    assert result.next.action == f"record the Operator's results in {report} (step(s) 1, 3): {RECORDING}"
-
-
-def test_a_run_that_never_ended_or_ended_before_the_report_is_not_run(tmp_path, monkeypatch):
-    root, _, sat = sat_world(tmp_path, stems=("Alpha", "Beta"))
-    sat_gate(sat, "Alpha", gate_text(rows=(PENDING_ROW,)))
-    sat_gate(sat, "Beta", gate_text(rows=(PENDING_ROW,)))
-    fake_runs(monkeypatch, {"Beta": FUTURE})  # Alpha has no ended run
-    assert step_of(root).command.endswith("--directive Alpha")
-    fake_runs(monkeypatch, {"Alpha": PAST, "Beta": FUTURE})  # Alpha's ended before the report
-    assert step_of(root).command.endswith("--directive Alpha")
-
-
-def test_the_first_stem_run_leaves_the_second_the_operators(tmp_path, monkeypatch):
-    root, _, sat = sat_world(tmp_path, stems=("A", "B"))
-    sat_gate(sat, "A", gate_text(rows=(PENDING_ROW,)))
-    report_b = sat_gate(sat, "B", gate_text(rows=(PENDING_ROW, ("4", "`c`", "", "OPERATOR"))))
-    fake_runs(monkeypatch, {"A": FUTURE})
-    step = step_of(root)
-    assert step.owner == OPERATOR and step.handback is None
-    assert step.command.endswith("--directive B")
-    assert step.action.startswith("the gate span's 2 pending Operator step(s) (B 2):")
-    fake_runs(monkeypatch, {"A": FUTURE, "B": FUTURE})
-    step = step_of(root)
-    report_a = sat / ".ai" / "reports" / f"GATE_A_{BUILD}.md"
-    assert step.owner == PROJECT_ARCHITECT
-    assert step.action == (
-        f"record the Operator's results in {report_a} (step(s) 1); {report_b} (step(s) 1, 4): {RECORDING}"
-    )
-
-
-def test_hand_run_rows_alone_stay_the_operators_with_a_handback(tmp_path, monkeypatch):
-    root, _, sat = sat_world(tmp_path, stems=("A", "B"))
-    fake_runs(monkeypatch, {})
-    report_a = sat_gate(sat, "A", gate_text(rows=(HAND_ROW,)))
-    report_b = sat_gate(sat, "B", gate_text(rows=(HAND_ROW,)))
-    step = step_of(root)
-    assert step.owner == OPERATOR
-    assert step.handback == (
-        f"record the Operator's results in {report_a} (step(s) 2); {report_b} (step(s) 2): {RECORDING}"
-    )
-
-
-# --- (18)-(20), (23): the scoped rerun gates ------------------------------------------------------
-
-
-def test_satellite_rerun_stem_missing_keeps_gates_open(tmp_path):
-    root, project, sat = sat_world(tmp_path)
-    write(project / ".ai" / "SCOPE.json", json.dumps({"gates_rerun": ["Other"]}))
-    gates = stage_of(root, "gates")
-    assert gates.status == "todo"
-    assert gates.evidence == "Alpha PASS · Other missing (rerun: §7.2 changed)"
-    assert step_of(root).owner == PROJECT_ARCHITECT and step_of(root).stage == "gates"
-    sat_gate(sat, "Other", gate_text())
-    gates = stage_of(root, "gates")
-    assert gates.status == "done"
-    assert gates.evidence == "Alpha PASS · Other PASS (rerun: §7.2 changed)"
-
-
-def test_a_rerun_entry_that_is_planned_is_gated_once_unmarked(tmp_path):
-    root, project, _ = sat_world(tmp_path)
-    write(project / ".ai" / "SCOPE.json", json.dumps({"gates_rerun": ["Alpha"]}))
-    gates = stage_of(root, "gates")
-    assert (gates.status, gates.evidence) == ("done", "Alpha PASS")
-
-
-@pytest.mark.parametrize("scope", [None, {"gates_rerun": [], "changed": ["X"]}])
-def test_no_rerun_rule_leaves_the_gates_as_without_it(tmp_path, scope):
-    root, project, _ = sat_world(tmp_path)
-    before = stage_of(root, "gates")
-    if scope is not None:
-        write(project / ".ai" / "SCOPE.json", json.dumps(scope))
-    after = stage_of(root, "gates")
-    assert after == before == cycle.Stage("gates", "done", "Alpha PASS")
+    assert step.handback is None
+    assert gated.stage("gates").evidence == "Alpha PASS (1 Operator step(s) pending) · Beta PASS"
 
 
 @pytest.mark.parametrize(
-    "content, why",
+    ("reason", "status"),
+    [("", "todo"), ("-", "todo"), ("—", "todo"), ("not needed", "done")],
+)
+def test_17b_c_a_declined_row_needs_a_reason(gated, reason, status):
+    gated.report("Alpha", rows=[_scripted("s1", "DECLINED", reason)])
+    gated.report("Beta")
+
+    assert gated.stage("gates").status == status
+
+
+def test_17d_another_stems_fail_comes_first(gated):
+    gated.report("Alpha", rows=[_scripted("s1")])
+    gated.report("Beta", "FAIL")
+
+    step = gated.next()
+
+    _expect(step, "gates", "Project Architect", gated.session)
+    assert step.action.startswith("fix the defect recorded in ")
+
+
+def test_17e_an_accepted_fail_counts(gated):
+    gated.report("Alpha", "FAIL", accepted="flaky host")
+    gated.report("Beta")
+
+    assert gated.stage("gates") == cycle.Stage("gates", "done", "Alpha FAIL (accepted) · Beta PASS")
+
+
+@pytest.mark.parametrize("reason", ["", "-", "—"])
+def test_17f_an_empty_reason_accepts_nothing(gated, reason):
+    gated.report("Alpha", "FAIL", accepted=reason)
+    gated.report("Beta")
+
+    assert gated.stage("gates").status == "todo"
+    assert gated.next().action.startswith("fix the defect recorded in ")
+
+
+def test_17g_an_accepted_fail_still_waits_on_pending_rows(gated):
+    gated.report("Alpha", "FAIL", accepted="why")
+    gated.report("Beta", rows=[_scripted("s1")])
+
+    assert gated.next().command == _gate_command("Beta")
+
+
+def test_17h_the_line_without_a_result_accepts_nothing(gated):
+    gated.report("Alpha", None, accepted="why")
+    gated.report("Beta")
+
+    assert gated.stage("gates").status == "todo"
+    assert gated.stage("gates").evidence == "Alpha UNREADABLE · Beta PASS"
+
+
+def test_17i_a_hand_run_row_is_run_by_hand(gated):
+    row = ("s1", "`deltactl reap --yes (the Operator, by hand); deltactl reap`", "", "OPERATOR")
+    gated.report("Alpha", rows=[row])
+    gated.report("Beta")
+
+    step = gated.next()
+
+    _expect(step, "gates", "Operator", "deltactl reap --yes")
+    assert step.action == (
+        "the gate span's 1 pending Operator step(s) run by hand (Alpha 1): run each, then the "
+        "Project Architect (`deltactl session architect --build b1`) records each in its report; "
+        "or decline each with a reason in its report"
+    )
+    assert "Alpha PASS (1 Operator step(s) pending)" in gated.stage("gates").evidence
+
+
+def test_17j_scripted_rows_first_then_the_hand_run_ones(gated):
+    hand_a, hand_b = _by_hand("h1", "one"), _by_hand("h2", "two")
+    gated.report("Alpha", rows=[_scripted("s1"), hand_a])
+    gated.report("Beta", rows=[hand_b])
+
+    step = gated.next()
+    assert step.command == _gate_command("Alpha")
+    assert "1 pending Operator step(s) (Alpha 1)" in step.action
+
+    gated.report("Alpha", rows=[_scripted("s1", "PASS"), hand_a])
+    step = gated.next()
+    assert step.command == "one; two"
+    assert "2 pending Operator step(s) run by hand (Alpha 1, Beta 1)" in step.action
+
+
+def test_17k_the_stems_are_joined_by_one_space(gated):
+    gated.report("Alpha", rows=[_scripted("s1")])
+    gated.report("Beta", rows=[_scripted("s2")])
+
+    assert gated.next().command == _gate_command("Alpha", "Beta")
+
+
+@pytest.mark.parametrize("outcome", ["exit 0", "exit 1", "interrupted"])
+def test_17l_a_run_after_the_report_is_recorded_by_the_architect(gated, outcome):
+    rows = [_scripted("s1"), _scripted("s2", "DECLINED"), _by_hand("h1", "one")]
+    path = gated.report("Alpha", rows=rows)
+    gated.report("Beta")
+    _dated(path)
+    _ran(gated, "Alpha", outcome=outcome)
+
+    step = gated.next()
+
+    _expect(step, "gates", "Project Architect", gated.session)
+    assert step.action == _recording((path, "s1, s2"))
+    assert "(3 Operator step(s) pending)" in gated.stage("gates").evidence
+
+
+@pytest.mark.parametrize(
+    ("started", "mode"),
+    [("2021-01-01T00:00:00Z", "—"), ("2019-01-01T00:00:00Z", "operator")],
+)
+def test_17m_another_run_does_not_count(gated, started, mode):
+    path = gated.report("Alpha", rows=[_scripted("s1")])
+    gated.report("Beta")
+    _dated(path)
+    _ran(gated, "Alpha", started, mode=mode)
+    _ran(gated, "Beta")
+
+    assert gated.next().command == _gate_command("Alpha")
+
+
+def test_17n_only_the_unrun_stems_are_named(gated):
+    first = gated.report("Alpha", rows=[_scripted("s1")])
+    second = gated.report("Beta", rows=[_scripted("s2")])
+    _dated(first)
+    _dated(second)
+    _ran(gated, "Alpha")
+
+    step = gated.next()
+    assert step.command == _gate_command("Beta")
+    assert "1 pending Operator step(s) (Beta 1)" in step.action
+    assert step.handback is None
+
+    _ran(gated, "Beta")
+    assert gated.next().action == _recording((first, "s1"), (second, "s2"))
+
+
+def test_17o_hand_run_rows_alone_carry_the_handback(gated):
+    first = gated.report("Alpha", rows=[_by_hand("h1", "one")])
+    second = gated.report("Beta", rows=[_by_hand("h2", "two")])
+
+    step = gated.next()
+
+    assert step.owner == "Operator"
+    assert step.handback == _recording((first, "h1"), (second, "h2"))
+
+
+# --- 18-20, 23, 25: reruns and accepted FAILs ------------------------------------------------------
+
+
+def _scope(world, text):
+    world.put(world.project / ".ai" / "SCOPE.json", text)
+
+
+def test_18_a_satellite_builds_rerun_gate(tmp_path):
+    world = World(tmp_path, satellite=True)
+    world.built("Alpha")
+    world.report("Alpha")
+    _scope(world, '{"gates_rerun": ["Beta"]}')
+
+    assert world.stage("gates") == cycle.Stage(
+        "gates", "todo", "Alpha PASS · Beta missing (rerun: §7.2 changed)"
+    )
+    _expect(world.next(), "gates", "Project Architect", world.session)
+
+    world.report("Beta")
+    assert world.stage("gates") == cycle.Stage(
+        "gates", "done", "Alpha PASS · Beta PASS (rerun: §7.2 changed)"
+    )
+
+    _scope(world, '{"gates_rerun": ["Alpha"]}')
+    assert world.stage("gates").evidence == "Alpha PASS"
+
+
+@pytest.mark.parametrize("scope", [None, '{"gates_rerun": [], "changed": ["X"]}'])
+def test_19_no_rerun_entries_change_nothing(tmp_path, scope):
+    world = World(tmp_path)
+    world.built()
+    world.report()
+    if scope:
+        _scope(world, scope)
+
+    assert world.stage("gates") == cycle.Stage("gates", "done", "SD01 PASS")
+
+
+@pytest.mark.parametrize(
+    ("content", "why"),
     [
-        (b"\xff\xfe\x00bad", "unreadable"),
+        (b"\xff\xfe\x00", "unreadable"),
         (b"{", "not JSON"),
         (b"[]", "not an object"),
         (b"{}", "no gates_rerun list"),
@@ -919,445 +1024,773 @@ def test_no_rerun_rule_leaves_the_gates_as_without_it(tmp_path, scope):
         (b'{"gates_rerun": [3]}', "a gates_rerun entry is not a stem"),
     ],
 )
-def test_an_ill_formed_scope_file_keeps_gates_open_and_never_crashes(tmp_path, capsys, content, why):
-    root, project, _ = sat_world(tmp_path)
-    scope = project / ".ai" / "SCOPE.json"
-    scope.write_bytes(content)
-    gates = stage_of(root, "gates")
-    assert (gates.status, gates.evidence) == ("todo", f".ai/SCOPE.json ill-formed: {why}")
-    with pytest.raises(ValueError, match=f"ill-formed: {why}"):
-        cycle.rerun_stems(project)
-    assert cycle.cmd_next(root, BUILD) == 0
-    assert f".ai/SCOPE.json ill-formed: {why}" in capsys.readouterr().out
+def test_20_an_ill_formed_scope_record(tmp_path, content, why):
+    world = World(tmp_path)
+    world.built()
+    world.report()
+    (world.project / ".ai" / "SCOPE.json").write_bytes(content)
+
+    assert world.stage("gates") == cycle.Stage("gates", "todo", f".ai/SCOPE.json ill-formed: {why}")
+    assert main(["next", "--framework-root", str(world.root), "--build", "b1"]) == 0
 
 
-def test_factory_rerun_gate(tmp_path):
-    root, project = factory_world(tmp_path)
-    write(project / ".ai" / "SCOPE.json", json.dumps({"gates_rerun": ["SD_02_y"]}))
-    gates = stage_of(root, "gates")
-    assert gates.status == "todo"
-    assert gates.evidence == "SD01 PASS · SD02 missing (rerun: §7.2 changed)"
-    assert (step_of(root).owner, step_of(root).stage) == (INTEGRATION, "gates")
-    write(project / ".ai" / "reports" / "GATE_SD02_OPERATOR_PASS.md", gate_text())
-    gates = stage_of(root, "gates")
-    assert gates.status == "done"
-    assert gates.evidence == "SD01 PASS · SD02 PASS (rerun: §7.2 changed)"
+def test_22_render_names_the_operator(tmp_path):
+    world = World(tmp_path, repo=False)
+
+    lines = cycle.render(world.cycle())
+
+    at = next(i for i, line in enumerate(lines) if line.startswith("Next — Operator: "))
+    assert lines[at + 1] == "  deltactl init b1"
+    assert lines[0] == "=== deltactl next — b1"
+    assert lines[1] == "  [todo] scaffold  no data/b1/.git"
 
 
-def test_the_framework_roots_gate_report_is_not_the_builds(tmp_path):
-    root, project = factory_world(tmp_path)
-    (project / ".ai" / "reports" / "GATE_SD01_OPERATOR_PASS.md").unlink()
-    write(root / ".ai" / "reports" / "GATE_SD01_OPERATOR_PASS.md", gate_text())
-    assert stage_of(root, "gates").evidence == "SD01 missing"
+def test_23_a_factory_builds_rerun_gate(tmp_path):
+    world = World(tmp_path)
+    world.built()
+    world.report()
+    _scope(world, '{"gates_rerun": ["SD_02_y"]}')
 
-
-# --- (25): a factory build's accepted FAIL --------------------------------------------------------
-
-
-def test_factory_accepted_fail_is_done(tmp_path):
-    root, project = factory_world(tmp_path)
-    write(project / ".ai" / "reports" / "GATE_SD01_OPERATOR_PASS.md", accepted("known"))
-    gates = stage_of(root, "gates")
-    assert (gates.status, gates.evidence) == ("done", "SD01 FAIL (accepted)")
-
-
-@pytest.mark.parametrize("text", [accepted("-"), "**Accepted by the Operator:** known\n"])
-def test_factory_unaccepted_fail_is_the_gate_span(tmp_path, text):
-    root, project = factory_world(tmp_path)
-    write(project / ".ai" / "reports" / "GATE_SD01_OPERATOR_PASS.md", text)
-    assert stage_of(root, "gates").status == "todo"
-    step = step_of(root)
-    assert (step.owner, step.stage) == (INTEGRATION, "gates")
-
-
-def test_factory_pending_rows_are_not_read(tmp_path):
-    root, project = factory_world(tmp_path)
-    write(project / ".ai" / "reports" / "GATE_SD01_OPERATOR_PASS.md", gate_text(rows=(PENDING_ROW,)))
-    assert stage_of(root, "gates").status == "done"
-
-
-# --- (21): promoted, released, published ----------------------------------------------------------
-
-
-def promote(sat: Path, build: str = BUILD) -> str:
-    return trailer_commit(sat, f"Promoted-Build: {build}", subject="promote")
-
-
-def release(sat: Path, promotion: str, *, tags=("v1.0.0",), branch: str = "rel") -> str:
-    git(sat, "checkout", "-b", branch)
-    sha = trailer_commit(sat, f"Promotion-Commit: {promotion}", subject="release")
-    for tag in tags:
-        git(sat, "tag", tag)
-    git(sat, "checkout", "main")
-    return sha
-
-
-def remote_ref(sat: Path, remote: str, branch: str, sha: str, *, add_remote: bool = True) -> str:
-    if add_remote:
-        git(sat, "remote", "add", remote, str(sat.parent / "elsewhere"))
-    ref = f"refs/remotes/{remote}/{branch}"
-    git(sat, "update-ref", ref, sha)
-    return ref
-
-
-def manifest(sat: Path, text: str = '[satellite]\nthreshold = "x"\n') -> None:
-    write(sat / "hard-assets.toml", text)
-
-
-def test_a_promoted_satellite_build_gains_the_promoted_stage(tmp_path):
-    root, _, sat = sat_world(tmp_path)
-    sha = promote(sat)
-    result = build_cycle(root, BUILD)
-    assert result.stages[-1] == cycle.Stage("promoted", "done", f"Promoted-Build: {BUILD} ({sha[:12]})")
-    assert result.next.owner == PROJECT_ARCHITECT and result.next.stage == "promoted"
-    assert result.next.action == (
-        f"{BUILD} is promoted ({sha[:12]}): the repository's own check on the promoted tree, then "
-        "release it (its dry run first), or plan the next build"
+    assert world.stage("gates") == cycle.Stage(
+        "gates", "todo", "SD01 PASS · SD02 missing (rerun: §7.2 changed)"
     )
-    assert result.next.command == f"deltactl promote release --tag <tag> --repo {sat} --dry-run"
+    assert world.next().owner == "Integration Engineer"
 
-
-def test_a_promoted_build_of_a_longer_name_does_not_promote(tmp_path):
-    root, _, sat = sat_world(tmp_path)
-    promote(sat, BUILD + "0")
-    assert step_of(root).stage == "closed"
-    assert stage_of(root, "close packet").status == "done"
-    assert cycle.promoted_by(sat, BUILD) is None
-
-
-def test_a_release_adds_the_released_stage_and_the_publish_step(tmp_path):
-    root, _, sat = sat_world(tmp_path)
-    sha = release_sha = None
-    sha = promote(sat)
-    release_sha = release(sat, sha)
-    result = build_cycle(root, BUILD)
-    assert result.stages[-1] == cycle.Stage("released", "done", f"{release_sha[:12]} v1.0.0")
-    assert result.next.owner == OPERATOR and result.next.stage == "released"
-    assert result.next.action == (
-        f"{BUILD} is released ({release_sha[:12]}): publish it to the release remote (its dry run "
-        "first), or plan the next build (a publish made from another clone shows here after "
-        "`git fetch`)"
+    world.report("SD_02_y")
+    assert world.stage("gates") == cycle.Stage(
+        "gates", "done", "SD01 PASS · SD02 PASS (rerun: §7.2 changed)"
     )
-    assert result.next.command == (
-        f"deltactl promote publish --tag v1.0.0 --remote <release remote> --repo {sat} --dry-run"
-    )
-
-
-def test_an_untagged_release(tmp_path):
-    root, _, sat = sat_world(tmp_path)
-    rel = release(sat, promote(sat), tags=())
-    result = build_cycle(root, BUILD)
-    assert result.stages[-1].evidence == f"{rel[:12]} untagged"
-    assert "--tag <tag> " in result.next.command
-
-
-def test_a_release_naming_another_promotion_does_not_count(tmp_path):
-    root, _, sat = sat_world(tmp_path)
-    sha = promote(sat)
-    release(sat, "0" * 40)
-    result = build_cycle(root, BUILD)
-    assert result.stages[-1].name == "promoted"
-    assert result.next.stage == "promoted"
-    assert cycle.released_by(sat, sha) is None
-
-
-def test_two_tags_name_neither_in_the_command(tmp_path):
-    root, _, sat = sat_world(tmp_path)
-    rel = release(sat, promote(sat), tags=("v1.0.0", "v1.0.1"))
-    result = build_cycle(root, BUILD)
-    assert result.stages[-1].evidence == f"{rel[:12]} v1.0.0, v1.0.1"
-    assert "--tag <tag> " in result.next.command
-    assert "v1.0" not in result.next.command
-
-
-def test_a_factory_build_promoted_in_the_framework_root(tmp_path):
-    root, _ = closed_factory(tmp_path)
-    sha = promote(root)
-    result = build_cycle(root, BUILD)
-    assert result.stages[-1].name == "promoted"
-    assert result.next.owner == ARCHITECT and result.next.stage == "promoted"
-    assert result.next.command == f"deltactl promote release --tag <tag> --repo {root} --dry-run"
-    assert sha[:12] in result.stages[-1].evidence
-
-
-def test_an_earlier_promotion_on_main_makes_the_closed_step_promote_framework(tmp_path):
-    root, _ = closed_factory(tmp_path)
-    promote(root, "other")
-    step = step_of(root)
-    assert (step.owner, step.stage) == (OPERATOR, "closed")
-    assert step.command == f"deltactl promote framework --build {BUILD} --dry-run"
-    assert step.action == (
-        f"the cycle is closed: promote the build into the framework repository {root} (its dry "
-        "run, then without --dry-run), or plan the next build"
-    )
-    assert cycle.promotes_in_place(root) is True
-
-
-def test_a_promotion_merged_off_the_first_parent_line_is_not_in_place(tmp_path):
-    root, _ = closed_factory(tmp_path)
-    git(root, "checkout", "-b", "side")
-    trailer_commit(root, "Promoted-Build: other", subject="side promote")
-    git(root, "checkout", "main")
-    git(root, "merge", "--no-ff", "side", "-m", "merge side")
-    assert cycle.promotes_in_place(root) is False
-    assert step_of(root).command == f"deltactl promote build --from data/{BUILD} --to <new framework root>"
-
-
-def published_world(tmp_path):
-    root, _, sat = sat_world(tmp_path)
-    promotion = promote(sat)
-    rel = release(sat, promotion)
-    return root, sat, promotion, rel
-
-
-def test_a_remote_ref_at_the_release_publishes(tmp_path):
-    root, sat, _, rel = published_world(tmp_path)
-    manifest(sat)
-    ref = remote_ref(sat, "public", "release", rel)
-    result = build_cycle(root, BUILD)
-    assert result.stages[-1] == cycle.Stage("published", "done", f"{ref} ({rel[:12]})")
-    assert result.next == cycle.NextStep(
-        OPERATOR, f"{BUILD} is published ({ref}): the cycle is complete, plan the next build", None, stage="published"
-    )
-
-
-def test_the_released_action_ends_with_the_fetch_note_without_a_ref(tmp_path):
-    root, sat, _, _ = published_world(tmp_path)
-    manifest(sat)
-    assert step_of(root).action.endswith("(a publish made from another clone shows here after `git fetch`)")
-
-
-def test_a_ref_after_the_release_publishes(tmp_path):
-    root, sat, _, rel = published_world(tmp_path)
-    manifest(sat)
-    git(sat, "checkout", "rel")
-    child = trailer_commit(sat, "Note: x", subject="after")
-    git(sat, "checkout", "main")
-    ref = remote_ref(sat, "public", "release", child)
-    result = build_cycle(root, BUILD)
-    assert result.stages[-1].name == "published"
-    assert result.stages[-1].evidence == f"{ref} ({child[:12]})"
-
-
-def test_refs_that_do_not_publish_keep_released(tmp_path):
-    root, sat, promotion, rel = published_world(tmp_path)
-    manifest(sat)
-    remote_ref(sat, "public", "release", promotion)  # at the promotion, before the release
-    remote_ref(sat, "public", "main", rel, add_remote=False)  # the wrong branch
-    git(sat, "update-ref", "refs/remotes/stranger/release", rel)  # not a remote
-    result = build_cycle(root, BUILD)
-    assert result.stages[-1].name == "released"
-    assert result.next.stage == "released"
-
-
-def test_a_manifest_published_branch_decides_the_ref(tmp_path):
-    root, sat, _, rel = published_world(tmp_path)
-    manifest(sat, '[satellite]\nthreshold = "x"\npublished_branch = "main"\n')
-    remote_ref(sat, "public", "release", rel)
-    assert build_cycle(root, BUILD).stages[-1].name == "released"
-    ref = remote_ref(sat, "public", "main", rel, add_remote=False)
-    assert build_cycle(root, BUILD).stages[-1].evidence == f"{ref} ({rel[:12]})"
 
 
 @pytest.mark.parametrize(
-    "manifest_text",
-    [None, "this is = not [toml", '[satellite]\nbranch = "main"\n'],
-    ids=["no manifest", "not TOML", "no threshold"],
+    ("result", "reason", "status", "owner"),
+    [
+        ("FAIL", "known flake", "done", None),
+        ("FAIL", "-", "todo", "Framework Architect"),
+        (None, "known flake", "todo", "Integration Engineer"),
+    ],
 )
-def test_no_usable_manifest_never_publishes(tmp_path, manifest_text):
-    root, sat, _, rel = published_world(tmp_path)
-    if manifest_text is not None:
-        manifest(sat, manifest_text)
-    remote_ref(sat, "public", "release", rel)
-    assert cycle.published_ref(sat, rel) is None
-    assert build_cycle(root, BUILD).stages[-1].name == "released"
+def test_25_a_factory_builds_accepted_fail(tmp_path, result, reason, status, owner):
+    world = World(tmp_path)
+    world.built()
+    world.report(result=result, accepted=reason)
+
+    stage = world.stage("gates")
+
+    assert stage.status == status
+    if owner is None:
+        assert stage.evidence == "SD01 FAIL (accepted)"
+    else:
+        assert world.next().owner == owner
 
 
-# --- (22): render ---------------------------------------------------------------------------------
+# --- 21: promoted, released, published -------------------------------------------------------------
 
 
-def test_render_names_the_operator_on_a_build_with_no_git(tmp_path):
-    root = make_root(tmp_path)
-    (root / "data" / BUILD).mkdir()
-    lines = render(build_cycle(root, BUILD))
-    assert lines[0] == f"=== deltactl next — {BUILD}"
-    assert "  [todo] scaffold  no .git" in lines
-    at = next(i for i, line in enumerate(lines) if line.startswith("Next — "))
-    assert lines[at].startswith("Next — Operator: ")
-    assert lines[at + 1] == f"  deltactl init {BUILD}"
-    assert len(lines) == at + 2
+def _promote(world):
+    return world.commit(world.records, f"promote\n\n{PROMOTED_BUILD_TRAILER}: {world.build}")
 
 
-def test_render_has_no_command_line_for_a_commandless_step():
-    c = cycle.Cycle("b", (cycle.Stage("x", "done", "e"),), cycle.NextStep(OPERATOR, "act", None, stage="published"))
-    assert render(c) == ["=== deltactl next — b", "  [done] x  e", "Next — Operator: act"]
+def _release(world, promotion, *tags):
+    git(world.sat, "checkout", "-b", "release")
+    release = world.commit(world.sat, f"release\n\n{PROMOTION_COMMIT_TRAILER}: {promotion}")
+    for tag in tags:
+        git(world.sat, "tag", tag)
+    git(world.sat, "checkout", "main")
+    return release
 
 
-# --- (26): build_names ----------------------------------------------------------------------------
+@pytest.fixture
+def shipped(tmp_path):
+    world = World(tmp_path, satellite=True)
+    world.built("SD_01_x")
+    world.review()
+    world.report()
+    world.givens()
+    world.review("AR_MODE2_BUILDREVIEW")
+    world.close()
+    return world
 
 
-def test_build_names_lists_only_directories_with_a_git(tmp_path):
-    root = make_root(tmp_path)
-    make_build(root)
-    (root / "data" / "nogit").mkdir()
-    write(root / "data" / "afile")
-    assert cycle.build_names(root) == [BUILD]
-    assert cycle.build_names(tmp_path / "empty") == []
+def test_21a_a_promoted_build(shipped):
+    sha = _promote(shipped)
+
+    result = shipped.cycle()
+
+    assert result.stages[-1] == cycle.Stage(
+        "promoted", "done", f"Promoted-Build: b1 ({sha[:12]})"
+    )
+    _expect(
+        result.next,
+        "promoted",
+        "Project Architect",
+        f"deltactl promote release --tag <tag> --repo {shipped.sat} --dry-run",
+    )
+    assert result.next.action == (
+        f"b1 is promoted ({sha[:12]}): the repository's own check on the promoted tree, then "
+        "release it (its dry run first), or plan the next build"
+    )
 
 
-# --- (29): constants and git flags ----------------------------------------------------------------
+def test_21b_a_longer_build_name_does_not_promote(shipped):
+    shipped.commit(shipped.sat, "promote\n\nPromoted-Build: b10")
+
+    assert shipped.next().stage == "closed"
 
 
-def test_reviewer_literal():
+@pytest.mark.parametrize(
+    ("tags", "listed", "named"),
+    [
+        (("v1.0.0",), "v1.0.0", "v1.0.0"),
+        ((), "untagged", "<tag>"),
+        (("v1.0.0", "v1.0.1"), "v1.0.0, v1.0.1", "<tag>"),
+    ],
+)
+def test_21c_d_n_a_released_build(shipped, tags, listed, named):
+    release = _release(shipped, _promote(shipped), *tags)
+
+    result = shipped.cycle()
+
+    assert result.stages[-1] == cycle.Stage("released", "done", f"{release[:12]} {listed}")
+    assert (result.next.owner, result.next.stage) == ("Operator", "released")
+    assert f"--tag {named} " in result.next.command
+    assert result.next.command.startswith("deltactl promote publish ")
+    assert result.next.action == (
+        f"b1 is released ({release[:12]}): publish it to the release remote (its dry run first), "
+        "or plan the next build (a publish made from another clone shows here after `git fetch`)"
+    )
+
+
+def test_21e_a_release_of_another_promotion_does_not_count(shipped):
+    _promote(shipped)
+    _release(shipped, "0" * 40, "v1.0.0")
+
+    assert shipped.next().stage == "promoted"
+
+
+def test_21f_a_factory_build_promoted_in_place(tmp_path):
+    world = World(tmp_path)
+    world.closed()
+    _promote(world)
+
+    _expect(
+        world.next(),
+        "promoted",
+        "Framework Architect",
+        f"deltactl promote release --tag <tag> --repo {world.root} --dry-run",
+    )
+
+
+def test_21g_a_root_that_promotes_in_place(tmp_path):
+    world = World(tmp_path)
+    world.commit(world.root, "promote\n\nPromoted-Build: other")
+    world.closed()
+
+    step = world.next()
+
+    _expect(step, "closed", "Operator", "deltactl promote framework --build b1 --dry-run")
+    assert step.action == (
+        f"the cycle is closed: promote the build into the framework repository {world.root} (its "
+        "dry run, then without --dry-run), or plan the next build"
+    )
+
+
+def test_21h_a_promotion_off_the_first_parent_line_does_not_count(tmp_path):
+    world = World(tmp_path)
+    git(world.root, "checkout", "-b", "side")
+    world.commit(world.root, "promote\n\nPromoted-Build: other")
+    git(world.root, "checkout", "main")
+    world.commit(world.root, "main moves")
+    git(world.root, "merge", "--no-ff", "side", "-m", "merge side")
+    world.closed()
+
+    assert world.next().command == (
+        "deltactl promote build --from data/b1 --to <new framework root>"
+    )
+
+
+def _manifest(world, extra=""):
+    world.put(world.sat / "hard-assets.toml", f'[satellite]\nthreshold = "0.9"\n{extra}')
+
+
+def _remote(world, sha, ref="refs/remotes/public/release"):
+    git(world.sat, "remote", "add", "public", "/nowhere", check=False)
+    git(world.sat, "update-ref", ref, sha)
+
+
+def test_21i_a_published_build(shipped):
+    release = _release(shipped, _promote(shipped), "v1.0.0")
+    _manifest(shipped)
+    _remote(shipped, release)
+
+    result = shipped.cycle()
+
+    ref = "refs/remotes/public/release"
+    assert result.stages[-1] == cycle.Stage("published", "done", f"{ref} ({release[:12]})")
+    _expect(result.next, "published", "Operator", None)
+    assert result.next.action == (
+        f"b1 is published ({ref}): the cycle is complete, plan the next build"
+    )
+
+
+def test_21j_a_ref_after_the_release_is_published(shipped):
+    release = _release(shipped, _promote(shipped), "v1.0.0")
+    git(shipped.sat, "checkout", "release")
+    later = shipped.commit(shipped.sat, "later")
+    git(shipped.sat, "checkout", "main")
+    _manifest(shipped)
+    _remote(shipped, later)
+
+    assert later != release
+    assert shipped.cycle().stages[-1].evidence == f"refs/remotes/public/release ({later[:12]})"
+
+
+def test_21k_refs_that_do_not_publish(shipped):
+    promotion = _promote(shipped)
+    release = _release(shipped, promotion, "v1.0.0")
+    _manifest(shipped)
+    _remote(shipped, promotion)
+    _remote(shipped, release, "refs/remotes/public/main")
+    _remote(shipped, release, "refs/remotes/stray/release")
+
+    assert shipped.next().stage == "released"
+
+
+def test_21l_the_manifests_published_branch(shipped):
+    release = _release(shipped, _promote(shipped), "v1.0.0")
+    _manifest(shipped, 'published_branch = "main"\n')
+    _remote(shipped, release)
+    assert shipped.next().stage == "released"
+
+    _remote(shipped, release, "refs/remotes/public/main")
+    assert shipped.next().stage == "published"
+
+
+@pytest.mark.parametrize("manifest", [None, "not = = toml", '[satellite]\nname = "x"\n'])
+def test_21m_no_usable_manifest_keeps_released(shipped, manifest):
+    release = _release(shipped, _promote(shipped), "v1.0.0")
+    if manifest is not None:
+        shipped.put(shipped.sat / "hard-assets.toml", manifest)
+    _remote(shipped, release)
+
+    assert shipped.next().stage == "released"
+
+
+# --- 26, 28, 29 ------------------------------------------------------------------------------------
+
+
+def test_26_build_names_lists_directories_holding_git(tmp_path):
+    world = World(tmp_path)
+    (world.root / "data" / "nogit").mkdir()
+    world.put(world.root / "data" / "afile")
+
+    assert cycle.build_names(world.root) == ["b1"]
+    assert cycle.build_names(tmp_path / "nowhere") == []
+
+
+def test_28_a_milestone_at_the_build_root_is_no_plan(tmp_path):
+    world = World(tmp_path)
+    world.put(world.project / "MILESTONE_1.md")
+
+    assert world.stage("plan").status == "todo"
+    assert world.next().stage == "plan"
+
+
+def test_29_every_git_call_has_no_stdin_and_a_timeout(tmp_path):
+    repo = init_repo(tmp_path / "repo")
+    seen = []
+
+    def run(*args, **kwargs):
+        seen.append(kwargs)
+        return subprocess.run(*args, **kwargs)
+
+    assert cycle.released_by(repo, "abc", run=run) is None
     assert cycle.REVIEWER == "Adversarial Reviewer"
+    assert seen
+    assert all(k["stdin"] is subprocess.DEVNULL and k["timeout"] == 10 for k in seen)
 
 
-def test_every_git_call_has_devnull_stdin_and_a_timeout(tmp_path):
-    root, sat, promotion, rel = published_world(tmp_path)
-    manifest(sat)
-    calls = []
-
-    def recording(argv, **kwargs):
-        calls.append((argv, kwargs))
-        return subprocess.run(argv, **kwargs)
-
-    assert cycle.released_by(sat, promotion, recording) == rel
-    cycle.promoted_by(sat, BUILD, recording)
-    cycle.published_ref(sat, rel, recording)
-    cycle.build_cycle(root, BUILD, recording)
-    assert calls
-    for argv, kwargs in calls:
-        assert argv[:3] == ["git", "-C", str(argv[2])]
-        assert kwargs["stdin"] == subprocess.DEVNULL
-        assert kwargs["timeout"] == 10
-        assert kwargs["capture_output"] is True and kwargs["text"] is True
-        assert not {"fetch", "ls-remote"} & set(argv)
+# --- 30: a record counts once committed ------------------------------------------------------------
 
 
-def test_no_git_directory_means_no_git_call(tmp_path):
-    def forbidden(*a, **k):
-        raise AssertionError("git was called")
-
-    plain = tmp_path / "plain"
-    plain.mkdir()
-    assert cycle.released_by(plain, "x", forbidden) is None
-    assert cycle.promoted_by(plain, "x", forbidden) is None
-    assert cycle.promotes_in_place(plain, forbidden) is False
-    assert cycle.close_packet_committed(plain, "x", forbidden) is False
-    assert cycle.superseded_by(plain, "x", forbidden) is None
-    assert cycle.plan_edit_times(plain, [], forbidden) == []
+def _commit_step(world, *paths):
+    return f"commit {', '.join(map(str, paths))}, then the plan review"
 
 
-def test_a_failing_git_reads_as_nothing(tmp_path):
-    root = make_root(tmp_path)
+def test_30a_a_record_counts_once_committed(tmp_path):
+    world = World(tmp_path)
+    world.plan()
+    record = world.warnings()
+    name = record.name
 
-    def failing(argv, **kwargs):
-        return subprocess.CompletedProcess(argv, 128, stdout="deadbeef\tb\n", stderr="boom")
+    def uncommitted():
+        step = world.next()
+        _expect(step, "plan review", "Framework Architect", world.session)
+        assert step.action == _commit_step(world, record)
+        assert world.stage("plan review").evidence.endswith(
+            f"; warnings record {name}; not committed: {name}"
+        )
 
-    assert cycle.promoted_by(root, BUILD, failing) is None
-    assert cycle.promotes_in_place(root, failing) is False
-
-    def hanging(argv, **kwargs):
-        raise subprocess.TimeoutExpired(argv, 10)
-
-    assert cycle.close_packet_committed(root, BUILD, hanging) is False
-
-
-# --- the build stage and plan_edit_times ----------------------------------------------------------
-
-
-def test_plan_edit_times_skips_the_plan_commits_of_planned_stems(tmp_path):
-    project = init_repo(tmp_path / "p")
-    commit_file(project, "a", "1", "plan: SD_01_x")
-    assert cycle.plan_edit_times(project, ["SD_01_x"]) == []
-    commit_file(project, "b", "2", "plan: tweak the milestones")
-    commit_file(project, "c", "3", "unrelated")
-    assert len(cycle.plan_edit_times(project, ["SD_01_x"])) == 1
-    assert len(cycle.plan_edit_times(project, [])) == 2
+    uncommitted()
+    git(world.root, "add", str(record))
+    uncommitted()
+    world.commit(world.root)
+    assert world.next().owner == "Adversarial Reviewer"
+    record.write_text("edited\n")
+    uncommitted()
 
 
-def test_a_hand_edit_older_than_the_review_leaves_the_dispositions_step(tmp_path):
-    root = make_root(tmp_path)
-    project = make_build(root)
-    commit_file(project, "ms.txt", "1", "plan: hand edit")
-    report = write(root / ".ai" / "reports" / f"AR_MODE1_PREREVIEW_{BUILD}.md")
-    set_mtime(report, 1000)
-    assert step_of(root).action.startswith("disposition the Mode-1 review's findings")
-    set_mtime(report, -1000)
-    assert step_of(root).stage == "build"
+def test_30b_an_uncommitted_record_beside_a_hand_edit(tmp_path):
+    world = World(tmp_path)
+    world.plan()
+    world.hand_edit()
+    assert world.next().owner == "Adversarial Reviewer"
+
+    record = world.warnings()
+    assert world.next().action == _commit_step(world, record)
 
 
-def test_the_dispositions_step_lists_every_round_joined(tmp_path):
-    root = make_root(tmp_path)
-    make_build(root)
-    write(root / ".ai" / "reports" / f"AR_MODE1_PREREVIEW_{BUILD}.md")
-    write(root / ".ai" / "reports" / f"AR_MODE1_PREREVIEW_{BUILD}_r2.md")
-    assert f"({'AR_MODE1_PREREVIEW_b.md'}, AR_MODE1_PREREVIEW_b_r2.md)" in step_of(root).action
+def test_30c_the_brief_is_named_first(tmp_path):
+    world = World(tmp_path, satellite=True)
+    world.plan("Alpha")
+    record, brief = world.warnings(), world.brief()
+    assert world.next().action == _commit_step(world, brief, record)
+
+    git(world.sat, "add", str(record))
+    git(world.sat, "commit", "-m", "record")
+    assert world.next().action == _commit_step(world, brief)
 
 
-def test_a_complete_build_state_is_done_and_a_short_one_is_not(tmp_path):
-    root = make_root(tmp_path)
-    project = make_build(root, milestones=3)
-    set_state(project, last_processed_milestone=2)
-    assert stage_of(root, "build").status == "todo"
-    set_state(project, last_processed_milestone=3)
-    assert stage_of(root, "build").status == "done"
+def test_30d_an_uncommitted_anchors_record(tmp_path):
+    world = World(tmp_path)
+    world.built()
+    world.report()
+    world.golden("SD_01_x")
+    preconditions = world.put(cycle.preconditions_path(world.root, "b1"))
+    world.commit(world.root)
+    record = world.anchors("SD_01_x")
+
+    assert world.stage("givens").evidence == "0 missing, 1 not committed"
+    assert world.next().action == f"commit {record}, then the build review"
+
+    record.unlink()
+    preconditions.write_text("edited\n")
+    assert world.stage("givens").evidence == "1 missing, 1 not committed"
+    assert world.next().action == (
+        "write the givens the build review needs: anchors for SD_01_x (deltactl eval anchors "
+        f"--directive SD_01_x --build b1); and commit {preconditions}"
+    )
 
 
-def test_an_unreadable_foreman_state_is_started_but_not_done(tmp_path):
-    root = make_root(tmp_path)
-    project = make_build(root)
-    write(project / ".ai" / "foreman_state.json", "{")
-    result = build_cycle(root, BUILD)
-    assert result.started is True
-    assert {s.name: s for s in result.stages}["build"].status == "todo"
+def test_30e_a_satellite_builds_edited_givens(tmp_path):
+    world = World(tmp_path, satellite=True)
+    world.built("Alpha")
+    world.report("Alpha")
+    world.review()
+    world.givens("Alpha")
+    brief, record = world.brief(), world.anchors("Alpha")
+    brief.write_text("edited\n")
+    record.write_text('{"edited": 1}\n')
+
+    step = world.next()
+
+    assert step.owner == "Project Architect"
+    assert step.action == f"commit {brief}, {record}, then the build review"
 
 
-def test_stage_names_and_order(tmp_path):
-    root, _ = closed_factory(tmp_path)
-    names = [s.name for s in build_cycle(root, BUILD).stages]
-    assert names == [
-        "scaffold", "plan", "plan review", "build", "gates", "givens", "build review", "close packet"
-    ]
-    assert all(s.status in ("done", "todo", "skipped") for s in build_cycle(root, BUILD).stages)
+def test_30f_an_ignored_record_is_not_committed(tmp_path):
+    world = World(tmp_path)
+    world.plan()
+    commit_file(world.root, ".gitignore", "data/\n.ai/\n")
+    record = world.warnings()
+
+    assert world.next().action == _commit_step(world, record)
 
 
-def test_a_missing_build_directory_still_yields_the_scaffold_step(tmp_path):
-    root = make_root(tmp_path)
-    assert step_of(root, "ghost").command == "deltactl init ghost"
+def test_30g_with_no_repository_a_record_counts(tmp_path):
+    root = tmp_path / "plain"
+    milestones = init_repo(root / "data" / "b1") / ".ai" / "milestones"
+    milestones.mkdir(parents=True)
+    (milestones / "MILESTONE_1.md").write_text("m\n")
+    (root / ".ai" / "reports").mkdir(parents=True)
+    (root / ".ai" / "reports" / "PLAN_WARNINGS_b1.md").write_text("w\n")
+
+    assert cycle.build_cycle(root, "b1").next.owner == "Adversarial Reviewer"
 
 
-def test_cmd_next_refuses_a_non_directory_and_lists_the_builds(tmp_path, capsys):
-    root = make_root(tmp_path)
-    make_build(root)
-    write(root / "data" / "afile")
-    for name in ("afile", "ghost"):
-        with pytest.raises(FileNotFoundError) as caught:
-            cycle.cmd_next(root, name)
-        message = str(caught.value)
-        assert f"data/{name}" in message
-        assert f"Builds here: {BUILD}." in message
-        assert f"deltactl init {name}" in message
+def test_30h_uncommitted_records(tmp_path):
+    repo = init_repo(tmp_path / "repo")
+    commit_file(repo, "record.md", "r\n")
+    paths = [repo / "record.md", repo / "absent.md"]
+
+    def times_out(args, **kwargs):
+        raise subprocess.TimeoutExpired(args, 10)
+
+    assert cycle.uncommitted_records(repo, paths) == []
+    assert cycle.uncommitted_records(repo, paths, run=times_out) == [repo / "record.md"]
+
+
+def test_30i_next_leaves_the_index_alone(tmp_path, capsys):
+    world = World(tmp_path)
+    world.plan()
+    record = world.warnings()
+    world.commit(world.root)
+    later = time.time() + 50
+    os.utime(record, (later, later))
+    index = world.root / ".git" / "index"
+    before = (index.read_bytes(), index.stat().st_mtime_ns)
+
+    assert main(["next", "--framework-root", str(world.root), "--build", "b1"]) == 0
+
+    assert (index.read_bytes(), index.stat().st_mtime_ns) == before
+
+
+def test_30j_an_uncommitted_build_review_counts(tmp_path):
+    world = World(tmp_path)
+    world.review("AR_MODE2_BUILDREVIEW")
+
+    assert world.stage("build review").status == "done"
+
+
+# --- 31: a span stopped on a FAIL ------------------------------------------------------------------
+
+
+def _fix_action(*paths):
+    return (
+        f"fix the defect recorded in {', '.join(map(str, paths))}, or accept the FAIL (the line "
+        "`**Accepted by the Operator:** <reason>` in its report); a commit that changes the "
+        "build's code then resumes the gate span"
+    )
+
+
+def _resume_action(stems, container="rebuild the build's container, "):
+    return (
+        f"resume the §7.2 gate span after the fix: {container}re-run the gate of {stems} as its "
+        "next attempt, then the gates not yet run, then cleanup"
+    )
+
+
+@pytest.fixture
+def stopped(tmp_path):
+    world = World(tmp_path)
+    world.built("SD_01_a", "SD_02_b")
+    world.put(world.project / "scripts" / "verify.py")
+    world.report("SD_01_a", "FAIL")
+    world.commit(world.project, "gate 1")
+    return world
+
+
+def _is_fix(world, *stems):
+    step = world.next()
+    _expect(step, "gates", world.architect, world.session)
+    assert step.action == _fix_action(*(world.report_path(stem) for stem in stems))
+
+
+def _is_resumption(world, stems="SD_01_a"):
+    step = world.next()
+    _expect(step, "gates", "Integration Engineer", "deltactl session integration --build b1")
+    assert step.action == _resume_action(stems)
+
+
+def _code(world):
+    commit_file(world.project, "modules/a.py", f"# {time.monotonic_ns()}\n")
+
+
+def test_31a_b_c_fix_then_resume(stopped, monkeypatch):
+    _is_fix(stopped, "SD_01_a")
+    reported = git(stopped.project, "log", "-1", "--format=%ct").stdout.strip()
+
+    commit_file(stopped.project, ".ai/note.md", "n\n")
+    _is_fix(stopped, "SD_01_a")
+
+    monkeypatch.setenv("GIT_COMMITTER_DATE", f"@{reported} +0000")  # the report's own second
+    _code(stopped)
+    _is_resumption(stopped)
+
+
+def test_31d_a_second_fail_needs_a_new_fix(stopped):
+    _code(stopped)
+    path = stopped.report("SD_01_a", "FAIL", rows=[_scripted("again", "FAIL")])
+    later = time.time() + 5
+    os.utime(path, (later, later))
+    _is_fix(stopped, "SD_01_a")
+
+    stopped.commit(stopped.project, "gate 1 again")
+    _is_fix(stopped, "SD_01_a")
+
+
+def test_31e_an_uncommitted_report_older_than_the_fix(stopped):
+    _code(stopped)
+    path = stopped.report("SD_01_a", "FAIL", rows=[_scripted("again", "FAIL")])
+    _dated(path)
+
+    _is_resumption(stopped)
+
+
+def test_31f_only_the_unfixed_report_is_named(stopped):
+    _code(stopped)
+    stopped.report("SD_02_b", "FAIL")
+    stopped.commit(stopped.project, "gate 2")
+    _is_fix(stopped, "SD_02_b")
+
+    _code(stopped)
+    _is_resumption(stopped, "SD_01_a, SD_02_b")
+
+
+def test_31g_a_satellites_report_is_dated_by_its_commit(tmp_path, monkeypatch):
+    world = World(tmp_path, satellite=True)
+    world.built("Alpha")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-01-02T00:00:00Z")
+    commit_file(world.project, "modules/a.py", "1\n")
+    path = world.report("Alpha", "FAIL")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-01-03T00:00:00Z")
+    world.commit(world.sat, "gate")
+    _is_fix(world, "Alpha")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-01-04T00:00:00Z")
+    commit_file(world.project, "modules/a.py", "2\n")
+    # A checkout resets a file's time: only the commit's date says when the FAIL was recorded.
+    os.utime(path)
+
+    step = world.next()
+
+    _expect(step, "gates", "Project Architect", world.session)
+    assert step.action == _resume_action("Alpha", container="")
+
+
+def test_a_fail_beside_a_pending_row_is_the_architects_fix(tmp_path):
+    world = World(tmp_path, satellite=True)
+    world.built("Alpha", "Beta")
+    world.report("Alpha", rows=[_scripted("2b")])
+    path = world.report("Beta", "FAIL")
+    world.commit(world.sat, "gate")
+
+    step = world.next()
+
+    _expect(step, "gates", "Project Architect", world.session)
+    assert step.action.startswith("fix the defect recorded in ") and path.name in step.action
+
+
+def test_a_factory_reports_pending_rows_are_not_read(tmp_path):
+    world = World(tmp_path)
+    world.built()
+    world.report(rows=[_scripted("2b")])
+    assert world.stage("gates").status == "done"
+
+
+def test_a_step_with_no_command_prints_no_command_line():
+    step = cycle.NextStep("Operator", "nothing to run", None, stage="published")
+    shown = cycle.render(cycle.Cycle("b1", (cycle.Stage("x", "done", "e"),), step))
+    assert shown == ["=== deltactl next — b1", "  [done] x  e", "Next — Operator: nothing to run"]
+
+
+def test_the_dispositions_step_names_every_review_round(tmp_path):
+    world = World(tmp_path)
+    world.plan()
+    world.review()
+    world.put(world.reports / "AR_MODE1_PREREVIEW_b1_r2.md")
+    assert "(AR_MODE1_PREREVIEW_b1.md, AR_MODE1_PREREVIEW_b1_r2.md)" in world.next().action
+
+
+def test_a_build_directory_not_there_yet_gives_the_scaffold_step(tmp_path):
+    world = World(tmp_path)
+    step = cycle.build_cycle(world.root, "ghost").next
+    _expect(step, "scaffold", "Operator", "deltactl init ghost")
+
+
+def test_cmd_next_prints_to_the_stream_it_is_given(tmp_path, capsys):
+    world = World(tmp_path)
+    out = io.StringIO()
+    assert cycle.cmd_next(world.root, "b1", out) == 0
+    assert out.getvalue().splitlines() == cycle.render(world.cycle())
     assert capsys.readouterr().out == ""
 
 
-def test_cmd_next_with_no_builds_says_none(tmp_path):
-    root = make_root(tmp_path)
-    with pytest.raises(FileNotFoundError, match="Builds here: none."):
-        cycle.cmd_next(root, "ghost")
+def test_31g_a_satellite_builds_fail(tmp_path, monkeypatch):
+    world = World(tmp_path, satellite=True)
+    world.built("Alpha")
+    commit_file(world.project, "modules/a.py", "1\n")
+    world.report("Alpha", "FAIL")
+    world.commit(world.sat, "gate")
+    _is_fix(world, "Alpha")
+
+    later = f"@{int(time.time()) + 100} +0000"
+    monkeypatch.setenv("GIT_COMMITTER_DATE", later)
+    commit_file(world.project, ".ai/note.md", "n\n")
+    _is_fix(world, "Alpha")
+
+    commit_file(world.project, "modules/a.py", "2\n")
+    step = world.next()
+    _expect(step, "gates", "Project Architect", world.session)
+    assert step.action == _resume_action("Alpha", container="")
 
 
-def test_cmd_next_prints_to_the_given_stream(tmp_path):
-    import io
-
-    root = make_root(tmp_path)
-    make_build(root)
-    out = io.StringIO()
-    assert cycle.cmd_next(root, BUILD, out) == 0
-    assert out.getvalue().splitlines() == render(build_cycle(root, BUILD))
+# --- 32: the command, printed or copied ------------------------------------------------------------
 
 
-def test_next_report_is_the_render_of_the_cycle(tmp_path):
-    root = make_root(tmp_path)
-    make_build(root)
-    assert cycle.next_report(root, BUILD) == render(build_cycle(root, BUILD))
+@pytest.fixture
+def copied(monkeypatch):
+    calls = []
+    monkeypatch.setattr(cycle, "copy_to_clipboard", calls.append)
+    return calls
+
+
+def test_32a_command_only(tmp_path, capsys, copied):
+    world = World(tmp_path, repo=False)
+
+    assert cycle.cmd_next(world.root, "b1", command_only=True) == 0
+
+    assert capsys.readouterr().out == "deltactl init b1\n"
+    assert copied == []
+
+
+def test_32b_copy(tmp_path, capsys, copied):
+    world = World(tmp_path, repo=False)
+
+    assert cycle.cmd_next(world.root, "b1", copy=True) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out == "\n".join(cycle.render(world.cycle())) + "\n"
+    assert captured.err == "copied: deltactl init b1\n"
+    assert copied == ["deltactl init b1"]
+
+
+def test_32c_a_step_with_no_command(shipped, capsys, copied):
+    release = _release(shipped, _promote(shipped), "v1.0.0")
+    _manifest(shipped)
+    _remote(shipped, release)
+    message = (
+        "the next step on b1 has no command: b1 is published (refs/remotes/public/release): the "
+        "cycle is complete, plan the next build"
+    )
+
+    with pytest.raises(RuntimeError) as error:
+        cycle.cmd_next(shipped.root, "b1", command_only=True)
+    assert str(error.value) == message
+    assert capsys.readouterr().out == ""
+
+    with pytest.raises(RuntimeError) as error:
+        cycle.cmd_next(shipped.root, "b1", copy=True)
+    assert str(error.value) == f"nothing copied: {message}"
+    assert capsys.readouterr().out == "\n".join(cycle.render(shipped.cycle())) + "\n"
+    assert copied == []
+
+
+def test_32d_a_failed_copy_says_nothing_was_copied(tmp_path, capsys, monkeypatch):
+    world = World(tmp_path, repo=False)
+
+    def fails(text):
+        raise RuntimeError("nothing copied: broken")
+
+    monkeypatch.setattr(cycle, "copy_to_clipboard", fails)
+
+    assert main(["next", "--copy", "--framework-root", str(world.root), "--build", "b1"]) == 2
+
+    err = capsys.readouterr().err
+    assert "copied: deltactl" not in err
+    assert "error: nothing copied: broken" in err
+
+
+class _Tools:
+    """A `run` and a `which` over named clipboard tools."""
+
+    def __init__(self, present, outcomes=None):
+        self.present = present
+        self.outcomes = outcomes or {}
+        self.calls = []
+
+    def which(self, name):
+        return f"/bin/{name}" if name in self.present else None
+
+    def run(self, argv, **kwargs):
+        self.calls.append((argv, kwargs))
+        outcome = self.outcomes.get(argv[0], 0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return subprocess.CompletedProcess(argv, outcome)
+
+
+@pytest.mark.parametrize(
+    ("platform", "present", "argv"),
+    [
+        ("darwin", {"pbcopy"}, ["pbcopy"]),
+        ("linux", {"wl-copy", "xclip"}, ["wl-copy"]),
+        ("linux", {"xclip"}, ["xclip", "-selection", "clipboard"]),
+    ],
+)
+def test_32e_the_tool_and_its_call(platform, present, argv):
+    tools = _Tools(present)
+
+    _REAL_COPY("é x", run=tools.run, which=tools.which, platform=platform)
+
+    assert tools.calls == [
+        (
+            argv,
+            {
+                "input": "é x".encode("utf-8"),
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "timeout": 5,
+                "env": {**os.environ, "LC_ALL": "en_US.UTF-8"},
+            },
+        )
+    ]
+
+
+def test_32f_xclip_follows_a_failed_wl_copy():
+    tools = _Tools({"wl-copy", "xclip"}, {"wl-copy": 1})
+
+    _REAL_COPY("x", run=tools.run, which=tools.which, platform="linux")
+
+    assert [argv[0] for argv, _ in tools.calls] == ["wl-copy", "xclip"]
+
+
+@pytest.mark.parametrize(
+    ("platform", "present", "outcomes", "message"),
+    [
+        ("darwin", set(), {}, "no clipboard tool on PATH (pbcopy)"),
+        ("linux", set(), {}, "no clipboard tool on PATH (wl-copy or xclip)"),
+        ("darwin", {"pbcopy"}, {"pbcopy": 1}, "pbcopy exited 1"),
+        ("darwin", {"pbcopy"}, {"pbcopy": OSError("boom")}, "pbcopy: boom"),
+        (
+            "linux",
+            {"wl-copy", "xclip"},
+            {"wl-copy": 1, "xclip": subprocess.TimeoutExpired("xclip", 5)},
+            "wl-copy exited 1; xclip timed out after 5 s",
+        ),
+    ],
+)
+def test_32g_each_refusal(platform, present, outcomes, message):
+    tools = _Tools(present, outcomes)
+
+    with pytest.raises(RuntimeError) as error:
+        _REAL_COPY("x", run=tools.run, which=tools.which, platform=platform)
+
+    assert str(error.value) == f"nothing copied: {message}"
+
+
+def test_32h_through_main(tmp_path, capsys, copied):
+    world = World(tmp_path, repo=False)
+    args = ["next", "--framework-root", str(world.root), "--build", "b1"]
+
+    assert main([*args, "--command"]) == 0
+    assert capsys.readouterr().out == "deltactl init b1\n"
+
+    assert main([*args, "--copy"]) == 0
+    assert capsys.readouterr().err == "copied: deltactl init b1\n"
+
+    with pytest.raises(SystemExit) as exit_:
+        main([*args, "--copy", "--command"])
+    assert exit_.value.code == 2
+
+
+# --- 33: escaped pipes -----------------------------------------------------------------------------
+
+
+def test_33_an_escaped_pipe_is_a_literal():
+    report = (
+        "| a \\| b | c | OPERATOR |\n"
+        "| h | `docker ps \\| grep x (the Operator, by hand)` | OPERATOR |\n"
+    )
+
+    assert cycle.pending_operator_steps(report) == ["a | b", "h"]
+    assert cycle.hand_run_commands(report) == ["docker ps | grep x"]

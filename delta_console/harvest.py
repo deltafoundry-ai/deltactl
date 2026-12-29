@@ -1,14 +1,13 @@
-"""Harvest a build's retrospective into declarations, a report and a cumulative backlog."""
+"""The declarations of a build's retrospective: parsed, reported and kept in one backlog."""
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
 KIND_DECLARATION = "declaration"
 KIND_FUTURE = "future"
 KIND_REVIEW = "review"
-
-_KIND_ORDER = {KIND_DECLARATION: 0, KIND_FUTURE: 1, KIND_REVIEW: 2}
 
 _MILESTONE_RE = re.compile(r"^## Milestone (\d+) - (.+?)\s*$")
 _SECTION_RE = re.compile(r"^### (.+?)\s*$")
@@ -21,222 +20,25 @@ _BULLET_RE = re.compile(
     r"|Suggested spec tightening):\*\*)(.*)$"
 )
 _PARENT_REF_RE = re.compile(
-    r"`([A-Za-z0-9_./-]+\.py(?::\d+|::[A-Za-z_][A-Za-z0-9_.]*)?)`" r"|(SD-0\d[ab]?\s*§\s*[\d.]+[\d])"
+    r"`([A-Za-z0-9_./-]+\.py(?::\d+|::[A-Za-z_][A-Za-z0-9_.]*)?)`"
+    r"|(SD-0\d[ab]?\s*§\s*[\d.]+[\d])"
 )
 
-_TRAILING_PAREN_RE = re.compile(r"\s*\([^()]*\)\s*$")
+_PARENTHETICAL_RE = re.compile(r"(?:\s*\([^()]*\))+$")
 _UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)\|")
 
-_SECTION_DECLARATIONS = "Assumptions & Spec Gaps"
-_SECTION_FUTURE = "Future Improvements"
-_SECTION_REVIEW = "Operator Review Requested"
-
-_WHAT_I_DID = "What I did"
-_TIGHTENING = "Suggested spec tightening"
-
-INITIAL_DISPOSITION = "open"
-
-
-def _collapse(text: str) -> str:
-    return " ".join(text.split())
-
-
-def _cell(text: str, limit: int) -> str:
-    """One table cell: whitespace collapsed, `|` escaped, cut to `limit` characters in all."""
-    escaped = _collapse(text).replace("|", "\\|")
-    if len(escaped) > limit:
-        return escaped[: limit - 1] + "…"
-    return escaped
-
-
-def _summary_key(cell: str) -> str:
-    """The dedupe key of a summary cell: unescaped, whitespace collapsed, then the first 80."""
-    return _collapse(cell.replace("\\|", "|"))[:80]
-
-
-def _section_name(title: str) -> str:
-    name = title.strip()
-    while True:
-        stripped = _TRAILING_PAREN_RE.sub("", name)
-        if stripped == name or not stripped:
-            return name
-        name = stripped
-
-
-def _join(earlier: str, later: str) -> str:
-    return " ".join(part for part in (earlier, later) if part)
-
-
-@dataclass
-class Declaration:
-    build: str
-    milestone: int
-    title: str
-    kind: str
-    fields: dict[str, str] = field(default_factory=dict)
-    text: str = ""
-
-    @property
-    def summary(self) -> str:
-        if self.kind == KIND_DECLARATION:
-            return self.fields.get(_WHAT_I_DID, "")
-        return self.text
-
-    @property
-    def proposal(self) -> str:
-        return self.fields.get(_TIGHTENING, "")
-
-    @property
-    def parent_refs(self) -> list[str]:
-        refs: list[str] = []
-        for value in [*self.fields.values(), self.text]:
-            for match in _PARENT_REF_RE.finditer(value):
-                ref = match.group(1) or match.group(2)
-                if ref not in refs:
-                    refs.append(ref)
-        return refs
-
-    @property
-    def key(self) -> tuple[str, int, str, str]:
-        return (self.build, self.milestone, self.kind, _summary_key(_cell(self.summary, 160)))
-
-
-def harvest_retrospective(text: str, build: str) -> list[Declaration]:
-    """Every declaration, future improvement and review request a retrospective holds."""
-    items: list[Declaration] = []
-    milestone: int | None = None
-    title = ""
-    section: str | None = None
-
-    declaration: Declaration | None = None  # open declaration
-    label: str | None = None  # the active label of that declaration
-    bullet: list[str] | None = None  # open future-improvement bullet, as parts
-    review: list[str] = []
-
-    def keep(item: Declaration) -> None:
-        if item.fields or item.text:
-            items.append(item)
-
-    def end_declaration() -> None:
-        nonlocal declaration, label
-        if declaration is not None:
-            keep(declaration)
-        declaration = None
-        label = None
-
-    def end_bullet() -> None:
-        nonlocal bullet
-        if bullet is not None and milestone is not None:
-            keep(Declaration(build, milestone, title, KIND_FUTURE, text=" ".join(bullet)))
-        bullet = None
-
-    def end_review() -> None:
-        nonlocal review
-        if review and milestone is not None:
-            keep(Declaration(build, milestone, title, KIND_REVIEW, text=" ".join(review)))
-        review = []
-
-    def end_section() -> None:
-        end_declaration()
-        end_bullet()
-        end_review()
-
-    for line in text.splitlines():
-        header = _MILESTONE_RE.match(line)
-        if header is not None:
-            end_section()
-            milestone = int(header.group(1))
-            title = header.group(2)
-            section = None
-            continue
-        if line.startswith("## "):
-            end_section()
-            milestone = None
-            section = None
-            continue
-        if milestone is None:
-            continue
-        heading = _SECTION_RE.match(line)
-        if heading is not None:
-            end_section()
-            section = _section_name(heading.group(1))
-            continue
-
-        if section == _SECTION_DECLARATIONS:
-            labelled = _LABEL_RE.match(line)
-            if labelled is not None:
-                name, value = labelled.group(1), labelled.group(2).strip()
-                if name == _WHAT_I_DID:
-                    end_declaration()
-                if declaration is None:
-                    declaration = Declaration(build, milestone, title, KIND_DECLARATION)
-                declaration.fields[name] = _join(declaration.fields.get(name, ""), value)
-                label = name
-            elif not line.strip():
-                continue
-            elif line[0] in " \t":
-                if declaration is not None and label is not None:
-                    declaration.fields[label] = _join(declaration.fields[label], line.strip())
-            else:
-                label = None
-        elif section == _SECTION_FUTURE:
-            if _LABEL_RE.match(line) is not None:
-                end_bullet()
-                continue
-            bulleted = _BULLET_RE.match(line)
-            if bulleted is not None:
-                end_bullet()
-                bullet = [bulleted.group(1).strip()]
-            elif not line.strip():
-                continue
-            elif line[0] in " \t":
-                if bullet is not None:
-                    bullet.append(line.strip())
-            else:
-                end_bullet()
-        elif section == _SECTION_REVIEW:
-            if line.strip():
-                review.append(line.strip())
-
-    end_section()
-    return items
-
-
-def _ordered(items: list[Declaration]) -> list[Declaration]:
-    return sorted(items, key=lambda item: (item.milestone, _KIND_ORDER.get(item.kind, 99)))
-
-
-def _refs_cell(item: Declaration) -> str:
-    return _cell(", ".join(item.parent_refs), 80)
-
-
-def render_report(items: list[Declaration], build: str, source: str) -> str:
-    counts = {kind: sum(1 for item in items if item.kind == kind) for kind in _KIND_ORDER}
-    lines = [
-        f"# Declarations harvested — {build}",
-        "",
-        f"Source: `{source}`. Declarations {counts[KIND_DECLARATION]} · "
-        f"Future Improvements {counts[KIND_FUTURE]} · "
-        f"Operator Review Requested {counts[KIND_REVIEW]}. "
-        "Rows naming a parent symbol are findings already written.",
-        "",
-        "| M | kind | what | proposal | parent refs |",
-        "|---|---|---|---|---|",
-    ]
-    for item in _ordered(items):
-        lines.append(
-            f"| {item.milestone} | {item.kind} | {_cell(item.summary, 160)} "
-            f"| {_cell(item.proposal, 200)} | {_refs_cell(item)} |"
-        )
-    return "\n".join(lines) + "\n"
-
+_SECTION_KINDS = {
+    "Assumptions & Spec Gaps": KIND_DECLARATION,
+    "Future Improvements": KIND_FUTURE,
+    "Operator Review Requested": KIND_REVIEW,
+}
+_KIND_ORDER = {KIND_DECLARATION: 0, KIND_FUTURE: 1, KIND_REVIEW: 2}
 
 _BACKLOG_HEADER = """\
-# Declaration backlog — spec inferences and proposals harvested from build retrospectives
+# Declaration backlog — what builds declared, across harvests
 
-Each row is one item harvested from a retrospective. `deltactl harvest` appends a row as
-`open` and never rewrites or repeats a row the file already holds. Settle a row by replacing
-`open` in its disposition column with one of:
+`deltactl harvest` appends a row for each item of a build's retrospective that is not already
+here, and never edits a row. A new row's disposition is `open`; set it by hand to one of:
 
 - `amended <commit or #N>`
 - `declined: interior — <why>`
@@ -250,42 +52,177 @@ Each row is one item harvested from a retrospective. `deltactl harvest` appends 
 """
 
 
-def _held_keys(text: str) -> set[tuple[str, int, str, str]]:
-    keys: set[tuple[str, int, str, str]] = set()
+@dataclass
+class Declaration:
+    """One harvested item of one milestone's retrospective entry."""
+
+    build: str
+    milestone: int
+    title: str
+    kind: str
+    fields: dict[str, str] = field(default_factory=dict)
+    text: str = ""
+
+    @property
+    def summary(self) -> str:
+        if self.kind == KIND_DECLARATION:
+            return self.fields.get("What I did", "")
+        return self.text
+
+    @property
+    def proposal(self) -> str:
+        if self.kind == KIND_DECLARATION:
+            return self.fields.get("Suggested spec tightening", "")
+        return ""
+
+    @property
+    def parent_refs(self) -> list[str]:
+        found: dict[str, None] = {}
+        for value in (*self.fields.values(), self.text):
+            for match in _PARENT_REF_RE.finditer(value):
+                found[match.group(1) or match.group(2)] = None
+        return list(found)
+
+    @property
+    def key(self) -> tuple[str, int, str, str]:
+        return (self.build, self.milestone, self.kind, _summary_key(_cell(self.summary, 160)))
+
+
+def _join(earlier: str, later: str) -> str:
+    return " ".join(part for part in (earlier, later) if part)
+
+
+def harvest_retrospective(text: str, build: str) -> list[Declaration]:
+    """The items of every `## Milestone N - Title` entry, in the order they are written."""
+    items: list[Declaration] = []
+    entry: tuple[int, str] | None = None
+    kind: str | None = None
+    item: Declaration | None = None  # the one a later line may add to
+    label: str | None = None  # the declaration label an indented line continues
+
+    def start(text: str = "") -> Declaration:
+        items.append(Declaration(build, entry[0], entry[1], kind, text=text))
+        return items[-1]
+
     for line in text.splitlines():
+        header = _MILESTONE_RE.match(line)
+        if header or line.startswith("## "):
+            entry = (int(header.group(1)), header.group(2)) if header else None
+            kind = item = label = None
+            continue
+        if entry is None:
+            continue
+        section = _SECTION_RE.match(line)
+        if section:
+            kind = _SECTION_KINDS.get(_PARENTHETICAL_RE.sub("", section.group(1)))
+            item = label = None
+            continue
         stripped = line.strip()
-        if not stripped.startswith("|"):
+        if kind is None or not stripped:
             continue
-        parts = _UNESCAPED_PIPE_RE.split(stripped)
-        cells = [part.strip() for part in parts[1:-1]]
-        if len(cells) != 7:
-            continue
-        try:
-            number = int(cells[1])
-        except ValueError:
-            continue
-        keys.add((cells[0], number, cells[2], _summary_key(cells[3])))
-    return keys
+
+        if kind == KIND_REVIEW:
+            item = item or start()
+            item.text = _join(item.text, stripped)
+        elif kind == KIND_DECLARATION:
+            match = _LABEL_RE.match(line)
+            if match:
+                label = match.group(1)
+                if item is None or label == "What I did":
+                    item = start()
+                item.fields[label] = _join(item.fields.get(label, ""), match.group(2).strip())
+            elif not line[0].isspace():
+                label = None
+            elif label:
+                item.fields[label] = _join(item.fields[label], stripped)
+        else:
+            # The label test comes first: `_BULLET_RE` backtracks into a widely spaced label line.
+            bullet = None if _LABEL_RE.match(line) else _BULLET_RE.match(line)
+            if bullet:
+                item = start(bullet.group(1).strip())
+            elif not line[0].isspace():
+                item = None
+            elif item:
+                item.text = _join(item.text, stripped)
+
+    return [found for found in items if found.text or any(found.fields.values())]
 
 
-def append_backlog(path: str | Path, items: list[Declaration]) -> int:
-    """Append each item the file does not hold as an `open` row; the count appended."""
-    target = Path(path)
-    existing = target.read_text(encoding="utf-8") if target.exists() else None
-    seen = _held_keys(existing) if existing is not None else set()
-    rows: list[str] = []
-    for item in _ordered(items):
-        if item.key in seen:
+def _cell(text: str, limit: int) -> str:
+    """`text` as one table cell of at most `limit` characters."""
+    cell = " ".join(text.split()).replace("|", r"\|")
+    return cell if len(cell) <= limit else cell[: limit - 1] + "…"
+
+
+def _summary_key(cell: str) -> str:
+    """What tells two summaries apart, read from the cell as written."""
+    return " ".join(cell.replace(r"\|", "|").split())[:80]
+
+
+def _report_order(items: list[Declaration]) -> list[Declaration]:
+    return sorted(items, key=lambda item: (item.milestone, _KIND_ORDER[item.kind]))
+
+
+def _cells(item: Declaration) -> list[str]:
+    return [
+        str(item.milestone),
+        item.kind,
+        _cell(item.summary, 160),
+        _cell(item.proposal, 200),
+        _cell(", ".join(item.parent_refs), 80),
+    ]
+
+
+def _row(cells: list[str]) -> str:
+    return f"| {' | '.join(cells)} |"
+
+
+def render_report(items: list[Declaration], build: str, source: str | Path) -> str:
+    """One build's harvest as markdown: the counts and one row per item."""
+    counts = {kind: sum(item.kind == kind for item in items) for kind in _KIND_ORDER}
+    lines = [
+        f"# Declarations harvested — {build}",
+        "",
+        f"Source: `{source}`. Declarations {counts[KIND_DECLARATION]} · "
+        f"Future Improvements {counts[KIND_FUTURE]} · "
+        f"Operator Review Requested {counts[KIND_REVIEW]}. "
+        "A row that names a parent symbol is a finding already written.",
+        "",
+        "| M | kind | what | proposal | parent refs |",
+        "|---|---|---|---|---|",
+        *(_row(_cells(item)) for item in _report_order(items)),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _held_keys(backlog: str) -> Iterator[tuple[str, int, str, str]]:
+    for line in backlog.splitlines():
+        if not line.startswith("|"):
             continue
-        seen.add(item.key)
-        rows.append(
-            f"| {item.build} | {item.milestone} | {item.kind} | {_cell(item.summary, 160)} "
-            f"| {_cell(item.proposal, 200)} | {_refs_cell(item)} | {INITIAL_DISPOSITION} |"
-        )
-    if existing is None:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(_BACKLOG_HEADER + "".join(f"{row}\n" for row in rows), encoding="utf-8")
+        cells = [cell.strip() for cell in _UNESCAPED_PIPE_RE.split(line)]
+        # cells[0] is what precedes the first pipe; the header and rule rows have no number.
+        if len(cells) >= 5 and cells[2].isdecimal():
+            yield (cells[1], int(cells[2]), cells[3], _summary_key(cells[4]))
+
+
+def append_backlog(path: Path | str, items: list[Declaration]) -> int:
+    """Append the items the backlog does not hold yet; return how many rows were added."""
+    path = Path(path)
+    exists = path.is_file()
+    content = path.read_text(encoding="utf-8") if exists else _BACKLOG_HEADER
+    held = set(_held_keys(content))
+    rows = []
+    for item in _report_order(items):
+        if item.key not in held:
+            held.add(item.key)
+            rows.append(_row([item.build, *_cells(item), "open"]) + "\n")
+
+    if not exists:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content + "".join(rows), encoding="utf-8")
     elif rows:
-        lead = "" if not existing or existing.endswith("\n") else "\n"
-        target.write_text(existing + lead + "".join(f"{row}\n" for row in rows), encoding="utf-8")
+        # Appended, never rewritten: the dispositions already there are written by hand.
+        separator = "" if not content or content.endswith("\n") else "\n"
+        with path.open("a", encoding="utf-8") as backlog:
+            backlog.write(separator + "".join(rows))
     return len(rows)
